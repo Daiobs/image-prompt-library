@@ -3,6 +3,7 @@ export type { UiLanguage } from '../types';
 type TranslationKey =
   | 'libraryCardLayout' | 'libraryVerticalLayout' | 'libraryHorizontalLayout'
   | 'editorPasteDestination' | 'editorResultImage' | 'editorReferenceImage'
+  | 'itemImagesChanged' | 'reloadItemImages'
   | 'editorPasteSelected' | 'editorPasteTarget'
   | 'editorImageDropHelp' | 'editorOneImage' | 'editorEmptyImage' | 'editorImageType' | 'editorImageTooLarge' | 'editorImageFileOnly'
   | 'recipeInputsMissing' | 'recipeTextOnly' | 'recipeRestoreLoading'
@@ -55,6 +56,7 @@ type TranslationKey =
   | 'generationFailureProviderTitle' | 'generationFailureProviderGuidance' | 'generationFailureAuthTitle' | 'generationFailureAuthGuidance'
   | 'generationModerationInput' | 'generationModerationOutput' | 'generationModerationUnknown'
   | 'generationFailureUnknownTitle' | 'generationFailureUnknownGuidance'
+  | 'generationOutcomeUnknown' | 'generationVerifyReceipt'
   | 'generationCreateFailed' | 'generationRunFailed' | 'generationAcceptFailed' | 'attachmentReadFailed' | 'attachmentAdded' | 'attachmentsAdded'
   | 'requestedImageModel' | 'requestedImageSize' | 'returnedImageModel' | 'returnedImageDimensions' | 'notReported'
   | 'providerStateNotConfigured' | 'providerStateNotConnected' | 'providerStateConnected' | 'providerStateLocalOnly' | 'providerStateAvailable' | 'providerStateExpired' | 'providerStateUnavailable' | 'providerFeaturesNone' | 'providerFeatureTextToImage' | 'providerFeatureTextReferenceToImage' | 'providerFeatureImageEdit' | 'providerFeatureManualUpload' | 'providerFeatureTitleSuggestion' | 'defaultAiProvider' | 'defaultAiProviderHelp' | 'providerStatusLoadFailed' | 'cleanupPreviewFailed' | 'cleanupApplyFailed' | 'oauthStartFailed' | 'oauthPending' | 'oauthIncomplete' | 'oauthDisconnectFailed' | 'readyProviderCount' | 'optionalNotConnected' | 'updateChecking' | 'checkForUpdates' | 'updateInstalled' | 'updateRestartRequired' | 'updateSourceManaged' | 'updateAvailableVersion' | 'updatePowerShellHint' | 'updateStatusFailed' | 'updateInstallFailed' | 'appUpdate' | 'viewRelease' | 'upToDate' | 'updateCurrentVersion' | 'updateRequiresRestart' | 'updateActiveJobs' | 'updateLater' | 'cancelJobsAndUpdate' | 'installing' | 'updateAndRestart' | 'updateTerminalHelp' | 'updateServiceHelp' | 'cleanupTitle' | 'cleanupHelp' | 'cleanupPrecheck' | 'cleanupNoWork' | 'brokenImageRecords' | 'unreferencedFiles' | 'checking' | 'previewCleanup' | 'applyCleanup' | 'cleanupConfirmation' | 'cleanupDone' | 'providerOptional' | 'providerSetupHelp' | 'providerBuiltIn' | 'providerClientHelp' | 'providerAccount' | 'providerVerification' | 'checkAuthorization' | 'connect' | 'disconnect' | 'template' | 'select' | 'deselect' | 'generateVariant' | 'showImage' | 'removeTag' | 'itemImages' | 'confirmEdit' | 'cancelEdit'
@@ -77,6 +79,8 @@ const TRANSLATIONS: Record<UiLanguage, Record<TranslationKey, string>> = {
   zh_hant: {
     libraryCardLayout: '排列', libraryVerticalLayout: '縱向', libraryHorizontalLayout: '橫向',
     editorPasteDestination: '貼上到', editorResultImage: '完成圖片', editorReferenceImage: '參考圖片',
+    itemImagesChanged: '其他地方已修改圖片。請重新載入圖片並核對順序和移除項目。文字草稿及待上載圖片會保留。',
+    reloadItemImages: '重新載入圖片後再編輯',
     editorPasteSelected: '已選取：Ctrl+V 貼上圖片',
     editorPasteTarget: '選為圖片貼上位置',
     editorImageDropHelp: '拖入一張圖片，或點擊選擇；每張最多 30 MB。',
@@ -149,6 +153,7 @@ const TRANSLATIONS: Record<UiLanguage, Record<TranslationKey, string>> = {
     imageFormatMismatch: '返回格式与请求不一致。',
     imageAlphaMismatch: '请求透明背景，但实际图片没有透明像素。',
     imageLocalCancelNote: '本地取消或超时不代表上游已取消或未计费；再次提交前请核对服务日志。',
+    generationOutcomeUnknown: '圖片請求結果尚未確認', generationVerifyReceipt: '供應商可能已完成或計費。請先核對原請求，避免重複提交。',
     imageDiagnostics: '请求诊断',
     requestedImageModel: '請求模型', requestedImageSize: '請求尺寸', returnedImageModel: '服務回報模型', returnedImageDimensions: '實際圖片尺寸', notReported: '未回報／未記錄',
     titleSuggestionVia: 'via ${provider}', titleSuggestionProviderLoginRequired: '請先在設定連接 ${provider}。', providerFeatureTitleSuggestion: '建議標題', defaultAiProvider: '預設 AI 供應商', defaultAiProviderHelp: '用於新生成工作；支援標題建議時才啟用建議功能。生成畫面可另選供應商。',
@@ -215,6 +220,8 @@ const TRANSLATIONS: Record<UiLanguage, Record<TranslationKey, string>> = {
   zh_hans: {
     libraryCardLayout: '排列', libraryVerticalLayout: '纵向', libraryHorizontalLayout: '横向',
     editorPasteDestination: '粘贴到', editorResultImage: '完成图片', editorReferenceImage: '参考图片',
+    itemImagesChanged: '其他页面已修改图片。请刷新图片列表后重新核对排序和删除项。文字草稿和待上传图片会保留。',
+    reloadItemImages: '刷新图片列表后重新编辑',
     editorPasteSelected: '已选中：Ctrl+V 粘贴图片',
     editorPasteTarget: '选为图片粘贴位置',
     editorImageDropHelp: '拖入一张图片，或点击选择；每张最多 30 MB。',
@@ -287,6 +294,7 @@ const TRANSLATIONS: Record<UiLanguage, Record<TranslationKey, string>> = {
     imageFormatMismatch: '返回格式与请求不一致。',
     imageAlphaMismatch: '请求透明背景，但实际图片没有透明像素。',
     imageLocalCancelNote: '本地取消或超时不代表上游已取消或未计费；再次提交前请核对服务日志。',
+    generationOutcomeUnknown: '图片请求结果尚未确认', generationVerifyReceipt: '供应商可能已完成或计费。请先核对原请求，避免重复提交。',
     imageDiagnostics: '请求诊断',
     requestedImageModel: '请求模型', requestedImageSize: '请求尺寸', returnedImageModel: '服务返回模型标签', returnedImageDimensions: '实际图片尺寸', notReported: '未报告／未记录',
     titleSuggestionVia: 'via ${provider}', titleSuggestionProviderLoginRequired: '请先在设置连接 ${provider}。', providerFeatureTitleSuggestion: '建议标题', defaultAiProvider: '默认 AI 供应商', defaultAiProviderHelp: '用于新生成任务；支持标题建议时才启用建议功能。生成界面可另选供应商。',
@@ -354,6 +362,8 @@ const TRANSLATIONS: Record<UiLanguage, Record<TranslationKey, string>> = {
   en: {
     libraryCardLayout: 'Arrangement', libraryVerticalLayout: 'Vertical', libraryHorizontalLayout: 'Horizontal',
     editorPasteDestination: 'Paste into', editorResultImage: 'Result image', editorReferenceImage: 'Reference image',
+    itemImagesChanged: 'Images changed elsewhere. Reload the list and review the order and removals again. Text drafts and pending uploads will be kept.',
+    reloadItemImages: 'Reload images and edit again',
     editorPasteSelected: 'Selected: Ctrl+V to paste an image',
     editorPasteTarget: 'Select as image paste target',
     editorImageDropHelp: 'Drop one image here or click to choose; up to 30 MB per image.',
@@ -426,6 +436,7 @@ const TRANSLATIONS: Record<UiLanguage, Record<TranslationKey, string>> = {
     imageFormatMismatch: 'Returned format differs from the request.',
     imageAlphaMismatch: 'Transparent background requested but no transparent pixels returned.',
     imageLocalCancelNote: 'Local cancellation or timeout does not confirm upstream cancellation or billing. Check service logs before submitting again.',
+    generationOutcomeUnknown: 'Image request outcome unknown', generationVerifyReceipt: 'The provider may have completed or billed this request. Check the original request before submitting again.',
     imageDiagnostics: 'Request diagnostics',
     requestedImageModel: 'Requested model', requestedImageSize: 'Requested size', returnedImageModel: 'Service model label', returnedImageDimensions: 'Decoded dimensions', notReported: 'Not reported / recorded',
     titleSuggestionVia: 'via ${provider}', titleSuggestionProviderLoginRequired: 'Connect ${provider} in Settings first.', providerFeatureTitleSuggestion: 'Title suggestion', defaultAiProvider: 'Default AI provider', defaultAiProviderHelp: 'Used for new generation tasks. Title suggestions are enabled only when supported. You can override the provider for each generation.',

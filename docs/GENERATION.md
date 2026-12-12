@@ -1,6 +1,6 @@
 # Local Generation Guide
 
-Local installs can generate images through **ChatGPT / Codex OAuth** or the experimental **Grok OAuth** provider. The GitHub Pages demo remains read-only.
+Local installs support [API connections](API_CONNECTIONS.md), **ChatGPT / Codex OAuth** and the experimental **Grok OAuth** provider. The GitHub Pages demo remains read-only.
 
 ## What the local generation flow does
 
@@ -93,23 +93,40 @@ Open the card to browse its images together. Choose **Edit** and scroll to **Ite
 
 Each new generated image retains its own provider and model information. Existing images without recorded generation details are not assigned guessed values. The architecture example shown above uses a prompt from [wuyoscar/gpt_image_2_skill](https://github.com/wuyoscar/gpt_image_2_skill/blob/main/skills/gpt-image/references/gallery-architecture-and-interior.md), licensed under CC BY 4.0.
 
+## Continue editing a specific result
+
+Open a result in Gallery and continue editing it. Keep that result as the first reference to link the new job to the selected version. The details view lists related versions and their parents. To try a different direction, open an earlier version and edit from there. Saving to Library applies to the selected result. A failed edit stays in the history and does not replace a successful result.
+
+The app checks the selected image against its source and verifies frozen references with a recorded full digest before sending or saving them. Old, unrelated jobs are never linked by prompt similarity or creation time. If another editor has changed the image list in Library, keep your draft and review the updated list before removing images.
+
+Gallery and Agent can search the Library and Gallery history in pages. Selecting a thumbnail retains the original image for the request. A missing or changed reference blocks the edit. Check the failed version before discarding an earlier successful result.
+
+## Check a submission after a connection loss
+
+Use localhost or HTTPS and allow browser storage. When a submission is interrupted, check its original receipt and the Work queue before starting another generation. The browser keeps a random action ID under a digest of the action until it receives a definitive response. It uses Web Locks where available to coordinate simultaneous tabs on the same origin. Clearing browser storage or changing browsers can break this association.
+
+API clients can send an `Idempotency-Key` on single jobs, sets and Library acceptance. Use one key per intended action. To check the original result, use `GET /api/generation-jobs/submissions/{request_id}` with that key. The receipt is committed in the same database transaction as the job, set or acceptance. Reusing a key with different inputs or after its result has been removed returns a conflict. Clients that omit the key retain the previous behavior.
+
+A local receipt confirms local registration only. A missing receipt does not prove that the original request failed. Verify the history before deliberately starting a new action, which can incur another charge.
+
 ## When generation fails
 
 The app gives a short next step for each failure:
 
 - If the prompt is blocked, edit it and generate again.
-- If the provider rate-limits requests, the failed result stays available for manual retry while untouched queued jobs wait.
-- If the provider is unavailable, retry shortly; the prompt and references stay with the job.
+- If the provider rate-limits requests, the failed job stays available for manual retry. Other jobs may still run, depending on the provider.
+- If the provider confirms a failure, the prompt and references stay with the job for manual retry.
 - If authorization is required, open **Config → Providers**, reconnect, then retry.
-- For other failures, retry the result or edit the prompt first.
+- If an older task uses a named API connection whose original destination or account cannot be verified, open it as a draft, check the connection and submit a new action explicitly. Legacy single-connection jobs stay on the original legacy profile.
+- If the outcome is unknown, check the original request with the provider. For a result awaiting local registration, use local recovery. Neither case calls for an automatic paid retry.
 
 The composer can show the sanitized provider error under **Provider details** as secondary diagnostic text. The queue intentionally shows only the classified guidance. Neither surface displays credentials or unsanitized provider responses.
 
 ## Current provider notes
 
-The local queue has no artificial submission cap and runs up to five generation jobs at once. Additional jobs wait in the Work queue.
+The local queue runs up to ten generation jobs at once across all providers combined. Additional jobs wait in the Work queue. Provider rate limits can reduce actual concurrency.
 
-If the provider reports a rate limit, the app pauses that provider's queue before continuing untouched queued jobs. The failed result stays failed until you retry it. Normal OAuth renewal happens in the background; reconnect only when the app says authorization is required.
+The Codex and Grok OAuth queues pause on a reported rate limit and later resume untouched jobs. API-key connections currently have no per-connection cooldown. Other queued jobs on that connection can still be submitted after an HTTP 429. A failed job is never automatically resent. Normal OAuth renewal happens in the background. Reconnect only when the app asks for authorization.
 
 ### Observed Grok output sizes (2026-08-30)
 

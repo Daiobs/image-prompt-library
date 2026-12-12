@@ -76,7 +76,28 @@ jobs:
       - name: Build local app
         run: npm run build
       - name: Run Windows installer contracts
-        run: python -m uv run --no-sync python -m pytest -p no:cacheprovider -q tests/test_windows_installer.py tests/test_library_archives.py tests/test_import_atomicity.py tests/test_import_atomicity_edges.py tests/test_result_recovery_archives.py tests/test_native_recovery_archives.py tests/test_local_recovery_stop_race.py tests/test_recovery_discovery_batches.py tests/test_historical_result_recovery.py tests/test_openai_codex_native.py::test_codex_native_rejects_real_result_root_junction_before_provider_call tests/test_api_direct_route.py tests/test_api_windows_inventory.py tests/test_api_network.py tests/test_api_network_integration.py
+        run: >-
+          python -m uv run --no-sync python -m pytest -p no:cacheprovider -q
+          tests/test_windows_installer.py
+          tests/test_library_archives.py
+          tests/test_import_atomicity.py
+          tests/test_import_atomicity_edges.py
+          tests/test_result_recovery_archives.py
+          tests/test_native_recovery_archives.py
+          tests/test_local_recovery_stop_race.py
+          tests/test_recovery_discovery_batches.py
+          tests/test_historical_result_recovery.py
+          tests/test_openai_codex_native.py::test_codex_native_rejects_real_result_root_junction_before_provider_call
+          tests/test_api_direct_route.py
+          tests/test_api_windows_inventory.py
+          tests/test_api_network.py
+          tests/test_api_network_integration.py
+          tests/test_import_archive_media.py
+          tests/test_archive_safety_followup.py
+          tests/test_generation_acceptance_integrity.py
+          tests/test_reference_acceptance_safety.py
+          tests/test_oauth_worker_race.py
+          tests/test_legacy_dispatch_identity.py
       - name: Run native Windows installer smoke
         shell: powershell
         run: |
@@ -98,4 +119,19 @@ jobs:
           python -m pip install uv==0.12.16
           python -m uv sync --locked --extra dev --python 3.11
       - name: Run portable backup and restore contracts
-        run: python -m uv run --no-sync python -m pytest -p no:cacheprovider -q tests/test_library_archives.py tests/test_import_atomicity.py tests/test_import_atomicity_edges.py tests/test_result_recovery_archives.py tests/test_native_recovery_archives.py tests/test_local_recovery_stop_race.py tests/test_recovery_discovery_batches.py tests/test_historical_result_recovery.py
+        run: >-
+          python -m uv run --no-sync python -m pytest -p no:cacheprovider -q
+          tests/test_library_archives.py
+          tests/test_import_atomicity.py
+          tests/test_import_atomicity_edges.py
+          tests/test_result_recovery_archives.py
+          tests/test_native_recovery_archives.py
+          tests/test_local_recovery_stop_race.py
+          tests/test_recovery_discovery_batches.py
+          tests/test_historical_result_recovery.py
+          tests/test_import_archive_media.py
+          tests/test_archive_safety_followup.py
+          tests/test_generation_acceptance_integrity.py
+          tests/test_reference_acceptance_safety.py
+          tests/test_oauth_worker_race.py
+          tests/test_legacy_dispatch_identity.py

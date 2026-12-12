@@ -7,6 +7,7 @@ import aspectRatioIcon from '../assets/generation-controls/aspect-ratio.png';
 import brainAiIcon from '../assets/generation-controls/model.png';
 import qualityIcon from '../assets/generation-controls/quality.png';
 import { api, mediaUrl } from '../api/client';
+import type { PendingSubmission } from '../api/generationSubmission';
 import type { ClusterRecord, GenerationJobAcceptAsNewItemPayload, GenerationJobCreate, GenerationJobRecord, GenerationJobSetRecord, GenerationProviderQueueState, GenerationProviderStatus, GenerationSetCount, ImageRecord, ItemDetail, ItemSummary, TagRecord, AiProvider, OpenAICompatibleProfile } from '../types';
 import type { Translator } from '../utils/i18n';
 import { resolveAuto4k, COMPATIBLE_SIZE_OPTIONS, COMPATIBLE_ENTERPRISE_MODELS, IMAGE25_MODELS, imageQualities, restoreCompatibleRecipe, compatibleParameters, compatibleValidation, imageSizeLabel, imageSizeBadge, imageQualityLabel, type CompatibleRecipe } from '../utils/compatibleRecipe';
@@ -16,7 +17,7 @@ import { generationAspectRatio } from '../utils/generationAspectRatio';
 import { generationResultActions } from '../utils/generationResultActions';
 import { providerPauseSeconds } from '../utils/generationSets';
 import { downloadFileName } from '../utils/images';
-import { generationFailure, generationModerationGuidance } from '../utils/generationFailures';
+import { canRetryFailedJob, generationFailure, generationModerationGuidance } from '../utils/generationFailures';
 import { resolveOriginalPrompt, resolvePromptText, type PromptCopyLanguage } from '../utils/prompts';
 import { extractPromptTemplateVariableRecords, resolvePromptTemplate } from '../utils/promptTemplateVariables';
 import { createGenerationReviewSession, generationResultPosition, generationReviewNext, generationReviewOpenContext, generationReviewSlotNavigation, generationReviewSummary, generationSiblingNavigation, isActionableGenerationResult, mapGenerationRetryJobs, mapGenerationRetryToReviewSlot, reconcileGenerationReviewSession, resolveGenerationReviewSlot, retainPendingRetryJobIds, type GenerationReviewSession } from '../utils/generationSiblings';
@@ -186,10 +187,6 @@ function retriedByJobId(job?: GenerationJobRecord) {
   return typeof value === 'string' && value ? value : '';
 }
 
-function canRetryFailedJob(job?: GenerationJobRecord) {
-  return job?.status === 'failed' && !retriedByJobId(job);
-}
-
 function isStaleRunningJob(job?: GenerationJobRecord) {
   if (job?.status !== 'running' || job.provider === 'openai_compatible') return false;
   const started = Date.parse(job.started_at || job.updated_at || job.created_at);
@@ -356,6 +353,8 @@ export default function GenerationPanel({
   const [recentJobs, setRecentJobs] = useState<GenerationJobRecord[]>([]);
   const [pickerBusy, setPickerBusy] = useState(false);
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
+  const [pendingSubmission, setPendingSubmission] = useState<PendingSubmission | undefined>(() => api.pendingGeneration('panel'));
   const [message, setMessage] = useState('');
   const [activeJobId, setActiveJobId] = useState<string | undefined>(initialJobId);
   const [focusedJobHighlightId, setFocusedJobHighlightId] = useState<string | undefined>(initialJobId);
@@ -1023,11 +1022,13 @@ export default function GenerationPanel({
   };
 
   const createJob = async (count: GenerationSetCount = 1) => {
+    if (submitting.current || busy || pendingSubmission) return;
     const prompt = promptText;
     if (recipeBlocked) return;
     if (compatibleError) { setMessage(t(compatibleError)); return; }
     if (!prompt.trim() || hasMissingTemplateValues || !resolvedPrompt || !selectedProviderCanGenerateDraft || (provider === 'manual_upload' && count !== 1)) return;
     const preservePausedReview = Boolean(batchReviewSession && batchReviewPaused);
+    submitting.current = true;
     setBusy(true);
     setMessage('');
     setGenerationCountMenuOpen(false);
@@ -1069,11 +1070,11 @@ export default function GenerationPanel({
       };
       let createdJobs: GenerationJobRecord[];
       if (count === 1) {
-        const created = await api.createGenerationJob(jobPayload);
+        const created = await api.createGenerationJob(jobPayload, 'panel');
         createdJobs = [created];
         setActiveGenerationSetSafely(undefined);
       } else {
-        const createdSet = await api.createGenerationSet({ job: jobPayload, count });
+        const createdSet = await api.createGenerationSet({ job: jobPayload, count }, 'panel');
         createdJobs = createdSet.jobs;
         setActiveGenerationSetSafely(createdSet);
       }
@@ -1099,8 +1100,30 @@ export default function GenerationPanel({
           ? `${t('generationSet')} ${t('queueQueued').toLowerCase()} · ${count}`
           : `${attachments.length > 0 ? t('useResultAsEditInput') : t('generate')} · ${t('queueQueued').toLowerCase()}`);
     } catch (error) {
+      setPendingSubmission((error as {pendingSubmission?: PendingSubmission})?.pendingSubmission);
       setMessage(error instanceof Error ? error.message : t('generationCreateFailed'));
     } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
+  };
+
+  const checkOriginalSubmission = async () => {
+    if (!pendingSubmission || submitting.current) return;
+    submitting.current = true;
+    setBusy(true);
+    try {
+      const original = await api.checkSubmission(pendingSubmission);
+      const jobs = 'jobs' in original ? original.jobs : [original];
+      invalidateGenerationRefreshRequests();
+      updateGenerationJobs(current => mergeGenerationJobs(current, jobs));
+      onQueueChangedRef.current?.();
+      setPendingSubmission(undefined);
+      setMessage('');
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
@@ -2478,6 +2501,15 @@ export default function GenerationPanel({
                       </button>
                     )}
                   </div>}
+                  {pendingSubmission && <div role="status">
+                    <span>上次提交的 {pendingSubmission.setCount ?? 1} 张图片尚未确认。</span>
+                    <button type="button" disabled={busy} onClick={() => void checkOriginalSubmission()}>检查原回执</button>
+                    <button type="button" disabled={busy} onClick={() => {
+                      api.releaseSubmission(pendingSubmission);
+                      setPendingSubmission(undefined);
+                      setMessage('');
+                    }}>我已检查历史，允许新的提交</button>
+                  </div>}
                   <div
                     ref={generationCountMenuRef}
                     className="generation-generate-split"
@@ -2496,7 +2528,7 @@ export default function GenerationPanel({
                       className="primary generation-primary-action"
                       type="button"
                       onClick={() => createJob(1)}
-                      disabled={busy || recipeBlocked || Boolean(compatibleError) || !selectedProviderCanGenerateDraft || !promptText.trim() || hasMissingTemplateValues}
+                      disabled={busy || !!pendingSubmission || recipeBlocked || Boolean(compatibleError) || !selectedProviderCanGenerateDraft || !promptText.trim() || hasMissingTemplateValues}
                        aria-label={`${t('generate')} 1`}
                      >{t('generate')}</button>
                     <button
@@ -2523,7 +2555,7 @@ export default function GenerationPanel({
                           generationCountFocusOnOpenRef.current = true;
                           setGenerationCountMenuOpen(true);
                         }}
-                        disabled={busy || recipeBlocked || Boolean(compatibleError) || !selectedProviderCanGenerateDraft || !promptText.trim() || hasMissingTemplateValues}
+                        disabled={busy || !!pendingSubmission || recipeBlocked || Boolean(compatibleError) || !selectedProviderCanGenerateDraft || !promptText.trim() || hasMissingTemplateValues}
                       ><ChevronDown size={17} aria-hidden="true" /></button>
                     {generationCountMenuOpen && (
                        <div id="generation-count-menu" className="generation-count-menu" role="menu" aria-label={t('generateVariations')}>

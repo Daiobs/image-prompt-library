@@ -49,6 +49,13 @@ function harness(t, component, initialProps = {}, options = {}) {
   return { posts, reads, receipts, saves, applied, storage, jobReads, imageReads, flush, find, unmount, AgentApiError, update(next) { Object.assign(props, next); render(); }, text: () => text(tree), get late() { return late; } };
 }
 
+test('a failed image with an unknown outcome cannot submit another paid retry', async t => {
+  const h = harness(t, 'AgentImageRetryButton', { job: { ...job(), metadata: { failure: { outcomeUnknown: true } } } });
+  await h.flush();
+  assert.equal(h.find('button', '重试图片'), undefined);
+  assert.equal(h.posts.length, 0);
+});
+
 test('actual Agent retry button delegates retained-result evidence to local recovery without creating a paid identity', async t => {
   const original={...job(),metadata:{local_result_recovery:{state:'pending',message:'图片已取得，本地保存记录待恢复。',can_recover:true}}};
   const recovered=[];const h=harness(t,'AgentImageRetryButton',{job:original,onRecovered:value=>recovered.push(value)});await h.flush();

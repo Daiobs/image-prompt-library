@@ -551,7 +551,10 @@ function uploadRetryFixture({ initial = item, failReadback = false, rollbackFail
   const h = harness({ item: rollbackFails ? undefined : initial, api: {
     createItem: async payload => { record = { ...structuredClone(item), ...payload, images: [], id: 'new-partial' }; return structuredClone(record); },
     updateItem: async (id, payload) => { writes.push(['metadata', id]); payloads.push(JSON.parse(JSON.stringify(payload))); record = { ...record, ...payloads.at(-1) }; return structuredClone(record); },
-    updateImages: async (id, images) => {
+    updateImages: async (id, { images, expected_images, removed_ids, item_update }) => {
+      assert.deepEqual(expected_images, record.images.map(({ id, role }) => ({ id, role })));
+      assert.deepEqual(removed_ids, record.images.filter(old => !images.some(image => image.id === old.id)).map(row => row.id));
+      record = { ...record, ...item_update };
       writes.push(['images', structuredClone(images)]);
       removed.push(...record.images.filter(old => !images.some(image => image.id === old.id)).map(image => image.id));
       record.images = images.map(image => ({ ...record.images.find(old => old.id === image.id), ...image }));
@@ -674,34 +677,73 @@ test('new-item rollback and readback failure still permit a safe refresh before 
 const imageRows = h => descendants(h.tree).filter(node => node.type === 'article' && node.props.className?.includes('item-image-manager-row'));
 const rowButton = (row, label) => descendants(row).find(node => node.type === 'button' && node.props['aria-label'] === label).props;
 
-test('metadata acknowledgement advances the prompt baseline even when saving image order fails', async () => {
+test('order and prompt share one acknowledgement so a failed order edit cannot partially save the prompt', async () => {
   const initial = { ...structuredClone(item), images: [item.images[0], { ...item.images[0], id: 'second-result' }] };
   let record = structuredClone(initial), failOrder = true;
   const payloads = [];
   const h = harness({ item: initial, api: {
-    updateItem: async (_id, payload) => {
-      payloads.push(JSON.parse(JSON.stringify(payload)));
-      record = { ...record, ...payloads.at(-1) };
-      return structuredClone(record);
-    },
-    updateImages: async (_id, images) => {
+    updateItem: async () => assert.fail('Saving metadata before the image check can partially apply an edit'),
+    updateImages: async (_id, {images, item_update}) => {
+      payloads.push(JSON.parse(JSON.stringify(item_update)));
       if (failOrder) { failOrder = false; throw Error('synthetic image-order failure'); }
+      record = { ...record, ...item_update };
       record.images = images.map(image => ({ ...record.images.find(old => old.id === image.id), ...image }));
       return structuredClone(record);
     },
   } });
   const prompt = () => h.find('textarea', props => props.placeholder === 'englishPromptPlaceholder');
-  prompt().onChange({ target: { value: 'B already saved' } });
+  prompt().onChange({ target: { value: 'B not yet saved' } });
   rowButton(imageRows(h)[1], 'setPrimaryImage').onClick(); await h.flush();
   await h.save(); await h.flush();
-  assert.equal(record.prompts[0].text, 'B already saved');
+  assert.equal(payloads[0].prompts[0].text, 'B not yet saved');
+  assert.equal(prompt().value, 'B not yet saved');
+  assert.deepEqual(record, initial);
   assert.equal(h.timers.length, 0);
   prompt().onChange({ target: { value: originalPrompt } }); await h.flush();
   await h.save(); await h.flush();
-  assert.equal(payloads[1].prompts?.[0].text, originalPrompt);
+  assert.equal('prompts' in payloads[1], false, 'original text still matches the last acknowledged baseline');
   assert.equal(record.prompts[0].text, originalPrompt);
   assert.deepEqual(record.images.map(image => image.id), ['second-result', 'original-image']);
   assert.deepEqual(h.events.uploads, []);
+});
+
+test('a stale image list cannot remove a concurrent upload, and explicit reload keeps draft text and attachments', async () => {
+  const initial = { ...structuredClone(item), images: [item.images[0], { ...item.images[0], id: 'second-result' }] };
+  const latest = { ...initial, images: [...initial.images, { ...item.images[0], id: 'new-result' }] };
+  const edits = [];
+  const h = harness({ item: initial, api: {
+    item: async () => latest,
+    updateItem: async () => assert.fail('metadata must not be submitted separately'),
+    updateImages: async (_id, edit) => {
+      edits.push(edit);
+      if (edits.length === 1) throw Error('item_images_changed');
+      return { ...latest, images: edit.images };
+    },
+  } });
+  const prompt = () => h.find('textarea', props => props.placeholder === 'englishPromptPlaceholder');
+  const attachment = image('local-draft.png');
+  prompt().onChange({ target: { value: 'Draft before conflict' } });
+  h.zone('reference').onDrop(dragEvent([attachment]));
+  rowButton(imageRows(h)[0], 'removeImage').onClick(); await h.flush();
+  await h.save(); await h.flush();
+  assert.deepEqual(edits[0].removed_ids, ['original-image']);
+  assert.deepEqual(edits[0].expected_images.map(i => i.id), ['original-image', 'second-result']);
+  assert.equal(edits[0].item_update.prompts[0].text, 'Draft before conflict');
+  assert.equal(h.find('button', props => props.children === 'saveReference').disabled, true);
+  assert.equal(imageRows(h).length, 1);
+  assert.equal(h.events.uploads.length, 0);
+  assert.equal(h.events.changed, 0);
+  assert.equal(h.timers.length, 0);
+  await h.find('button', props => props.children === 'reloadItemImages').onClick(); await h.flush();
+  assert.equal(prompt().value, 'Draft before conflict');
+  assert.equal(h.filename('reference'), attachment.name);
+  assert.equal(imageRows(h).length, 3);
+  rowButton(imageRows(h)[1], 'setPrimaryImage').onClick(); await h.flush();
+  await h.save(); await h.flush();
+  assert.deepEqual(edits[1].removed_ids, []);
+  assert.deepEqual(edits[1].images.map(i => i.id), ['second-result', 'original-image', 'new-result']);
+  assert.equal(edits[1].item_update.prompts[0].text, 'Draft before conflict');
+  assert.deepEqual(h.events.uploads, [[initial.id, attachment, 'reference_image']]);
 });
 
 test('partial upload reconciliation retains intentional image removal, cover and order before retry', async () => {

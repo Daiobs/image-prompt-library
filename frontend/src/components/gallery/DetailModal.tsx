@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Download, ImagePlus, RotateCcw, Square, X, MessageSquare } from 'lucide-react';
-import { api, mediaUrl } from '../../api/client';
+import { api, mediaUrl, type GalleryVersion } from '../../api/client';
 import type { GenerationJobRecord, ItemSummary } from '../../types';
 import type { Translator } from '../../utils/i18n';
 import { galleryJobPrompt, galleryStatus } from '../../utils/galleryRecipe';
@@ -22,6 +22,7 @@ interface Props {
   onReuse: (job: GenerationJobRecord, edit?: boolean) => void;
   onSendToAgent?: (job: GenerationJobRecord, intent: 'reference' | 'conversation') => void;
   onLightbox: () => void;
+  onVersion?: (id: string) => void;
 }
 
 const AUTO_TITLE_KEY = 'ipl:gallery-auto-title:v1';
@@ -39,7 +40,8 @@ function parameter(value: unknown) {
     ? String(value) : '未记录';
 }
 
-export default function DetailModal({ job, t, onClose, onChange, onAccepted, onReuse, onSendToAgent, onLightbox }: Props) {
+export default function DetailModal({ job, t, onClose, onChange, onAccepted, onReuse, onSendToAgent, onLightbox, onVersion }: Props) {
+  const [versions, setVersions] = useState<GalleryVersion[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [title, setTitle] = useState('');
@@ -56,6 +58,16 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
   const {containerRef,handleModalKeyDown}=useModalFocus<HTMLDivElement>(onClose,{fallbackFocusSelector:'.pg-gallery:not([hidden]) .gallery-history-trigger'});
 
   useEffect(() => () => { copyRequestRef.current += 1; }, []);
+
+  useEffect(() => {
+    if (!onVersion) return;
+    let active = true;
+    api.generationVersions(job.id)
+      .then(rows => { if (active) setVersions(rows); })
+      .catch(() => { if (active) setError('无法读取编辑版本，请重新打开详情。'); });
+    return () => { active = false; };
+  }, [job.id, job.status, Boolean(onVersion)]);
+  const numbers = new Map(versions.map((row, index) => [row.id, index + 1]));
 
   useEffect(() => {
     if (!saveOpen || !attachMode) return;
@@ -90,7 +102,8 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
   const inputs = recipeInputs(job, mediaUrl);
   const requested = { ...job.parameters, ...record(job.metadata?.requested) };
   const recovery = localResultRecovery(job);
-  const status = localResultRecoveryLabel(job) || galleryStatus[job.status] || job.status;
+  const unknown = job.status === 'failed' && record(job.metadata?.failure).outcomeUnknown === true;
+  const status = localResultRecoveryLabel(job) || (unknown ? '结果待核对' : galleryStatus[job.status] || job.status);
   const actualSize = canUse && job.result_width && job.result_width > 0 && job.result_height && job.result_height > 0
     ? `${job.result_width} × ${job.result_height}` : '';
   const parameterRows: Array<[string, unknown]> = [
@@ -150,6 +163,21 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
         <div className="pg-detail-info">
           <div className="pg-detail-scroll">
             <div className="pg-detail-heading"><span>生成详情</span><span className={`pg-detail-status ${job.status}`}>{status}</span></div>
+            {versions.length > 1 && <nav className="pg-detail-versions" aria-label="编辑版本">
+              {versions.map(({id, status, parent_id}, index) => {
+                const parent = parent_id && numbers.get(parent_id);
+                const label = galleryStatus[status] || status;
+                const current = id === job.id;
+                return <button key={id} type="button" aria-current={current ? 'true' : undefined}
+                  aria-label={`查看 V${index + 1} · ${label}`}
+                  title={parent ? `从 V${parent} 编辑 · ${label}` : `初始版本 · ${label}`}
+                  disabled={current || busy || saveOpen || status === 'discarded'}
+                  onClick={() => onVersion?.(id)}>
+                  V{index + 1}{parent && parent !== index ? ` ← V${parent}` : ''}
+                  {status !== 'succeeded' && ` · ${label}`}
+                </button>;
+              })}
+            </nav>}
             {agentSource && (onSendToAgent ? <button className="pg-detail-agent-source" aria-label="返回 Agent 会话" onClick={() => onSendToAgent(job, 'conversation')}><MessageSquare size={14}/>来自 Agent · 返回会话</button> : <p className="pg-detail-agent-source">来自 Agent</p>)}
             <section className="pg-detail-section" aria-label="输入内容">
               <div className="pg-detail-section-heading"><h3>输入内容</h3><button className={`pg-detail-copy${copied ? ' is-copied' : ''}`} aria-label={copied ? '已复制提示词' : '复制提示词'} title={copied ? '已复制提示词' : '复制提示词'} onClick={() => void copyPrompt()}>{copied ? <Check size={16}/> : <Copy size={16}/>}<span role="status" aria-live="polite">{copied ? '已复制' : '复制'}</span></button></div>
@@ -168,7 +196,7 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
             <details className="pg-detail-provenance"><summary>请求配方与来源</summary><dl><dt>供应商</dt><dd>{parameter(job.parameters?.compatible_profile_name || job.provider)}</dd><dt>请求模型</dt><dd>{parameter(job.model)}</dd><dt>任务 ID</dt><dd>{job.id}</dd></dl><pre>{JSON.stringify(job.parameters, null, 2)}</pre></details>
             <p className="pg-detail-created">创建于 <time dateTime={job.created_at}>{new Date(job.created_at).toLocaleString()}</time></p>
             {job.accepted_image_id && <p className="pg-detail-saved"><Check size={14}/>已收录到 Library，重复操作不会再次创建资产。</p>}
-            {job.status === 'failed' && !recovery && <p className="pg-note">需要再次生成时请先恢复配方。重新提交可能收费，不会自动重试。</p>}
+            {job.status === 'failed' && !recovery && <p className="pg-note">{unknown ? t('generationVerifyReceipt') : '需要再次生成时请先恢复配方。重新提交可能收费，不会自动重试。'}</p>}
           </div>
           <div className="pg-detail-bottom">
             {error && <p role="alert" className="pg-error">{error}</p>}

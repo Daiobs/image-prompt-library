@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { CheckCircle2, Clock3, History, ImageOff, ImagePlus, ListTodo, Maximize2, Trash2, X, XCircle } from 'lucide-react';
 import { api, mediaUrl } from '../api/client';
 import type { GenerationJobRecord, GenerationJobSetRecord, GenerationJobStatusCounts, GenerationProviderQueueState } from '../types';
-import { generationFailure, generationModerationGuidance } from '../utils/generationFailures';
+import { canRetryFailedJob, generationFailure, generationModerationGuidance } from '../utils/generationFailures';
 import { providerPauseSeconds } from '../utils/generationSets';
 import { mapGenerationRetryJob, rememberGenerationReviewOpenContext, resolveGenerationRetryGroup } from '../utils/generationSiblings';
 import { readGenerationQueueHistory, saveGenerationQueueHistory, clearGenerationQueueHistory, beginGenerationQueueMutation, generationQueueMutationPending, subscribeGenerationQueueMutation } from '../utils/generationQueueHistory';
@@ -225,10 +225,6 @@ const QUEUE_FOCUSABLE_SELECTOR = 'button:not([disabled]), a[href], input:not([di
 function retriedByJobId(job: GenerationJobRecord) {
   const value = job.metadata?.retried_by_generation_job_id;
   return typeof value === 'string' && value ? value : '';
-}
-
-function canRetryFailedJob(job: GenerationJobRecord) {
-  return job.status === 'failed' && !retriedByJobId(job) && !localResultRecovery(job);
 }
 
 function canDiscardTransientResult(job: GenerationJobRecord) {

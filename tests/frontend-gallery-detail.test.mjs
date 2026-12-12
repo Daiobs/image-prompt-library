@@ -52,7 +52,7 @@ function harness(t, job, overrides = {}) {
   }, { localStorage: overrides.storage ?? { getItem: () => null, setItem() {} }, setTimeout(callback) { timers.push(callback); return timers.length; }, clearTimeout(id) { timers[id - 1] = undefined; } });
   function render() {
     cursor = 0; dirty = false;
-    tree = DetailModal({ job, t: key => key, onClose() {}, onLightbox() {}, onChange: () => events.changed++, onAccepted: (id, autoTitle) => { events.accepted.push(id); events.naming.push(autoTitle); }, onReuse: (...args) => events.reused.push(args) });
+    tree = DetailModal({ job, t: key => key, onClose() {}, onLightbox() {}, onChange: () => events.changed++, onAccepted: (id, autoTitle) => { events.accepted.push(id); events.naming.push(autoTitle); }, onReuse: (...args) => events.reused.push(args), onVersion: overrides.onVersion });
     effects.splice(0).forEach(effect => effect());
   }
   async function flush() { for (let i = 0; i < 20; i++) { if (dirty) render(); await Promise.resolve(); } if (dirty) render(); }
@@ -100,6 +100,21 @@ test('detail copy preserves exact text and changes only local copy feedback with
   const config = h.find('dl', props => props.className === 'pg-detail-parameters');
   const rows = descendants({ props: config }).filter(node => node.type === 'div' && node.props.children?.[0]?.type === 'dt');
   assert.equal(rows.find(node => node.props.children[0].props.children === '请求质量').props.children[1].props.children, 'high');
+});
+
+test('versions select an earlier result without generating or saving, including from a failed edit', async t => {
+  const selected = [];
+  const versions = [{id:'initial',parent_id:null,status:'succeeded'}, {id:'older',parent_id:'initial',status:'accepted'},
+    {id:job.id,parent_id:'older',status:'failed'}, {id:'alternative',parent_id:'initial',status:'succeeded'}];
+  const h = harness(t, {...job, status:'failed', result_path:null}, {
+    onVersion:id=>selected.push(id),
+    api:{ generationVersions:async id=>{ assert.equal(id, job.id);return versions; } },
+  });
+  await h.flush();
+  assert.ok(h.find('button', props => props['aria-current'] === 'true' && props.title.includes('V2')));
+  h.find('button', props => props['aria-label'] === '查看 V2 · 已收录').onClick();
+  assert.deepEqual(selected, ['older']);
+  assert.deepEqual(h.events.writes, []);assert.deepEqual(h.events.reused, []);
 });
 
 test('detail copy failure clears previous success feedback', async t => {

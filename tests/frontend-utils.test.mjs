@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
+import { setReceipt } from './frontend-generation-submission-fixture.mjs';
 
 async function importTypescript(relativePath) {
   const source = await readFile(new URL(relativePath, import.meta.url), 'utf8');
@@ -574,6 +575,7 @@ test('transparency conflicts are blocked and compression zero survives JSON seri
 
 test('actual frontend API serializes frozen single/batch/edit recipes and preserves prompt bytes', async () => {
   let source = await readFile(new URL('../frontend/src/api/client.ts', import.meta.url), 'utf8');
+  source = source.replace(/import \{[^\n]+\} from '\.\/generationSubmission';/, (await readFile(new URL('../frontend/src/api/generationSubmission.ts', import.meta.url), 'utf8')).replaceAll('export ', ''));
   const readSource = await readFile(new URL('../frontend/src/api/readJson.ts', import.meta.url), 'utf8');
   source = source.replace("import { readJson } from './readJson';", readSource.replaceAll('export ', ''));
   const captureSource = await readFile(new URL('../frontend/src/utils/quickCapture.ts', import.meta.url), 'utf8');
@@ -583,7 +585,11 @@ test('actual frontend API serializes frozen single/batch/edit recipes and preser
   const { api } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
   const originalFetch = globalThis.fetch;
   const requests = [];
-  globalThis.fetch = async (url, init) => { requests.push({ url, body: JSON.parse(init.body) }); return { ok: true, json: async () => ({}) }; };
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    requests.push({ url, body });
+    return Response.json(url.endsWith('/sets') ? setReceipt(body.count) : {id: 'single'});
+  };
   try {
     const recipe = { model: IMAGE25_MODELS[3], quality: 'xhigh', size: '2160x3840', background: 'transparent', output_format: 'webp', output_compression: 0 };
     const prompt = '  A simple object.\n\nKeep original text.  \n';
@@ -766,6 +772,7 @@ test('a rejected older metadata read cannot remove a fresh in-flight request', a
 
 test('history and batch API fresh reads retain filter parameters and bypass the pre-mutation response', async () => {
   let source = await readFile(new URL('../frontend/src/api/client.ts', import.meta.url), 'utf8');
+  source = source.replace(/import \{[^\n]+\} from '\.\/generationSubmission';/, (await readFile(new URL('../frontend/src/api/generationSubmission.ts', import.meta.url), 'utf8')).replaceAll('export ', ''));
   const readSource = await readFile(new URL('../frontend/src/api/readJson.ts', import.meta.url), 'utf8');
   source = source.replace("import { readJson } from './readJson';", readSource.replaceAll('export ', ''));
   const captureSource = await readFile(new URL('../frontend/src/utils/quickCapture.ts', import.meta.url), 'utf8');

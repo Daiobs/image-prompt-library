@@ -8,8 +8,24 @@ export type GenerationFailureKind =
 import type { Translator } from './i18n';
 
 type GenerationFailureSource = {
+  status?: string;
+  provider?: string;
   metadata?: Record<string, unknown>;
 };
+
+function outcomeUnknown(job: GenerationFailureSource) {
+  return job.metadata?.restored_outcome_unknown === true
+    || (job.metadata?.failure as { outcomeUnknown?: boolean } | undefined)?.outcomeUnknown === true;
+}
+
+export function canRetryFailedJob(job?: GenerationFailureSource) {
+  const metadata = job?.metadata;
+  return job?.status === 'failed' && !outcomeUnknown(job)
+    && !metadata?.retried_by_generation_job_id && !metadata?.local_result_recovery
+    && !metadata?.agent && !metadata?.agentRetry && !metadata?.latestRetryJobId
+    && job.provider !== 'agent_native' && job.provider !== 'agent_native_batch'
+    && (metadata?.error_diagnostics as { configuration_reason?: string } | undefined)?.configuration_reason !== 'queued_target_changed';
+}
 
 const FAILURE_GUIDANCE: Record<GenerationFailureKind, { title: string; guidance: string }> = {
   policy_violation: {
@@ -43,7 +59,13 @@ const FAILURE_TRANSLATION_KEYS: Record<GenerationFailureKind, { title: Parameter
 };
 
 export function generationFailure(job: GenerationFailureSource, t?: Translator) {
-  const rawKind = job.metadata?.error_kind;
+  if (outcomeUnknown(job)) return {
+    kind: 'unknown' as const,
+    title: t ? t('generationOutcomeUnknown') : 'Image request outcome unknown',
+    guidance: t ? t('generationVerifyReceipt') : 'Check the original request with your provider before submitting again.',
+  };
+  const rawKind = (job.metadata?.failure as { kind?: string } | undefined)?.kind === 'moderation'
+    ? 'policy_violation' : job.metadata?.error_kind;
   const kind: GenerationFailureKind = typeof rawKind === 'string' && Object.hasOwn(FAILURE_GUIDANCE, rawKind)
     ? rawKind as GenerationFailureKind
     : 'unknown';

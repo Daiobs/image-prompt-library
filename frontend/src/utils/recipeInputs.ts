@@ -1,7 +1,7 @@
 export type RecipeInput = {
   id: string; name: string; source: 'uploaded' | 'generated_result' | 'library';
   previewUrl: string; dataUrl?: string; resultPath?: string; imageId?: string;
-  sourceItemId?: string; role?: string; missing?: boolean;
+  sourceItemId?: string; role?: string; missing?: boolean; editParentId?: string;
 };
 
 /** Keep missing inputs as ordered slots: a partial recipe must never become text-to-image. */

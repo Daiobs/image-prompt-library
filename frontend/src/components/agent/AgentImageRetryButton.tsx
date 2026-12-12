@@ -19,9 +19,11 @@ export default function AgentImageRetryButton({ job, conversationId, config, sel
   const [pending, setPending] = useState(() => readImageRetries(localStorage).find(row => row.sourceJobId === job.id && row.conversationId === conversationId));
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const running = useRef(false), alive = useRef(true);
+  const unknown = job.metadata?.restored_outcome_unknown === true
+    || (job.metadata?.failure as { outcomeUnknown?: boolean } | undefined)?.outcomeUnknown === true;
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   async function retry() {
-    if (localResultRecovery(job)) return;
+    if (localResultRecovery(job) || unknown && !pending) return;
     if (running.current || disabled && !pending) return;
     running.current = true; setBusy(true); setError('');
     let entry = pending;
@@ -70,5 +72,6 @@ export default function AgentImageRetryButton({ job, conversationId, config, sel
     } finally { running.current = false; if (alive.current) setBusy(false); }
   }
   if (localResultRecovery(job)) return <LocalResultRecovery job={job} onRecovered={onRecovered} />;
+  if (unknown && !pending) return null;
   return <span className="agent-image-retry"><button type="button" aria-label={pending ? '检查图片重试状态' : '重试图片'} title={pending ? '检查原重试状态，不会再次生成' : '重试：保留提示词和参考图，使用当前生图设置'} disabled={busy || Boolean(disabled && !pending)} onClick={() => void retry()}>{busy ? <LoaderCircle className="spin" size={15} /> : <RotateCcw size={15} />}</button>{error && <span className="agent-error" role="alert">{error}</span>}</span>;
 }
