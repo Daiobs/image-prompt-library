@@ -72,6 +72,6 @@ export default function AgentImageRetryButton({ job, conversationId, config, sel
     } finally { running.current = false; if (alive.current) setBusy(false); }
   }
   if (localResultRecovery(job)) return <LocalResultRecovery job={job} onRecovered={onRecovered} />;
-  if (unknown && !pending) return null;
+  if ((unknown || job.metadata?.retry_lineage_blocked) && !pending) return null;
   return <span className="agent-image-retry"><button type="button" aria-label={pending ? '检查图片重试状态' : '重试图片'} title={pending ? '检查原重试状态，不会再次生成' : '重试：保留提示词和参考图，使用当前生图设置'} disabled={busy || Boolean(disabled && !pending)} onClick={() => void retry()}>{busy ? <LoaderCircle className="spin" size={15} /> : <RotateCcw size={15} />}</button>{error && <span className="agent-error" role="alert">{error}</span>}</span>;
 }

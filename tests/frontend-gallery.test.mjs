@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
-import { IDBFactory } from 'fake-indexeddb';
+import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
 import { clientCode, setReceipt, submissionClient } from './frontend-generation-submission-fixture.mjs';
 
 const modules = new Map();
@@ -24,6 +24,7 @@ async function loadTs(relative) {
 const recipe = await loadTs('../frontend/src/utils/galleryRecipe.ts');
 const agentGalleryBridge = await loadTs('../frontend/src/utils/agentGalleryBridge.ts');
 const drafts = await loadTs('../frontend/src/utils/galleryDraft.ts');
+const localRecovery = await loadTs('../frontend/src/utils/localResultRecovery.ts');
 const compatible = await loadTs('../frontend/src/utils/compatibleRecipe.ts');
 const references = await loadTs('../frontend/src/utils/recipeInputs.ts');
 const preferences = await loadTs('../frontend/src/utils/generationPreferences.ts');
@@ -850,6 +851,94 @@ for (const count of [1,3]) test(`a restored saved draft in another tab checks it
   assert.ok(images.every(image => !('data_url' in image)));
 });
 
+async function seedLegacyDraft(t) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: new IDBFactory() });
+  t.after(() => { if (previous) Object.defineProperty(globalThis, 'indexedDB', previous); else delete globalThis.indexedDB; });
+  const legacy = recipe.draftFromJob(historicalJob(), [input('first'),input('second')]);
+  delete legacy.draftId;
+  const db = await new Promise((resolve, reject) => {
+    const request = indexedDB.open('image-prompt-library-workspace-draft', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('draft');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  t.after(() => db.close());
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction('draft', 'readwrite');
+    tx.objectStore('draft').put(legacy, 'current');
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+  });
+  const stored = () => new Promise((resolve, reject) => {
+    const request = db.transaction('draft').objectStore('draft').get('current');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  return {legacy, stored};
+}
+
+test('concurrent legacy draft readers share a committed ID before a batch can race a single image', async t => {
+  const {legacy,stored} = await seedLegacyDraft(t);
+  const [a,b] = await Promise.all([drafts.readGalleryDraft(),drafts.readGalleryDraft()]);
+  const calls = [], shared = new Map();
+  const send = async (url, init) => {
+    calls.push([init.method, url]);
+    if (calls.length < 3) throw Error('lost POST and first check');
+    return Response.json(init.method === 'POST' ? historicalJob() : setReceipt(3));
+  };
+  const first = submissionClient(send,shared), second = submissionClient(send,shared);
+  await assert.rejects(first.createGenerationSet({job:recipe.galleryPayload(a,4),count:3},'gallery',a.draftId),
+    error => error.pendingSubmission?.setCount === 3);
+  const action = first.pendingGeneration('gallery');
+  await assert.rejects(second.createGenerationJob(recipe.galleryPayload(b,4),'gallery',b.draftId),
+    error => error.pendingSubmission?.id === action.id);
+  assert.match(a.draftId,/^[a-f0-9-]{36}$/);
+  assert.equal(a.draftId,b.draftId);
+  assert.equal((await stored()).draftId,a.draftId);
+  assert.deepEqual(recipe.galleryPayload(a,4),recipe.galleryPayload(legacy,4));
+  const reopened = await drafts.readGalleryDraft();
+  const third = submissionClient(send,shared);
+  assert.deepEqual(await third.checkSubmission(third.pendingGeneration('gallery',reopened.draftId)),setReceipt(3));
+  assert.deepEqual(calls.map(([method])=>method),['POST','GET','GET']);
+  assert.equal(calls[2][1],'/api/generation-jobs/submissions/'+action.id);
+});
+
+test('an aborted legacy draft ID write cannot publish a provisional ID or overwrite the saved draft', async t => {
+  const {legacy,stored} = await seedLegacyDraft(t);
+  const put = IDBObjectStore.prototype.put;
+  const abort = t.mock.method(IDBObjectStore.prototype,'put',function(...args) {
+    const request = put.apply(this,args);
+    request.onsuccess = () => this.transaction.abort();
+    return request;
+  });
+  await assert.rejects(drafts.readGalleryDraft());
+  assert.deepEqual(await stored(),legacy);
+  abort.mock.restore();
+  assert.ok((await drafts.readGalleryDraft()).draftId);
+});
+
+test('legacy draft storage failure blocks generation and automatic writes without discarding the original', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let settings;
+  const h = inputHarness(t,{preferences:{persistInputOnRestart:true}, onImageSettingsChange:value=>settings=value}, {}, {
+    readGalleryDraft:async()=>{throw Error('draft transaction aborted');},
+  });
+  await h.flush();
+  h.find('textarea','画廊提示词').onChange({target:{value:originalPrompt}}); await h.flush();
+  h.find('button','生成图片').onClick(); await h.flush();
+  t.mock.timers.tick(400); await h.flush();
+  assert.equal(h.find('button','生成图片').disabled,true);
+  assert.match(children(h.tree).find(node=>node.props?.role==='status'&&node.type==='p').props.children,/草稿/);
+  assert.deepEqual(h.state.persisted,[]);
+  assert.deepEqual(h.state.posts,[]);
+  assert.equal(settings.unavailable,undefined,'a Gallery draft failure does not disable independent Agent image settings');
+  h.update({preferences:{persistInputOnRestart:false}}); await h.flush();
+  t.mock.timers.tick(400); await h.flush();
+  assert.equal(h.find('button','生成图片').disabled,false);
+  assert.deepEqual(h.state.persisted,[]);
+});
+
 test('the same persisted draft cannot be submitted concurrently with a different image count', async () => {
   const draftId = crypto.randomUUID(), shared = new Map(), posts = [];
   const started = deferred(), complete = deferred();
@@ -1273,6 +1362,7 @@ function workspaceHarness(t, api, overrides = {}, environment = {}) {
     '../ToolbarSelect': { __esModule: true, default: 'ToolbarSelect' },
     '../../utils/generationSiblings': generationSiblings,
     '../../utils/galleryHistory': history,
+    '../../utils/localResultRecovery': localRecovery,
     '../../utils/generationQueueHistory': queueHistory,
     // Grouping/retry collapsing has separate real-component coverage in explore-view.test.mjs.
     '../GenerationQueueDrawer': { __esModule: true, default: 'GenerationQueueDrawer', groupGenerationQueueJobs: jobs => [...new Set(jobs.map(job => job.generation_group_id))].map(id => ({ generationGroupId: id, jobs: jobs.filter(job => job.generation_group_id === id) })) },
@@ -1730,6 +1820,62 @@ test('a locally recovered off-page version refreshes in place and never replaces
   h.node('DetailModal').onVersion(root.id); await h.flush();
   apply(done); await h.flush();
   assert.equal(h.node('DetailModal').job.id, root.id);
+});
+
+test('returning to an off-page version before local recovery finishes can reconcile without its unmounted button', async t => {
+  t.mock.timers.enable({apis:['setInterval']});
+  const b = historicalJob({id:'B'}), reads = [];
+  const a = historicalJob({id:'A',status:'failed',result_path:null,
+    metadata:{local_result_recovery:{state:'pending',can_recover:true}}});
+  const done = {...a,metadata:{},status:'succeeded',result_path:'generation-results/A/file.png'};
+  let version = a;
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({jobs:[b],total:1}),
+    generationJob: async id => { reads.push(id); return id === b.id ? b : version; },
+  },{}, {document:{visibilityState:'visible'}});
+  await h.flush();
+  h.node('TaskGrid').onOpen(a); await h.flush();
+  const invalidate = h.node('DetailModal').onChange;
+  h.node('DetailModal').onVersion(b.id); await h.flush();
+  h.node('DetailModal').onVersion(a.id); await h.flush();
+  for(let i=0;i<3;i++) { t.mock.timers.tick(4000); await h.flush(); }
+  assert.deepEqual(reads,['A','B','A'], 'pending local evidence alone must not create indefinite polling');
+  // The first recovery control is gone. Only the authoritative record changed.
+  version = done;
+  invalidate(); await h.flush();
+  assert.deepEqual(h.node('DetailModal').job,done);
+  for(let i=0;i<3;i++) {
+    h.node('button',p=>p['aria-label']==='刷新生成历史').onClick(); await h.flush();
+  }
+  assert.deepEqual(h.node('DetailModal').job,done);
+  assert.deepEqual(reads,['A','B','A','A']);
+});
+
+for (const when of ['reopening','refreshing']) test(`a slow off-page recovery read while ${when} cannot leave an obsolete failed version`, async t => {
+  t.mock.timers.enable({apis:['setInterval']});
+  const b = historicalJob({id:'B'}), reads = [], delayed=deferred();
+  const a = historicalJob({id:'A',status:'failed',result_path:null,
+    metadata:{local_result_recovery:{state:'pending',can_recover:true}}});
+  const done = {...a,metadata:{},status:'succeeded',result_path:'generation-results/A/file.png'};
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({jobs:[b],total:1}),
+    generationJob: async (id,opts) => {
+      reads.push([id,!!opts?.fresh]);
+      if(id==='B')return b;
+      if(reads.length===3&&when==='reopening'||reads.length===4&&when==='refreshing')return delayed.promise;
+      return reads.length===4?done:a;
+    },
+  },{}, {document:{visibilityState:'visible'}});
+  await h.flush();
+  h.node('TaskGrid').onOpen(a); await h.flush();
+  const invalidate = h.node('DetailModal').onChange;
+  h.node('DetailModal').onVersion(b.id); await h.flush();
+  h.node('DetailModal').onVersion(a.id); await h.flush();
+  invalidate(); await h.flush();
+  t.mock.timers.tick(4000); await h.flush();
+  delayed.resolve(when==='reopening'?a:done); await h.flush();
+  assert.deepEqual(h.node('DetailModal').job,done);
+  assert.deepEqual(reads,[['A',false],['B',false],['A',false],['A',true]]);
 });
 
 test('selected running versions outside the page refresh until terminal without overwriting another selection', async t => {

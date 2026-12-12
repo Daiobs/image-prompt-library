@@ -704,7 +704,16 @@ def _validate_referenced_paths(conn: sqlite3.Connection, library: Path, hashes: 
             if not isinstance(digest, str) or actual != digest.lower():
                 raise _error(f"Database {label} SHA-256 does not match the archived file: {value}")
 
+    def frozen_path(value: Any) -> Any:
+        # Old database entries kept the caller's OS separators and dot
+        # segments. PurePosixPath preserves ".." and absolute roots for
+        # rejection below. Archive member spelling remains strict.
+        if isinstance(value, str):
+            return PurePosixPath(value.replace("\\", "/")).as_posix()
+        return value
+
     def frozen_reference(path: Any, digest: Any) -> None:
+        path = frozen_path(path)
         if (not isinstance(path, str) or not path.startswith("generation-references/")
                 or len(PurePosixPath(path).parts) < 3):
             raise _error("Invalid frozen generation reference path")
@@ -727,7 +736,7 @@ def _validate_referenced_paths(conn: sqlite3.Connection, library: Path, hashes: 
         # lineage, not a dependency on keeping a discarded original around.
         for spec in records(parameters.get("input_images")):
             path = spec.get("result_path")
-            if "frozen_sha256" in spec or (isinstance(path, str) and path.startswith("generation-references/")):
+            if "frozen_sha256" in spec or (isinstance(path, str) and frozen_path(path).startswith("generation-references/")):
                 frozen_reference(path, spec.get("frozen_sha256"))
         copies = metadata.get("reference_image_copies")
         retry = metadata.get("agentRetry")

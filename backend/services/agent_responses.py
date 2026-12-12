@@ -10,7 +10,7 @@ import json
 from contextlib import contextmanager, suppress
 import httpx
 from backend.services.agent_repository import AgentError, encoded
-from backend.services.agent_diagnostics import safe_diagnostics
+from backend.services.agent_diagnostics import classify_failure, safe_diagnostics
 
 MAX_RESPONSE_BYTES = 80 * 1024 * 1024
 
@@ -32,13 +32,28 @@ def response_stream(client, *args, is_complete, text_provider=None, **kwargs):
             raise
 
 
+def response_failure(source, *, event_type=None, secrets=()):
+    """A generic stream error or an acceptance receipt cannot release a paid replay."""
+    error = source.get('error') or (source if event_type == 'error' else None)
+    diagnostics = safe_diagnostics({'error': error}, secrets=secrets, allow_message=True)
+    status = source.get('status')
+    rejected = (classify_failure(diagnostics)['kind'] in {'quota', 'model_unsupported', 'moderation'}
+                or diagnostics.get('error', {}).get('code') in {
+                    'rate_limit_exceeded', 'invalid_api_key', 'authentication_error', 'permission_error',
+                    'invalid_request_error', 'image_generation_user_error'})
+    if status in ('failed', 'incomplete', 'cancelled') or (
+            status is None and (event_type in ('response.failed', 'response.incomplete') or rejected)):
+        return AgentError('upstream_error', 'Responses 未成功完成；不会自动重试。', diagnostics=diagnostics)
+    return AgentError('upstream_outcome_unknown', '尚未收到 Responses 最终结果；请核对原请求，不会自动重试。',
+                      diagnostics={**diagnostics, 'category': 'incomplete_stream'})
+
+
 def validate_response_payload(payload, *, require_completed=False, secrets=()):
     if not isinstance(payload, dict) or not isinstance(payload.get("output", []), list):
-        raise AgentError("upstream_error", "Responses 返回格式无效。")
+        raise AgentError("upstream_outcome_unknown", "Responses 返回格式无效，无法确认最终结果。")
     status = payload.get("status")
-    if payload.get("error") or status not in ({"completed"} if require_completed else {None, "completed"}):
-        raise AgentError("upstream_error", "Responses 未成功完成；不会自动重试。",
-                         diagnostics=safe_diagnostics({'error': payload.get('error')}, secrets=secrets, allow_message=True))
+    if payload.get("error") or status not in (("completed",) if require_completed else (None, "completed")):
+        raise response_failure(payload, secrets=secrets)
     return payload
 
 
@@ -69,8 +84,7 @@ def read_native_response(response, check_running, *, secrets=()):
         kind = event.get("type")
         if kind in {"error", "response.failed", "response.incomplete"}:
             source = event.get('response') if isinstance(event.get('response'), dict) else event
-            raise AgentError("upstream_error", "原生图片响应未成功完成；不会自动重试。",
-                             diagnostics=safe_diagnostics({'error': source.get('error') or source}, secrets=secrets, allow_message=True))
+            raise response_failure(source, event_type=kind, secrets=secrets)
         if kind == "response.output_item.done":
             item = event.get("item")
             if isinstance(item, dict) and item.get("id"):

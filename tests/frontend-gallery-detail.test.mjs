@@ -70,6 +70,16 @@ const job = {
   metadata: { requested: { quality: 'high', moderation: 'low' }, decoded_image: { width: 941, height: 1676, format: 'webp' } },
 };
 
+test('a detached detail recovery requests workspace invalidation without replaying an old job', async t => {
+  const pending = {...job, status:'failed', result_path:null,metadata:{
+    local_result_recovery:{state:'pending',can_recover:true}}};
+  const h = harness(t,pending);
+  h.find('local-result-recovery').onRefreshRequired();
+  assert.equal(h.events.changed,1);
+  assert.equal(h.events.updated,undefined);
+  assert.deepEqual(h.events.writes,[]);
+});
+
 test('actual Gallery detail gives retained results a local action without supplier-failure or paid-resubmission guidance', async t => {
   const pending = { ...job, status: 'failed', result_path: null, error: 'Old generic provider failure', metadata: {
     local_result_recovery: { state: 'pending', message: '图片已取得，本地保存记录待恢复。', can_recover: true } } };

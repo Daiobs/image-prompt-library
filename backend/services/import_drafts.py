@@ -149,43 +149,47 @@ class ImportDraftRepository:
         self.items = ItemRepository(self.library_path)
 
     def create_draft(self, payload: ImportDraftCreate) -> ImportDraftRecord:
+        with connect(self.library_path) as conn:
+            return self.insert_draft(conn, payload)
+
+    def insert_draft(self, conn: sqlite3.Connection, payload: ImportDraftCreate) -> ImportDraftRecord:
+        """Insert and validate the record inside the caller's transaction."""
         draft_id = new_id("drf")
         timestamp = now()
-        duplicate_of = self._find_duplicate(payload)
+        duplicate_of = self._find_duplicate(payload, conn=conn)
         status = "duplicate" if duplicate_of else "staged"
-        with connect(self.library_path) as conn:
-            conn.execute(
-                """
-                INSERT INTO import_drafts(
-                    id,status,source_type,source_name,source_url,source_ref,source_path,title,model,author,
-                    suggested_cluster_name,suggested_tags,prompts,media,warnings,confidence,
-                    duplicate_of_item_id,created_at,updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    draft_id,
-                    status,
-                    payload.source_type,
-                    payload.source_name,
-                    payload.source_url,
-                    payload.source_ref,
-                    payload.source_path,
-                    payload.title,
-                    payload.model,
-                    payload.author,
-                    payload.suggested_cluster_name,
-                    _to_json(payload.suggested_tags),
-                    _to_json(payload.prompts),
-                    _to_json(payload.media),
-                    _to_json(payload.warnings),
-                    payload.confidence,
-                    duplicate_of,
-                    timestamp,
-                    timestamp,
-                ),
-            )
-            conn.commit()
-        return self.get_draft(draft_id)
+        conn.execute(
+            """
+            INSERT INTO import_drafts(
+                id,status,source_type,source_name,source_url,source_ref,source_path,title,model,author,
+                suggested_cluster_name,suggested_tags,prompts,media,warnings,confidence,
+                duplicate_of_item_id,created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                draft_id,
+                status,
+                payload.source_type,
+                payload.source_name,
+                payload.source_url,
+                payload.source_ref,
+                payload.source_path,
+                payload.title,
+                payload.model,
+                payload.author,
+                payload.suggested_cluster_name,
+                _to_json(payload.suggested_tags),
+                _to_json(payload.prompts),
+                _to_json(payload.media),
+                _to_json(payload.warnings),
+                payload.confidence,
+                duplicate_of,
+                timestamp,
+                timestamp,
+            ),
+        )
+        row = conn.execute("SELECT * FROM import_drafts WHERE id=?", (draft_id,)).fetchone()
+        return self._record_from_row(row)
 
     def get_draft(self, draft_id: str) -> ImportDraftRecord:
         with connect(self.library_path) as conn:

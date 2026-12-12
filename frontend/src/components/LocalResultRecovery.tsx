@@ -4,8 +4,9 @@ import type { GenerationJobRecord } from '../types';
 import { localResultRecovery } from '../utils/localResultRecovery';
 
 /** This action only registers retained bytes on the same job; it never generates. */
-export default function LocalResultRecovery({ job, disabled = false, onRecovered }: {
+export default function LocalResultRecovery({ job, disabled = false, onRecovered, onRefreshRequired }: {
   job: GenerationJobRecord; disabled?: boolean; onRecovered?: (job: GenerationJobRecord) => void;
+  onRefreshRequired?: () => void;
 }) {
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const lock = useRef(false), alive = useRef(true), identity = useRef(job.id);
@@ -22,6 +23,9 @@ export default function LocalResultRecovery({ job, disabled = false, onRecovered
       const restored = await api.recoverGenerationJob(id);
       if (restored.id !== id) throw new Error('恢复记录与原任务不一致，请检查原结果。');
       if (alive.current && identity.current === id) onRecovered?.(restored);
+      // The version may have been closed and reopened. Invalidate the owner
+      // without forwarding an old job into the new control's state.
+      else onRefreshRequired?.();
     } catch (reason) {
       if (alive.current && identity.current === id) setError(reason instanceof Error ? reason.message : '未能恢复本地结果；不会重新生成。');
     } finally {

@@ -35,6 +35,7 @@ from backend.schemas import (
     PromptIn,
 )
 from backend.services.credential_safety import contains_embedded_credential, sanitize_structured_credentials
+from backend.services import generation_retry_lineage as lineage
 from backend.services.image_store import MAX_IMAGE_PIXELS, _atomic_write_bytes, _file_sha256, store_image
 from backend.services.agent_diagnostics import (
     classify_failure, duration_ms, image_outcome_unknown, legacy_interruption, record_measurement, safe_diagnostics,
@@ -266,6 +267,34 @@ def frozen_reference_matches(job, spec: dict, data: bytes, *, library_path: Path
     return _matches_reference_digests(getattr(job, "metadata", None) or {}, spec, data, library_path)
 
 
+def _library_copy_digest(library_path, path: str, spec: dict) -> str | None:
+    """Resolve an old snapshot via its registered source, never a short hash alone."""
+    if library_path is None:
+        return None
+    relative = Path(path)
+    with connect(library_path) as conn:
+        image_id = spec.get("image_id")
+        if not image_id:
+            # Reusing an older job's path could drop its Library ID. Look up
+            # only that job's matching slot, not a name guessed from the file.
+            owner = conn.execute("SELECT parameters FROM generation_jobs WHERE id=?", (relative.parts[1],)).fetchone()
+            slots = _from_json(owner[0], {}).get("input_images") if owner else None
+            matches = [s for s in slots if isinstance(s, dict) and isinstance(s.get("result_path"), str)
+                       and Path(s["result_path"]).as_posix() == path] if isinstance(slots, list) else []
+            if not matches or any(s != matches[0] for s in matches):
+                return None
+            if "frozen_sha256" in matches[0]:
+                return matches[0]["frozen_sha256"]
+            image_id = matches[0].get("image_id")
+        if not isinstance(image_id, str) or not image_id:
+            return None
+        image = conn.execute("SELECT file_sha256 FROM images WHERE id=?", (image_id,)).fetchone()
+    if not image or not isinstance(image[0], str):
+        return None
+    digest = image[0].lower()
+    return digest if relative.stem == f"from-library-{image_id}-{digest[:12]}" else None
+
+
 def _matches_reference_digests(metadata: dict, spec: dict, data: bytes, library_path=None) -> bool:
     """Check the bytes about to be used against the available full digests.
 
@@ -301,6 +330,9 @@ def _matches_reference_digests(metadata: dict, spec: dict, data: bytes, library_
             if not assets:
                 return False
             expected.extend(asset["sha256"] for asset in assets)
+        name = Path(path).name
+        if not expected and (spec.get("cloned_from_library") or name.lower().startswith("from-library-")):
+            expected.append(_library_copy_digest(library_path, path, spec))
     if not expected:
         return True
     digest = hashlib.sha256(data).hexdigest()
@@ -921,17 +953,25 @@ class GenerationJobRepository:
                 if conn.execute("SELECT 1 FROM generation_jobs WHERE id=?", (relative.parts[1].lower(),)).fetchone():
                     raise GenerationJobConflict("Reference owner differs from its registered spelling")
         digest = hashlib.sha256(data).hexdigest()
+        metadata = _from_json(owner["metadata"], {}) if owner is not None else {}
+        matched = False
         if owner is not None:
             original = _from_json(owner["parameters"], {}).get("input_images")
             for entry in original if isinstance(original, list) else ():
                 if (isinstance(entry, dict) and isinstance(entry.get("result_path"), str)
-                        and Path(entry["result_path"]).as_posix().casefold() == relative.as_posix().casefold()
-                        and "frozen_sha256" in entry and entry["frozen_sha256"] != digest):
-                    raise GenerationJobConflict("Frozen reference image changed")
+                        and Path(entry["result_path"]).as_posix().casefold() == relative.as_posix().casefold()):
+                    matched = True
+                    if not _matches_reference_digests(metadata, entry, data, self.library_path):
+                        raise GenerationJobConflict("Frozen reference image changed; reselect the original image")
         # Legacy copies may only carry a copy receipt or a full hash in the
         # filename. A digest supplied by a client never authenticates the file.
-        metadata = _from_json(owner["metadata"], {}) if owner is not None else {}
-        if not _matches_reference_digests(metadata, spec, data):
+        if matched:
+            if "frozen_sha256" in spec and spec["frozen_sha256"] != digest:
+                raise GenerationJobConflict("Frozen reference image changed")
+            return digest
+        if relative.name.lower().startswith("from-library-") and "frozen_sha256" not in spec:
+            raise GenerationJobConflict("Cannot verify the saved Library copy; reselect the original image")
+        if not _matches_reference_digests(metadata, spec, data, self.library_path):
             raise GenerationJobConflict("Frozen reference image changed")
         return digest
 
@@ -970,6 +1010,10 @@ class GenerationJobRepository:
                     copy_metadata.append(meta)
                 else:
                     path, _ = resolve_generation_input_image_path(self.library_path, result_path)
+                    # Persist the same relative spelling used by backup manifests.
+                    spec["result_path"] = Path(result_path).as_posix()
+                    if spec.get("preview_path") == result_path:
+                        spec["preview_path"] = spec["result_path"]
                     # Newly captured inputs have just been verified. Agent
                     # assets use their own immutable task-scoped identities.
                     owner = Path(result_path).parts[1]
@@ -1122,9 +1166,9 @@ class GenerationJobRepository:
     def get_job(self, job_id: str) -> GenerationJobRecord:
         with connect(self.library_path) as conn:
             row = conn.execute("SELECT * FROM generation_jobs WHERE id=?", (job_id,)).fetchone()
-        if row is None:
-            raise KeyError(job_id)
-        return self._record_from_row(row)
+            if row is None:
+                raise KeyError(job_id)
+            return self._record_from_row(row, connection=conn)
 
     def get_generation_set(self, generation_group_id: str, *, original_only=False) -> GenerationJobSetRecord:
         with connect(self.library_path) as conn:
@@ -1342,7 +1386,7 @@ class GenerationJobRepository:
             else:
                 set_rows = []
                 set_job_rows = []
-        jobs = [self._record_from_row(row) for row in rows]
+            jobs = [self._record_from_row(row, connection=conn) for row in rows]
         set_jobs_by_group: dict[str, list[object]] = {}
         for row in set_job_rows:
             set_jobs_by_group.setdefault(row["generation_group_id"], []).append(row)
@@ -1495,6 +1539,8 @@ class GenerationJobRepository:
             if row is None:
                 raise KeyError(job_id)
             metadata = _from_json(row['metadata'], {})
+            if lineage.retry_dispatch_blocked(conn, self, job_id, row['provider'], metadata):
+                raise GenerationJobConflict('重试来源或原图片结果需要核对，不会重复提交。')
             if metadata.get("retried_by_generation_job_id"):
                 raise GenerationJobConflict("Failed generation job has already been retried")
             if metadata.get('restored_outcome_unknown') or (
@@ -2859,15 +2905,10 @@ class GenerationJobRepository:
         self._mark_discard_repair_complete(job_id, job.result_path or "")
         return self.get_job(job_id)
 
-    @staticmethod
-    def _check_gallery_retry(conn, row):
+    def _check_gallery_retry(self, conn, row):
         """Only the Agent retry path can validate its whole chain and frozen authorization."""
         metadata = _from_json(row['metadata'], {})
-        if (row['provider'] in {'agent_native', 'agent_native_batch'}
-                or not isinstance(metadata, dict)
-                or any(key in metadata for key in ('agent', 'agentRetry', 'latestRetryJobId'))
-                or re.fullmatch(r'gen_retry_[a-f0-9]{64}', row['id'])
-                or conn.execute('SELECT 1 FROM agent_tool_jobs WHERE job_id=?', (row['id'],)).fetchone()):
+        if lineage.gallery_blocked(conn, row['id'], row['provider'], metadata, library=self.library_path):
             raise GenerationJobConflict('请在 Agent 中核对原请求并确认当前生图配置，不能从旧入口重复提交。')
         if row['status'] == 'failed' and image_outcome_unknown(
                 row['provider'], metadata, started_at=row['started_at'], error=row['error']):
@@ -3371,7 +3412,8 @@ class GenerationJobRepository:
                         break
                     for row in rows:
                         job = self._record_from_row(row)
-                        if not job.metadata.get('local_result_recovery'):
+                        if (not job.metadata.get('local_result_recovery')
+                                and not lineage.retry_dispatch_blocked(conn, self, job.id, provider, job.metadata)):
                             result.append(job)
                             if len(result) == wanted:
                                 break
@@ -3379,7 +3421,7 @@ class GenerationJobRepository:
                 cursor.close()
         return result
 
-    def _record_from_row(self, row) -> GenerationJobRecord:
+    def _record_from_row(self, row, *, connection=None) -> GenerationJobRecord:
         active_key = (str(self.library_path.resolve()),row['id'])
         with _RESULT_STATE_LOCK:
             staging_epoch = _RESULT_STAGING_EPOCH
@@ -3393,6 +3435,10 @@ class GenerationJobRepository:
         # Recovery availability is a read-time projection of local evidence,
         # never an assertion accepted from provider-supplied metadata.
         data['metadata'].pop('local_result_recovery',None)
+        data['metadata'].pop('retry_lineage_blocked', None)
+        if (connection is not None and lineage.PARENT in data['metadata'] and not isinstance(meta.get('agentRetry'), dict)
+                and lineage.gallery_blocked(connection, row['id'], row['provider'], meta)):
+            data['metadata']['retry_lineage_blocked'] = True
         # Old records are projected safely, without mutating their stored history.
         if data["status"] == "failed":
             interrupted = legacy_interruption(data["provider"], data["metadata"],

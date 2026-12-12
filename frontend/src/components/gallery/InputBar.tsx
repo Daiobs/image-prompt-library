@@ -32,6 +32,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
   const [draft,setDraft]=useState<GalleryDraft>(emptyGalleryDraft),[providers,setProviders]=useState<GenerationProviderStatus[]>([]),[profiles,setProfiles]=useState<OpenAICompatibleProfile[]>([]);
   const [pendingReceipt,setPendingReceipt]=useState<PendingSubmission | undefined>(()=>api.pendingGeneration('gallery'));
   const [draftId,setDraftId]=useState<string|undefined>(()=>globalThis.crypto?.randomUUID?.());
+  const [draftReadFailed,setDraftReadFailed]=useState(false);
   const [loading,setLoading]=useState(true),[refreshing,setRefreshing]=useState(false),[reading,setReading]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[uncertain,setUncertain]=useState(!!pendingReceipt),[count,setCount]=useState<GenerationSetCount>(pendingReceipt?.setCount??1);
   const [referenceSize,setReferenceSize]=useState<{width:number;height:number}>();
   const [referenceStatus,setReferenceStatus]=useState<'loading'|'ready'|'error'>('loading');
@@ -65,6 +66,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
   const presetChanged=draft.provider==='openai_compatible'&&(draft.recipe.service_preset||'generic')!==(profile?.service_preset||'generic');
   const limit=museApi?4:provider?.max_input_images||4;
   const nativeApi=draft.provider==='openai_compatible'&&protocol!=='openai_compatible';
+  const draftBlocked=draftReadFailed&&preferences.persistInputOnRestart;
   const ready=draft.provider==='openai_compatible'?Boolean(profile?.configured):Boolean(provider?.can_generate??provider?.available);
   // Only first initialization gates history restoration. Refreshing configuration
   // must not invalidate an accepted recipe command or an in-flight file read.
@@ -79,7 +81,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
           // Reuse recipe verification to resolve the local original and keep failed
           // references as explicit slots instead of silently submitting without them.
           if(restored&&alive&&editRevision.current===0)restored={...restored,inputs:await restoreRecipeInputs(restored.inputs,verifiedInput)};
-        }catch{if(alive&&editRevision.current===0)setError('无法恢复本地草稿；已保存的任务不受影响');}
+        }catch{if(alive)setDraftReadFailed(true);}
       }
       if(!alive)return;initialized.current=true;if(editRevision.current!==0)return;
       if(restored?.draftId){
@@ -112,7 +114,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
     window.addEventListener('ipl:model-catalog-changed',changed);
     return()=>{alive=false;window.removeEventListener('ipl:model-catalog-changed',changed);};
   },[configurationRevision]);
-  useEffect(()=>{if(loading||!initialized.current)return;const timer=setTimeout(()=>{persistSequence.current=persistSequence.current.then(()=>saveGalleryDraft(preferences.persistInputOnRestart?{...draft,draftId}:undefined)).catch(()=>setError('草稿未能写入浏览器存储；请保持此页打开'));},300);return()=>clearTimeout(timer);},[draft,draftId,preferences.persistInputOnRestart,loading]);
+  useEffect(()=>{if(loading||!initialized.current||draftReadFailed)return;const timer=setTimeout(()=>{persistSequence.current=persistSequence.current.then(()=>saveGalleryDraft(preferences.persistInputOnRestart?{...draft,draftId}:undefined)).catch(()=>setError('草稿未能写入浏览器存储；请保持此页打开'));},300);return()=>clearTimeout(timer);},[draft,draftId,preferences.persistInputOnRestart,loading,draftReadFailed]);
   useEffect(()=>{if(!loading&&draft.provider==='openai_compatible'&&draft.profileId)writeGenerationPreference(localStorage,draft.profileId,draft.recipe);},[draft.profileId,draft.recipe,loading]);
   useEffect(()=>{
     // Only an explicit default-model save changes the active model. Ordinary
@@ -177,7 +179,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
     setReading(true);setError('');try{const added=await Promise.all(files.map(async file=>{if(!file.type.startsWith('image/')||file.size>30*1024*1024)throw new Error('请选择 30 MB 内的图片文件');const dataUrl=await imageDataUrl(file);const image=new Image();image.src=dataUrl;await image.decode();return{id:crypto.randomUUID(),name:file.name,source:'uploaded' as const,previewUrl:dataUrl,dataUrl};}));if(current())setDraft(current=>{const remaining=[...added];return{...current,inputs:[...current.inputs.map(input=>input.missing&&remaining.length?remaining.shift()!:input),...remaining]};});}catch(e){if(current())setError(String(e));}finally{if(current()){pendingFiles.current=false;setReading(false);}}
   }
   async function submit() {
-    if(submitLock.current||busy||reading||loading||refreshing||uncertain||!ready)return;submitLock.current=true;const submittedRevision=editRevision.current;setBusy(true);setError('');let posted=false;
+    if(submitLock.current||busy||reading||loading||refreshing||uncertain||draftBlocked||!ready)return;submitLock.current=true;const submittedRevision=editRevision.current;setBusy(true);setError('');let posted=false;
     try{if(presetChanged)throw new Error('服务适配已改变，请重新选择该连接；原草稿保留。');if(draft.provider==='openai_compatible'&&(draft.recipe.protocol||'openai_compatible')!==protocol)throw new Error('连接协议已改变；请重新选择该连接以使用对应参数。原草稿保留。');let dimensions: {width:number;height:number}|undefined;if(draft.provider==='openai_compatible'&&!museApi&&draft.recipe.size_mode==='auto4k'&&draft.inputs[0]){const data=await verifiedInput(draft.inputs[0]);const image=new Image();image.src=data;await image.decode();dimensions={width:image.naturalWidth,height:image.naturalHeight};}
       const payload=galleryPayload({...draft,recipe:{...draft.recipe,...(museApi?{service_preset:'muse' as const}:{})},promptLanguage:draft.promptLanguage||promptLanguage},limit,dimensions,promptVariablesEnabled);posted=true;
       const persistedId=preferences.persistInputOnRestart?draftId:undefined;
@@ -254,6 +256,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
     {variables.length>0&&<details className="pg-template-fields" open><summary>提示词变量</summary>{variables.map(variable=><label key={variable.key}>{variable.key}<input value={draft.templateValues?.[variable.key]||''} onChange={e=>editDraft(current=>({...current,templateValues:{...current.templateValues,[variable.key]:e.target.value}}))}/></label>)}<pre>{resolvePromptTemplate(draft.prompt,draft.templateValues||{})}</pre></details>}
     {sizePreview&&<p className="pg-note">{'error' in sizePreview?'比例无效或冲突，请先明确本轮比例。':sizePreview.source==='default'&&draft.inputs.length&&!referenceSize?'正在读取参考图比例…':`请求 ${sizePreview.size} · ${sizePreview.ratio} · ${sizePreview.source==='prompt'?'来自提示词':sizePreview.source==='reference'?'来自首张参考图':'默认方形'}，以实际文件尺寸为准。`}</p>}
     {draft.provider==='openai_compatible'&&draft.recipe.transportLegacyDerived&&<p className="pg-note">旧记录未保存传输选项，按旧版默认值恢复</p>}
+    {draftBlocked&&<p className="pg-error" role="status">无法确认本地草稿，已暂停保存和生成。请检查浏览器存储后刷新，或关闭“重启后加载上次的输入框”再开始新任务。</p>}
     {(error||!ready||reading)&&<p className={error?'pg-error':'pg-note'} role="status">{error|| (reading?'正在读取原始参考图…':loading?'加载供应商…':'请选择已完成配置的接口；图库和收录功能不依赖接口。')}</p>}
     {pendingReceipt&&<><p className="pg-note" role="status">上次提交的 {pendingReceipt.setCount??1} 张图片尚未确认，请先检查原回执。</p><button type="button" disabled={busy} onClick={()=>void checkReceipt()}>检查原回执</button></>}
     {uncertain&&<button type="button" disabled={busy} onClick={()=>{
@@ -272,7 +275,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
       </div>
       <div className="pg-composer-actions">
         <button type="button" className={`pg-add-image${panel==='add'?' active':''}`} title="添加参考图" aria-label="添加参考图" aria-expanded={panel==='add'} aria-controls="gallery-parameter-panel" disabled={busy} onClick={()=>setPanel(panel==='add'?'':'add')}><Plus size={21}/></button>
-        <button type="button" className="pg-submit" aria-busy={busy} title={busy?'提交中':reading?'读取中':loading||refreshing?'加载中':count===1?'生成图片':`生成 ${count} 张图片`} disabled={loading||refreshing||reading||busy||uncertain||!ready||!draft.prompt.trim()||draft.inputs.some(i=>i.missing)} onClick={()=>void submit()} aria-label="生成图片">{busy||reading||loading||refreshing?<LoaderCircle size={20} className="spin"/>:<ArrowRight size={21}/>}</button>
+        <button type="button" className="pg-submit" aria-busy={busy} title={busy?'提交中':reading?'读取中':loading||refreshing?'加载中':count===1?'生成图片':`生成 ${count} 张图片`} disabled={loading||refreshing||reading||busy||uncertain||draftBlocked||!ready||!draft.prompt.trim()||draft.inputs.some(i=>i.missing)} onClick={()=>void submit()} aria-label="生成图片">{busy||reading||loading||refreshing?<LoaderCircle size={20} className="spin"/>:<ArrowRight size={21}/>}</button>
       </div>
     </div>
     {panel&&!(panel==='size'&&draft.provider==='openai_compatible'&&!nativeApi&&!museApi)&&<div id="gallery-parameter-panel" className="pg-control-popover pg-parameters-panel" data-panel={panel} role="region" aria-label="生成参数">

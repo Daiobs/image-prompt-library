@@ -364,7 +364,7 @@ export const api = isDemoMode ? {
   suggestTitle: suggestTitleRequest,
   generationJobs: (params: Record<string, string | number | boolean | undefined> = {}, options?: { fresh?: boolean }) => { const qs = new URLSearchParams(); Object.entries(params).forEach(([k,v]) => { if (v !== undefined && v !== '') qs.set(k, String(v)); }); return readJson<GenerationJobList>(`/api/generation-jobs?${qs}`, undefined, options); },
   generationJobForImage: (id: string) => json<GenerationJobRecord>(`/api/generation-jobs/for-image/${encodeURIComponent(id)}`),
-  generationJob: (id: string) => readJson<GenerationJobRecord>(`/api/generation-jobs/${id}`),
+  generationJob: (id: string, options?: { fresh?: boolean }) => readJson<GenerationJobRecord>(`/api/generation-jobs/${id}`, undefined, options),
   generationVersions: (id: string) => readJson<GalleryVersion[]>(`/api/generation-jobs/${encodeURIComponent(id)}/versions`),
   createGenerationJob: (payload: GenerationJobCreate, composer?: GenerationComposer, draftId?: string) => submitGenerationAction<GenerationJobRecord>('/api/generation-jobs', payload, responseError, composer && { composer, draftId }),
   createGenerationSet: (payload: GenerationJobSetCreate, composer?: GenerationComposer, draftId?: string) => submitGenerationAction<GenerationJobSetRecord>('/api/generation-jobs/sets', payload, responseError, { composer, draftId, setCount: payload.count }),

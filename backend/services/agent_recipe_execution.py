@@ -117,6 +117,10 @@ def recipe_fork(repo, cid, body, request, history):
     return {encoded(ref['source']): ref for ref in refs}
 
 
+def recipe_job_id(request_id, number):
+    return 'gen_recipe_' + hashlib.sha256(f'{request_id}:{number}'.encode()).hexdigest()
+
+
 def create_execution(repo, cid, body):
     serialized = body.model_dump(exclude_none=True)
     digest = fingerprint({'conversationId': cid, **{k: v for k, v in serialized.items() if k != 'expectedRevision'}})
@@ -233,7 +237,7 @@ def create_execution(repo, cid, body):
             conn.execute("INSERT INTO agent_requests(id,conversation_id,round_id,fingerprint,body,frozen,history,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'queued',?,?)",
                          (body.requestId, cid, rid, digest, encoded(request_body.model_dump()), encoded(frozen), encoded([]), now, now))
             for number in range(body.imageCount):
-                job_id = 'gen_recipe_' + hashlib.sha256(f'{body.requestId}:{number}'.encode()).hexdigest()
+                job_id = recipe_job_id(body.requestId, number)
                 metadata = {'agent': {'requestId': body.requestId, 'conversationId': cid, 'roundId': rid,
                     'toolCallId': 'confirmed-recipe', 'batchItemId': str(number + 1), 'step': 0,
                     'native': native, 'executionKind': 'prompt_execution', 'recipeFingerprint': recipe['fingerprint']}}
@@ -301,6 +305,58 @@ def verify_recipe_fingerprint(recipe, expected):
     if (not expected or not isinstance(recipe, dict) or recipe.get('fingerprint') != expected
             or fingerprint({k: v for k, v in recipe.items() if k != 'fingerprint'}) != expected):
         raise AgentError('recipe_changed', '原配方来源已改变，未调用图片接口。', 400)
+
+
+def verify_recipe_batch(conn, request_id, round_data, *, verified=None):
+    """Match the original direct batch, never subsequent image retries or partial results."""
+    conflict = AgentError('local_result_pending', '原配方或图片结果尚未完整核验；不会重新生成。')
+    recipe = round_data.get('directRecipe')
+    if not isinstance(recipe, dict) or not isinstance(recipe.get('prompt'), str):
+        raise conflict
+    expected = recipe.get('fingerprint')
+    try:
+        verify_recipe_fingerprint(recipe, expected)
+    except AgentError:
+        raise conflict from None
+    owner = conn.execute("""SELECT round_id, conversation_id, json_extract(body, '$.imageCount') AS count
+        FROM agent_requests WHERE id=? AND json_extract(frozen, '$._executionKind')='prompt_execution'
+          AND json_extract(body, '$.prompt')=?
+          AND (json_type(frozen,'$._recipeBranch') IS NULL OR json_extract(frozen,'$._recipeBranch.recipe')=?)""",
+        (request_id, recipe.get('prompt'), expected)).fetchone()
+    count = recipe.get('imageCount')
+    if (not owner or owner['round_id'] != round_data.get('id') or round_data.get('kind') != 'prompt_execution'
+            or request_id != recipe.get('requestId') or request_id != round_data.get('requestId')
+            or type(count) is not int or count not in (1, 3, 5, 10)
+            or count != round_data.get('imageCount') or count != owner['count']):
+        raise conflict
+    ids = [recipe_job_id(request_id, n) for n in range(count)]
+    rows = conn.execute("""SELECT t.item_id, j.id, j.status, j.result_path, j.result_sha256
+        FROM agent_tool_jobs t JOIN generation_jobs j ON j.id=t.job_id
+        WHERE t.request_id=? AND t.step=0 AND t.call_id='confirmed-recipe' AND t.name='prompt_execution'
+          AND j.edited_prompt_text IS NULL AND j.prompt_text=? AND json_valid(j.metadata)
+          AND json_extract(j.metadata, '$.agent.recipeFingerprint')=?
+          AND json_extract(j.metadata, '$.agent.requestId')=t.request_id
+          AND json_extract(j.metadata, '$.agent.roundId')=?
+          AND json_extract(j.metadata, '$.agent.conversationId')=?
+          AND json_extract(j.metadata, '$.agent.batchItemId')=t.item_id
+          AND json_extract(j.metadata, '$.agent.toolCallId')=t.call_id
+          AND json_extract(j.metadata, '$.agent.executionKind')=t.name
+          AND (j.status NOT IN ('succeeded','accepted') OR (
+               json_extract(j.metadata, '$.recipeDispatch.recipeFingerprint')=?
+               AND json_extract(j.metadata, '$.recipeDispatch.sourceRequestId')=t.request_id
+               AND json_extract(j.metadata, '$.recipeDispatch.sourceRoundId')=?))
+        ORDER BY CAST(t.item_id AS INTEGER)""",
+        (request_id, recipe['prompt'], expected, owner['round_id'], owner['conversation_id'],
+         expected, owner['round_id'])).fetchall()
+    if (ids != round_data.get('outputTaskIds') or ids != [row['id'] for row in rows]
+            or any(row['item_id'] != str(i) for i, row in enumerate(rows, 1))):
+        raise conflict
+    if verified is not None:
+        saved = {row['id']: (row['result_path'], row['result_sha256']) for row in rows
+                 if row['status'] in {'succeeded', 'accepted'}}
+        if len(verified) != count or verified != saved:
+            raise conflict
+    return ids
 
 
 def native_recipe_binding(reference):

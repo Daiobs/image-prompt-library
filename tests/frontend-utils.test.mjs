@@ -4,12 +4,19 @@ import test from 'node:test';
 import ts from 'typescript';
 import { setReceipt } from './frontend-generation-submission-fixture.mjs';
 
-async function importTypescript(relativePath) {
-  const source = await readFile(new URL(relativePath, import.meta.url), 'utf8');
-  const javascript = ts.transpileModule(source, {
+async function typescriptUrl(url) {
+  const source = await readFile(url, 'utf8');
+  let javascript = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  return import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+  for (const [, name] of javascript.matchAll(/from ['"](\.\/[^'"]+)['"]/g)) {
+    javascript = javascript.replace(name, await typescriptUrl(new URL(`${name}.ts`, url)));
+  }
+  return `data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`;
+}
+
+async function importTypescript(relativePath) {
+  return import(await typescriptUrl(new URL(relativePath, import.meta.url)));
 }
 
 const {
@@ -19,7 +26,7 @@ const {
 } = await importTypescript('../frontend/src/utils/searchSort.ts');
 const { resolveOriginalPrompt, resolvePromptText } = await importTypescript('../frontend/src/utils/prompts.ts');
 const { downloadFileName, imageCardSources, imageDisplayPath, imageThumbnailPath, selectPrimaryImage } = await importTypescript('../frontend/src/utils/images.ts');
-const { generationFailure, generationModerationGuidance } = await importTypescript('../frontend/src/utils/generationFailures.ts');
+const { canRetryFailedJob, generationFailure, generationModerationGuidance } = await importTypescript('../frontend/src/utils/generationFailures.ts');
 const { generationSetProgressText, providerPauseSeconds } = await importTypescript('../frontend/src/utils/generationSets.ts');
 const { generationAspectRatio } = await importTypescript('../frontend/src/utils/generationAspectRatio.ts');
 const { generationResultActions } = await importTypescript('../frontend/src/utils/generationResultActions.ts');
@@ -41,6 +48,21 @@ const {
   retainPendingRetryJobIds,
 } = await importTypescript('../frontend/src/utils/generationSiblings.ts');
 const { makeTranslator } = await importTypescript('../frontend/src/utils/i18n.ts');
+
+test('only manual scalar labels are exempt from the Gallery Agent ownership guard', () => {
+  for (const [provider, metadata, allowed] of [
+    ['manual_upload', {agent:'Synthetic', agentRetry:'Label'}, true],
+    ['manual_upload', {agent:{roundId:'round-1'}}, false],
+    ['manual_upload', {agentRetry:[]}, false],
+    ['openai_compatible', {agent:'Synthetic'}, false],
+    ['openai_compatible', {retry_lineage_blocked:true}, false],
+    ['openai_compatible', {retry_of_generation_job_id:'ordinary'}, true],
+  ]) {
+    assert.equal(canRetryFailedJob({provider, metadata, status:'failed'}), allowed);
+    assert.equal(generationResultActions({provider, metadata, status:'succeeded', id:'job',
+      result_path:'generation-results/job/result.png'}).discardAndRetry, allowed);
+  }
+});
 
 test('saved history remains reusable without repeating acceptance or discarding library images', () => {
   const pending = { id: 'job-1', status: 'succeeded', result_path: 'generation-results/job-1/result.png' };

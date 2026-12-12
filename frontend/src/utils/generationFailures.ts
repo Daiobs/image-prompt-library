@@ -18,12 +18,20 @@ function outcomeUnknown(job: GenerationFailureSource) {
     || (job.metadata?.failure as { outcomeUnknown?: boolean } | undefined)?.outcomeUnknown === true;
 }
 
+export function galleryRetryBlocked(job?: GenerationFailureSource) {
+  const metadata = job?.metadata ?? {};
+  return job?.provider === 'agent_native' || job?.provider === 'agent_native_batch'
+    || metadata.retry_lineage_blocked === true || 'latestRetryJobId' in metadata
+    || ['agent', 'agentRetry'].some(key => key in metadata && (
+      job?.provider !== 'manual_upload' || (metadata[key] !== null && typeof metadata[key] === 'object')
+    ));
+}
+
 export function canRetryFailedJob(job?: GenerationFailureSource) {
   const metadata = job?.metadata;
   return job?.status === 'failed' && !outcomeUnknown(job)
     && !metadata?.retried_by_generation_job_id && !metadata?.local_result_recovery
-    && !metadata?.agent && !metadata?.agentRetry && !metadata?.latestRetryJobId
-    && job.provider !== 'agent_native' && job.provider !== 'agent_native_batch'
+    && !galleryRetryBlocked(job)
     && (metadata?.error_diagnostics as { configuration_reason?: string } | undefined)?.configuration_reason !== 'queued_target_changed';
 }
 

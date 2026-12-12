@@ -25,6 +25,7 @@ from backend.services.openai_compatible import OpenAICompatibleConfig, OpenAICom
 from backend.services import agent_execution_timing as timing
 from backend.services import agent_editing_task as editing
 from backend.services import agent_task_state as task_state
+from backend.services import generation_retry_lineage as lineage
 from backend.services.agent_diagnostics import classify_failure, image_job_outcome_unknown
 from backend.services.api_network import NETWORK_DEFAULTS, network_identity
 
@@ -208,13 +209,7 @@ class AgentRepository:
 
     def _rounds(self, conn, cid):
         rounds = [json.loads(r[0]) for r in conn.execute("SELECT data FROM agent_rounds WHERE conversation_id=? AND deleted=0 ORDER BY rowid", (cid,))]
-        by_id = {r['id']: r for r in rounds}
-        for value in rounds:
-            value['retryTaskIds'] = []
-        for row in conn.execute("SELECT id,metadata FROM generation_jobs WHERE json_extract(metadata,'$.agentRetry.conversationId')=? ORDER BY created_at,id", (cid,)):
-            link = json.loads(row['metadata'])['agentRetry']
-            if link.get('roundId') in by_id:
-                by_id[link['roundId']].setdefault('retryTaskIds', []).append(row['id'])
+        lineage.project_retries(conn, cid, rounds)
         return rounds
 
     def _save_round(self, conn, value):
@@ -836,19 +831,8 @@ class AgentRepository:
                     if (_request_outcome(original_request) == 'unknown'
                             and original_request['body'].get('authorization',{}).get('allowImageGeneration')):
                         raise AgentError('upstream_outcome_unknown','原图片请求结果尚未确认；请先检查原请求，不会重新收费提交。')
-                    # Older planning receipts may say "known" despite a lost
-                    # image response. Include retries projected onto this round.
-                    for jid in editing.all_output_ids(original):
-                        try:
-                            child = self.jobs.get_job(jid)
-                        except KeyError:
-                            raise AgentError('upstream_outcome_unknown', '原图片任务记录缺失，请先核对原请求。') from None
-                        if self.jobs.local_result_recovery(jid) is not None:
-                            raise AgentError('local_result_pending','图片已取得，本地保存记录待恢复；请检查原结果，不要重新生成。')
-                        if (child.status in {'queued', 'running'}
-                                or image_job_outcome_unknown(child.status, child.provider, child.metadata,
-                                                            started_at=child.started_at, error=child.error)):
-                            raise AgentError('upstream_outcome_unknown','原图片请求结果尚未确认；请先检查原请求，不会重新收费提交。')
+                    with connect(self.library) as conn:
+                        self._check_regeneration(conn, cid, original)
                 reuse_inputs = original_request["body"].get("refs", []) == serialized["refs"]
         history = self.path(rounds, body.parentRoundId)
         recipe_refs = None
@@ -1040,6 +1024,9 @@ class AgentRepository:
                     raise AgentError("revision_conflict", "对话已改变，请重新加载。")
                 current_context = task_state.current(current, self._rounds(conn, cid), branches.source_branch(body))
                 self._check_task_revision(current_context, body.taskRevision)
+                if body.origin == 'regenerate':
+                    # Legacy Gallery updates do not advance conversation revision.
+                    self._check_regeneration(conn, cid, original)
                 if conn.execute("SELECT 1 FROM agent_requests WHERE conversation_id=? AND state IN ('queued','running','waiting_for_jobs','stop_requested')", (cid,)).fetchone():
                     raise AgentError("request_active", "当前对话已有进行中的请求。")
                 conn.execute("INSERT INTO agent_rounds(id,conversation_id,parent_round_id,request_id,data) VALUES(?,?,?,?,?)", (rid, cid, body.parentRoundId, body.requestId, encoded(round_data)))
@@ -1048,6 +1035,23 @@ class AgentRepository:
                 conn.execute("UPDATE agent_conversations SET active_round_id=? WHERE id=?", (rid, cid))
                 self._touch(conn, cid)
         return self.snapshot(cid, body.requestId), not bool(replay)
+
+    def _check_regeneration(self, conn, cid, original):
+        # Older planning receipts may say "known" despite a lost image response.
+        attempts, invalid = lineage.agent_attempts(conn, cid, round_id=original['id'])
+        if invalid or not set(editing.all_output_ids(original)).issubset(attempts):
+            raise AgentError('upstream_outcome_unknown', '原图片任务记录缺失，请先核对原请求。')
+        for jid in attempts:
+            try:
+                child = self.jobs.get_job(jid)
+                if self.jobs.local_result_recovery(jid) is not None:
+                    raise AgentError('local_result_pending','图片已取得，本地保存记录待恢复；请检查原结果，不要重新生成。')
+            except KeyError:
+                raise AgentError('upstream_outcome_unknown', '原图片任务记录缺失，请先核对原请求。') from None
+            if (child.status in {'queued', 'running'}
+                    or image_job_outcome_unknown(child.status, child.provider, child.metadata,
+                                                started_at=child.started_at, error=child.error)):
+                raise AgentError('upstream_outcome_unknown','原图片请求结果尚未确认；请先检查原请求，不会重新收费提交。')
 
     def request(self, request_id):
         with connect(self.library) as conn:
@@ -1105,11 +1109,23 @@ class AgentRepository:
         if row['state'] in ACTIVE_STATES:
             return {**view, 'message': '原请求仍在处理，请等待结束后检查本地结果。'}
         request = self.request(request_id)
+        direct = (request['round'].get('kind') == 'prompt_execution'
+                  or request['frozen'].get('_executionKind') == 'prompt_execution')
         with connect(self.library) as conn:
-            linked = [entry[0] for entry in conn.execute('SELECT job_id FROM agent_tool_jobs WHERE request_id=?', (request_id,))]
-        native = native_receipts_for_request(self.jobs, request_id, cursor=cursor)
+            if direct:
+                from backend.services.agent_recipe_execution import verify_recipe_batch
+                try:
+                    linked = verify_recipe_batch(conn, request_id, request['round'])
+                except AgentError as exc:
+                    return {**view, 'state': 'blocked', 'blocked': True, 'message': exc.message}
+            else:
+                linked = [entry[0] for entry in conn.execute('SELECT job_id FROM agent_tool_jobs WHERE request_id=?', (request_id,))]
+        # Direct execution creates every job before dispatch, including Native
+        # batches. Native pre-job receipts belong only to conversational calls.
+        native = ({'job_ids': [], 'blocked': False, 'complete': True, 'next_cursor': None} if direct else
+                  native_receipts_for_request(self.jobs, request_id, cursor=cursor))
         found, registered, blocked = [], [], bool(native['blocked'])
-        candidates = list(dict.fromkeys([*(linked if cursor is None else []), *native['job_ids']]))
+        candidates = list(dict.fromkeys([*(linked if direct or cursor is None else []), *native['job_ids']]))
         for jid in candidates:
             try:
                 try:
@@ -1155,8 +1171,15 @@ class AgentRepository:
 
     def recover_request_results(self, request_id):
         """Repair only this request's retained finals, never resume its model."""
+        self._recover_request_results(request_id)
+        return self.snapshot(request_id=request_id)
+
+    def _recover_request_results(self, request_id):
         from backend.services.agent_native_result_recovery import native_receipts_for_request
+        from backend.services.agent_recipe_execution import verify_recipe_batch
         request = self.request(request_id)
+        direct = (request['round'].get('kind') == 'prompt_execution'
+                  or request['frozen'].get('_executionKind') == 'prompt_execution')
         if request['stop_requested'] or request['state'] == 'stopped':
             raise AgentError('local_result_conflict','本轮已停止；保留的图片不会自动替代已提交操作。')
         if request['state'] in ACTIVE_STATES:
@@ -1166,10 +1189,13 @@ class AgentRepository:
             visible = conn.execute('SELECT 1 FROM agent_rounds WHERE id=? AND deleted=0',(request['round_id'],)).fetchone()
             if not visible:
                 raise AgentError('not_found','原轮次已删除，不能自动恢复其结果。',404)
-            linked = [row[0] for row in conn.execute('SELECT job_id FROM agent_tool_jobs WHERE request_id=?',(request_id,))]
+            linked = (verify_recipe_batch(conn, request_id, request['round']) if direct else
+                      [row[0] for row in conn.execute('SELECT job_id FROM agent_tool_jobs WHERE request_id=?',(request_id,))])
         native = {'job_ids': [], 'blocked': False}
         cursor = None
         for _ in range(4096):
+            if direct:
+                break
             page = native_receipts_for_request(self.jobs, request_id, cursor=cursor)
             native['job_ids'].extend(page['job_ids'])
             native['blocked'] = native['blocked'] or page['blocked']
@@ -1181,7 +1207,6 @@ class AgentRepository:
         else:
             raise AgentError('local_result_scan_incomplete', '本地记录检查尚未完成；请继续检查原结果，不会重新生成。')
         recovered, blocked = [], bool(native['blocked'])
-        direct = request['round'].get('kind') == 'prompt_execution'
         verified = {}
         candidates = list(dict.fromkeys([*linked,*native['job_ids']]))
         for jid in candidates:
@@ -1215,25 +1240,17 @@ class AgentRepository:
             round_data = json.loads(conn.execute('SELECT data FROM agent_rounds WHERE id=?',(request['round_id'],)).fetchone()[0])
             error = json.loads(current['error']) if current['error'] else None
             receipt = {'state':'recovered','jobIds':recovered}
-            if round_data.get('localResultRecovery') == receipt and not (error and error.get('code') == 'local_result_pending'):
-                conn.commit()
-                return self.snapshot(request['conversation_id'],request_id)
+            code = (error or {}).get('code')
+            settle = code == 'local_result_pending' or (direct and current['state'] in {'unknown', 'interrupted'}
+                      and code in {'upstream_outcome_unknown', 'interrupted'})
+            if direct:
+                verify_recipe_batch(conn, request_id, round_data, verified=verified)
+            if round_data.get('localResultRecovery') == receipt and not settle:
+                return
             round_data['localResultRecovery'] = receipt
-            if error and error.get('code') == 'local_result_pending':
+            if settle:
                 state = current['state']
                 if direct:
-                    # A direct recipe has no remaining model steps. Only its
-                    # complete, verified original batch resolves uncertainty.
-                    original = round_data['outputTaskIds']
-                    saved = {row['id']: (row['result_path'], row['result_sha256']) for row in conn.execute("""
-                        SELECT j.id,j.result_path,j.result_sha256 FROM agent_tool_jobs t
-                        JOIN generation_jobs j ON j.id=t.job_id WHERE t.request_id=? AND t.call_id='confirmed-recipe'
-                        AND j.status IN ('succeeded','accepted') AND j.edited_prompt_text IS NULL
-                        AND json_extract(j.metadata, '$.agent.recipeFingerprint')=?""",
-                        (request_id, round_data['directRecipe']['fingerprint']))}
-                    if (len(verified) != round_data['directRecipe']['imageCount']
-                            or set(verified) != set(original) or saved != verified):
-                        raise AgentError('local_result_pending', '部分图片结果尚未核验；已保存的图片不会重新生成。')
                     state = 'completed'
                     round_data['status'] = 'done'
                     round_data['execution']['phase'] = 'completed'
@@ -1243,7 +1260,6 @@ class AgentRepository:
             self._save_round(conn,round_data)
             self._touch(conn,request['conversation_id'])
             conn.commit()
-        return self.snapshot(request['conversation_id'],request_id)
 
     def prompt_execution_receipt(self, request_id, cid):
         request = self.request(request_id)
@@ -1758,10 +1774,7 @@ class AgentRepository:
             if stored is None:
                 raise AgentError('not_found', '请求不存在。', 404)
             round_data = json.loads(stored['data'])
-            round_data['retryTaskIds'] = [row['id'] for row in conn.execute('''SELECT id FROM generation_jobs
-                WHERE json_extract(metadata,'$.agentRetry.conversationId')=?
-                AND json_extract(metadata,'$.agentRetry.roundId')=? ORDER BY created_at,id''',
-                (request['conversation_id'], request['round_id']))]
+            lineage.project_retries(conn, request['conversation_id'], [round_data], round_id=request['round_id'])
             round_data['modelInfo'] = model_info(request['frozen'], round_data)
             request['round'] = round_data
             completed_text = {request_id} if conn.execute("SELECT 1 FROM agent_steps WHERE request_id=? AND state='completed' LIMIT 1",
@@ -1786,29 +1799,20 @@ class AgentRepository:
                 CASE WHEN r.id!=? THEN r.updated_at ELSE NULL END
                 FROM agent_rounds a JOIN agent_requests r ON r.id=a.request_id
                 WHERE a.conversation_id=? ORDER BY a.rowid''', (request_id, row['id']))]]
-            structure.append([tuple(value) for value in conn.execute('''SELECT j.id,j.status,j.updated_at,j.result_path,j.accepted_image_id
-                FROM agent_tool_jobs t JOIN agent_requests r ON r.id=t.request_id JOIN generation_jobs j ON j.id=t.job_id
-                WHERE r.conversation_id=? AND r.id!=? ORDER BY j.id''', (row['id'], request_id))])
-            structure.append([tuple(value) for value in conn.execute('''SELECT id,status,updated_at,result_path,accepted_image_id
-                FROM generation_jobs WHERE json_extract(metadata,'$.agentRetry.conversationId')=?
-                AND json_extract(metadata,'$.agentRetry.roundId')!=? ORDER BY id''', (row['id'], row['round_id']))])
+            structure.append(lineage.progress_jobs(conn, row['id'], exclude_round=row['round_id']))
         return fingerprint(structure)
 
     def progress_token(self, request_id):
         """Read a small change marker without assembling images or full history."""
         with connect(self.library) as conn:
-            row = conn.execute("""SELECT c.revision,r.state,r.updated_at,a.deleted
+            row = conn.execute("""SELECT c.revision,r.state,r.updated_at,a.deleted,c.id AS cid,r.round_id
                 FROM agent_requests r JOIN agent_conversations c ON c.id=r.conversation_id
                 JOIN agent_rounds a ON a.id=r.round_id
                 WHERE r.id=? AND c.deleted=0""", (request_id,)).fetchone()
             if row is None or row["deleted"]:
                 raise AgentError("not_found", "请求不存在。", 404)
-            jobs = conn.execute("""SELECT j.id,j.status,j.updated_at,j.result_path,j.accepted_image_id,j.error,j.metadata
-                FROM generation_jobs j WHERE j.id IN (SELECT job_id FROM agent_tool_jobs WHERE request_id=?)
-                OR (json_extract(j.metadata,'$.agentRetry.conversationId')=(SELECT conversation_id FROM agent_requests WHERE id=?)
-                    AND json_extract(j.metadata,'$.agentRetry.roundId')=(SELECT round_id FROM agent_requests WHERE id=?))
-                ORDER BY j.id""", (request_id, request_id, request_id)).fetchall()
-            return tuple(row), tuple(tuple(job) for job in jobs)
+            jobs = lineage.progress_jobs(conn, row['cid'], round_id=row['round_id'])
+            return tuple(row)[:4], tuple(jobs)
 
     def stop(self, request_id):
         request = self.request(request_id)
@@ -1857,11 +1861,16 @@ class AgentRepository:
         from backend.services.generation_result_recovery import evidence
         manager = closing(connect(self.library)) if connection is None else nullcontext(connection)
         with manager as conn:
-            marker = conn.execute('''SELECT json_extract(r.error,'$.code') AS error_code,
+            marker = conn.execute('''SELECT r.conversation_id,r.round_id,json_extract(r.error,'$.code') AS error_code,
                 json_extract(a.data,'$.localResultRecovery.state') AS recovery
                 FROM agent_requests r JOIN agent_rounds a ON a.id=r.round_id WHERE r.id=?''',(request_id,)).fetchone()
             if marker and (marker['error_code'] == 'local_result_pending' or marker['recovery'] == 'recovered'):
                 return True
+            if marker:
+                attempts, invalid = lineage.agent_attempts(conn, marker['conversation_id'], round_id=marker['round_id'])
+                if invalid or any(job['retry'] for job in attempts.values()):
+                    # A later user retry supersedes an interrupted request.
+                    return True
             rows = conn.execute('''SELECT j.id,j.provider,j.status,j.metadata,j.result_path,j.started_at,j.error,t.step
                 FROM agent_tool_jobs t JOIN generation_jobs j ON j.id=t.job_id WHERE t.request_id=?''',(request_id,)).fetchall()
             for job in rows:

@@ -59,6 +59,20 @@ test('late local receipts do not change another task or an unmounted component',
     if(mode==='switch')h.update({job:{...job(),id:'new-task'}});else h.unmount();
     pending.resolve({...job(),status:'succeeded'});await h.flush();assert.deepEqual(h.restored,[]);assert.equal(h.late,0);}
 });
+test('a valid recovery after a version switch asks its parent to refresh without writing a detached component',async t=>{
+  for (const id of ['paid-original','wrong-id']) {
+    let invalidations=0;
+    const pending=deferred(), h=harness(t,()=>pending.promise);
+    h.update({onRefreshRequired:()=>invalidations++});
+    h.button().onClick(); await h.flush();
+    h.unmount();
+    pending.resolve({...job(),id,status:'succeeded',metadata:{}});
+    await h.flush();
+    assert.equal(invalidations,id==='paid-original'?1:0);
+    assert.deepEqual(h.restored,[]); assert.equal(h.late,0);
+    assert.deepEqual(h.calls,[['local','paid-original']]);
+  }
+});
 test('the actual API adapter uses only the original-job recovery endpoint, while Demo refuses the mutation',async()=>{
   const source=await readFile(new URL('../frontend/src/api/client.ts',import.meta.url),'utf8');
   const calls=[],fetch=async(url,init)=>{calls.push({url,init});return{ok:true,json:async()=>({id:'job/id',status:'succeeded'})};};

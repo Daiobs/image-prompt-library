@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
+import sqlite3
+import stat
 import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
+from backend.db import connect
 from backend.repositories import new_id
 from backend.schemas import (
     ImportDraftCreate,
@@ -16,7 +20,7 @@ from backend.schemas import (
 )
 from backend.services.import_drafts import (
     IMPORT_STAGING_ROOT, MAX_IMPORT_IMAGE_BYTES, ImportDraftConflict, ImportDraftRepository,
-    inspect_import_image, resolve_import_staging_path,
+    _file_identity, inspect_import_image, resolve_import_staging_path,
 )
 from backend.services.image_store import _atomic_write_bytes
 
@@ -115,6 +119,36 @@ def _stage_image(temporary: Path, source_root: Path, image_value: str, batch_id:
     )
 
 
+def _batch_identity(directory: Path) -> tuple:
+    info = directory.lstat()
+    # Rename preserves the directory ID but can change its ctime.
+    return info.st_dev, info.st_ino, {p.name: _file_identity(p.lstat()) for p in directory.iterdir()}
+
+
+def _reclaim_batch(library: Path, first: str, source: Path, identity: tuple) -> None:
+    """Only undo our rename after a failed commit with no surviving owners."""
+    with connect(library) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        target = resolve_import_staging_path(library, first).parent
+        if not identity[1] or _batch_identity(target) != identity:
+            return
+        for name, saved in identity[2].items():
+            if not stat.S_ISREG(saved[2]) or saved[3] > MAX_IMPORT_IMAGE_BYTES:
+                return
+            file = resolve_import_staging_path(library, (Path(first).parent / name).as_posix())
+            with file.open("rb") as stream:
+                data = stream.read(MAX_IMPORT_IMAGE_BYTES + 1)
+            if _file_identity(file.lstat()) != saved or hashlib.sha256(data).hexdigest() != file.stem:
+                return
+        # Include discarded/accepted drafts and aliases of the directory.
+        if conn.execute("""
+            SELECT 1 FROM import_drafts d, json_each(d.media) m
+            WHERE instr(lower(json_extract(m.value, '$.staged_path')), lower(?)) > 0 LIMIT 1
+        """, (target.name,)).fetchone():
+            return
+        target.rename(source)
+
+
 def ingest_repository_to_drafts(request: RepositoryIngestRequest, library_path: Path | str) -> RepositoryIngestResult:
     source_root = Path(request.path).expanduser().resolve()
     if not source_root.is_dir():
@@ -128,15 +162,29 @@ def ingest_repository_to_drafts(request: RepositoryIngestRequest, library_path: 
         temporary = Path(folder)
         pending = _prepare_drafts(request, source_root, temporary, batch_id)
         first = next((image.staged_path for draft in pending for image in draft.media if image.staged_path), None)
-        if first:
-            source = resolve_import_staging_path(temporary, first)
-            target = resolve_import_staging_path(library, first, require_file=False)
-            target.parent.parent.mkdir(exist_ok=True)
-            target = resolve_import_staging_path(library, first, require_file=False)
-            if target.parent.exists():
-                raise ImportDraftConflict("Repository import batch already exists")
-            source.parent.rename(target.parent)
-    drafts = [repo.create_draft(payload) for payload in pending]
+        published = None
+        try:
+            with connect(library) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                drafts = [repo.insert_draft(conn, payload) for payload in pending]
+                if first:
+                    source = resolve_import_staging_path(temporary, first).parent
+                    target = resolve_import_staging_path(library, first, require_file=False)
+                    target.parent.parent.mkdir(exist_ok=True)
+                    target = resolve_import_staging_path(library, first, require_file=False)
+                    if target.parent.exists():
+                        raise ImportDraftConflict("Repository import batch already exists")
+                    identity = _batch_identity(source)
+                    source.rename(target.parent)
+                    published = (first, source, identity)
+                conn.commit()
+        except Exception:
+            if published:
+                try:
+                    _reclaim_batch(library, *published)
+                except (OSError, sqlite3.Error, ImportDraftConflict):
+                    logging.getLogger(__name__).warning("Repository batch cleanup deferred for %s", batch_id)
+            raise
     log = "" if drafts else "No markdown prompt sections found"
     return RepositoryIngestResult(id=batch_id, draft_count=len(drafts), status="completed", drafts=drafts, log=log)
 

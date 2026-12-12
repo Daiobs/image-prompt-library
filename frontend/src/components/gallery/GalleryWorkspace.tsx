@@ -6,6 +6,7 @@ import type { GenerationJobRecord } from '../../types';
 import type { Translator } from '../../utils/i18n';
 import type { LocalPreferences } from '../../utils/localPreferences';
 import { galleryMatches } from '../../utils/galleryRecipe';
+import { localResultRecovery } from '../../utils/localResultRecovery';
 import { agentJobSource, type GalleryImageSettings, type GalleryImageSettingsCommand } from '../../utils/agentGalleryBridge';
 import { readGalleryFilter, saveGalleryFilter, galleryFilterStatuses, readGalleryHistory, saveGalleryHistory, clearGalleryHistory } from '../../utils/galleryHistory';
 import InputBar, { type GalleryCommand } from './InputBar';
@@ -26,8 +27,9 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
   const pageLimit=useRef(48),readLock=useRef<string|undefined>(undefined),readSequence=useRef(0),previous=useRef(new Map<string,string>()),completionCount=useRef<number|undefined>(undefined),alive=useRef(true),detailSequence=useRef(0);
   const resultsRef=useRef<HTMLDivElement>(null);
   const draftRevision=useRef(0);
-  const activeDetail=useRef<string | undefined>(undefined);
-  activeDetail.current=active&&detail&&['queued','running'].includes(detail.status)?detail.id:undefined;
+  const activeDetail=useRef<GenerationJobRecord | undefined>(undefined);
+  const detailMutation=useRef(0);
+  activeDetail.current=active?detail:undefined;
   const [batchOpenVersion,setBatchOpenVersion]=useState(0),[mutationRevision,setMutationRevision]=useState(0);
   const displayedScope=useRef<{value:string|undefined}|undefined>(undefined),forceFresh=useRef(false);
   // Keep each visited filter's authoritative page in memory. The persisted snapshot is
@@ -64,7 +66,7 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
     }
     setSelected(new Set());setLoadError('');
   },[libraryScope,status]);
-  const refresh=useCallback(async(fresh=false)=>{
+  const refresh=useCallback(async(fresh=false, periodic=false)=>{
     const key=JSON.stringify([libraryScope,status,batch?.id]);if(readLock.current===key)return;
     readLock.current=key;const sequence=++readSequence.current;fresh=fresh||forceFresh.current;forceFresh.current=false;setRefreshing(true);
     const current=()=>alive.current&&sequence===readSequence.current;
@@ -88,22 +90,46 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
     }
     // The selected version may be outside the current page, filter or batch.
     // A separate metadata read should not stall ordinary list polling.
-    const id=activeDetail.current, selection=detailSequence.current;
+    // Idle retained results need no polling. Recheck on user refresh or
+    // mutation, bypassing any metadata GET started before registration.
+    const row=activeDetail.current, selection=detailSequence.current;
+    const reconcile=Boolean(!periodic&&row&&localResultRecovery(row)?.can_recover);
+    const id=row&&(reconcile||['queued','running'].includes(row.status))?row.id:undefined;
     if(id&&!result.jobs.some(job=>job.id===id)&&!batchRows.some(job=>job.id===id)){
-      const selected=()=>current()&&selection===detailSequence.current&&id===activeDetail.current;
-      void api.generationJob(id).then(job=>{
-        if(selected()&&job.id===id)setDetail(previous=>previous?.id===id?job:previous);
+      // A periodic page refresh can overlap the one-off recovery GET.
+      // Only a replacement of the selected record should supersede it.
+      const selected=()=>alive.current&&selection===detailSequence.current&&activeDetail.current===row&&(reconcile||current());
+      void api.generationJob(id,{fresh:reconcile}).then(job=>{
+        if(selected()&&job.id===id)setDetail(previous=>previous===row?job:previous);
       }).catch(reason=>{if(selected())setLoadError(String(reason));});
     }
   }catch(e){if(current())setLoadError(String(e));}finally{if(current()){readLock.current=undefined;setLoading(false);setRefreshing(false);}}},[preferences.notifyOnCompletion,batch?.id,status,libraryScope]);
   const refreshAfterChange=()=>{invalidateHistory();return refresh(true);};
   const updateDetail=(updated?:GenerationJobRecord)=>{
+    if(!alive.current||displayedScope.current?.value!==libraryScope)return;
+    detailMutation.current++;
     // A recovered version may be outside both the filtered page and the active batch.
     if(updated)setDetail(current=>current?.id===updated.id?{...updated,parameters:current.parameters}:current);
-    void refreshAfterChange();
+    // Run the next read with the current filter and batch, even if the
+    // notification came from a detail version that has since unmounted.
+    invalidateHistory();
+    setMutationRevision(value=>value+1);
   };
-  useEffect(()=>{if(!active)return;void refresh();const timer=setInterval(()=>{if(document.visibilityState==='visible')void refresh();},4000);return()=>clearInterval(timer);},[active,refresh,refreshKey,mutationRevision]);
-  useEffect(()=>{if(!focusJobId)return;const sequence=++detailSequence.current;void api.generationJob(focusJobId).then(job=>alive.current&&sequence===detailSequence.current&&setDetail(job)).catch(e=>alive.current&&sequence===detailSequence.current&&setError(String(e)));return()=>{detailSequence.current++;};},[focusJobId]);
+  useEffect(()=>{if(!active)return;void refresh();const timer=setInterval(()=>{if(document.visibilityState==='visible')void refresh(false,true);},4000);return()=>clearInterval(timer);},[active,refresh,refreshKey,mutationRevision]);
+  const openJob=async({id}:Pick<GenerationJobRecord,'id'>)=>{
+    const sequence=++detailSequence.current, revision=detailMutation.current;
+    const selected=()=>alive.current&&sequence===detailSequence.current;
+    try {
+      let fresh=await api.generationJob(id);
+      // Returning to a version may already be in flight when registration
+      // finishes. Recheck that stale pending snapshot once before showing it.
+      if(selected()&&revision!==detailMutation.current&&localResultRecovery(fresh)?.can_recover){
+        fresh=await api.generationJob(id,{fresh:true});
+      }
+      if(selected()&&fresh.id===id)setDetail(fresh);
+    }catch(e){if(selected())setError(String(e));}
+  };
+  useEffect(()=>{if(!focusJobId)return;void openJob({id:focusJobId});return()=>{detailSequence.current++;};},[focusJobId]);
   useEffect(()=>{if(command)setLocalCommand(command);},[command?.id]);
   useEffect(()=>{if(!message)return;const timer=setTimeout(()=>setMessage(''),3500);return()=>clearTimeout(timer);},[message]);
   useEffect(()=>{if(batchOpenVersion){resultsRef.current?.scrollTo({top:0});resultsRef.current?.focus({preventScroll:true});}},[batchOpenVersion]);
@@ -118,7 +144,6 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
   const largeIndex=resultJobs.findIndex(job=>job.id===lightbox),largeJob=resultJobs[largeIndex];
   const closeDetail=()=>{detailSequence.current++;setDetail(undefined);setLightbox(undefined);onCloseDetail?.();};
   const sendToAgent=onSendToAgent?((job:GenerationJobRecord,intent:'reference'|'conversation')=>{closeDetail();onSendToAgent(job,intent);}):undefined;
-  const openJob=async(job:Pick<GenerationJobRecord,'id'>)=>{const sequence=++detailSequence.current;try{const fresh=await api.generationJob(job.id);if(alive.current&&sequence===detailSequence.current)setDetail(fresh);}catch(e){if(alive.current&&sequence===detailSequence.current)setError(String(e));}};
   const reuse=async(job:GenerationJobRecord,editResult=false)=>{
     const sequence=++detailSequence.current, revision=draftRevision.current;
     const current=()=>alive.current&&sequence===detailSequence.current&&revision===draftRevision.current;

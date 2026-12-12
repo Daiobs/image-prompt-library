@@ -27,6 +27,7 @@ from backend.services.openai_compatible import OpenAICompatibleConfig, OpenAICom
 from backend.services.providers.registry import image_provider_for_profile
 from backend.services.providers.registry import text_provider_for_profile
 from backend.services import agent_execution_timing as timing
+from backend.services.generation_retry_lineage import agent_attempts
 
 
 class RetryParams(AgentParams):
@@ -126,25 +127,26 @@ class AgentImageRetryRepository:
                            or not isinstance(ref.get('sha256'), str) or len(ref['sha256']) != 64
                            for ref, spec in zip(snapshot['references'], inputs))):
                 raise AgentError('reference_missing', '原生图片的原始参考图记录不完整，不能直接重试；请重新确认参考图。', 400)
-        root = conn.execute('SELECT metadata FROM generation_jobs WHERE id=?', (root_id,)).fetchone()
-        if not root:
+        attempts, invalid = agent_attempts(conn, conversation_id, round_id=link['roundId'])
+        if root_id not in attempts or attempts.get(job.id, {}).get('root_id') != root_id:
             raise AgentError('not_found', '原图片任务的来源记录不可用。', 404)
-        # The root tracks the latest attempt across retry-of-retry branches.
-        # Traverse older chains as well, rather than treating a failed parent
-        # as permission to bypass its still-running child.
-        for metadata in (json.loads(root['metadata']), job.metadata or {}):
-            previous_id = metadata.get('latestRetryJobId') or metadata.get('retried_by_generation_job_id')
-            visited = set()
-            while previous_id:
-                if previous_id in visited or len(visited) >= 1000:
-                    raise AgentError('retry_pending', '重试来源链需要核对，不会重复提交。')
-                visited.add(previous_id)
-                previous = conn.execute('SELECT * FROM generation_jobs WHERE id=?', (previous_id,)).fetchone()
-                if not previous or previous['status'] not in {'failed', 'succeeded', 'accepted'}:
-                    raise AgentError('retry_pending', '原图片已有重试，请先检查该任务，不会重复提交。')
-                previous_job = self.jobs._record_from_row(previous)
-                self._terminal(previous_job)
-                previous_id = previous_job.metadata.get('latestRetryJobId') or previous_job.metadata.get('retried_by_generation_job_id')
+        if root_id in invalid:
+            raise AgentError('retry_pending', '重试来源链需要核对，不会重复提交。')
+        # Both kinds of child can coexist. The newest attempt alone cannot
+        # prove that an older Gallery or Agent sibling was acknowledged.
+        for jid, attempt in attempts.items():
+            if attempt['root_id'] != root_id or jid == job.id:
+                continue
+            previous = self.jobs.get_job(jid)
+            if (previous.status == 'discarded' and not previous.metadata.get('restored_outcome_unknown')
+                    and not (previous.metadata.get('failure') or {}).get('outcomeUnknown')
+                    and self.jobs.local_result_recovery(jid) is None):
+                # A cleared successful ancestor does not invalidate the chosen
+                # child. The source itself passed _terminal(require_asset=True).
+                continue
+            if previous.status not in {'failed', 'succeeded', 'accepted'}:
+                raise AgentError('retry_pending', '原图片已有重试，请先检查该任务，不会重复提交。')
+            self._terminal(previous)
         return job, link, root_id
 
     def _references(self, conn, job):

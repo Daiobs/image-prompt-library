@@ -458,7 +458,9 @@ def test_native_json_without_final_status_is_not_success(repo, monkeypatch, nati
         assert repo.jobs.get_job(job.id).status == 'failed'
     else:
         execution.run_request(repo.library, 'request')
-        assert repo.request('request')['state'] == 'failed' and not repo.request('request')['round']['outputTaskIds']
+        request = repo.request('request')
+        assert request['state'] == request['upstream_outcome'] == 'unknown'
+        assert not request['round']['outputTaskIds']
     assert len(calls) == 1
 
 

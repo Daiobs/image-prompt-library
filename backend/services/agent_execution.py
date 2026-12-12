@@ -25,7 +25,7 @@ from backend.services.agent_repository import (
 )
 from backend.services.agent_skills import default_skill_sections, read_agent_skill, skill_catalog_instructions, skill_tool, validated_skill_preloads
 from backend.services.agent_responses import (
-    MAX_RESPONSE_BYTES, ResponseOutput, response_stream, validate_response_payload, read_native_response,
+    MAX_RESPONSE_BYTES, ResponseOutput, response_stream, validate_response_payload, read_native_response, response_failure,
     redact, safe_output, merge_output, output_text,
 )
 from backend.services.agent_protocol import function_tool, native_image_parameters, tools_for, response_body
@@ -377,14 +377,16 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
         output = payload.get("output", [])
         contains_image = isinstance(output, list) and any(isinstance(item, dict) and item.get("type") == "image_generation_call" for item in output)
         try:
-            validate_response_payload(payload, require_completed=bool(pending_native_images) or contains_image, secrets=error_secrets)
-        except AgentError:
+            require_completed = (bool(pending_native_images) or contains_image or response.status_code == 202
+                                 or any(tool.get('type') == 'image_generation' for tool in body.get('tools', [])))
+            validate_response_payload(payload, require_completed=require_completed, secrets=error_secrets)
+        except AgentError as exc:
             # Explicit failed/incomplete receipts may still report billable
             # usage. There are no confirmed final images to register here.
             with suppress(sqlite3.Error):
                 record_model(payload)
                 repo.record_response_details(request_id, step, payload, secrets=[secret])
-            repo.update(request_id, outcome="known")
+            repo.update(request_id, outcome='unknown' if exc.code == 'upstream_outcome_unknown' else 'known')
             raise
         completed = payload
         if (contains_image or pending_native_images) and not request['body']['authorization']['allowImageGeneration']:
@@ -516,10 +518,10 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
                             record_model(event.get("response"))
                     if kind in {"error", "response.failed", "response.incomplete"}:
                         repo.record_response_details(request_id, step, event.get("response"), secrets=[secret])
-                        repo.update(request_id, outcome="known")
                         source = event.get('response') if isinstance(event.get('response'), dict) else event
-                        raise AgentError("upstream_error", "Responses 流未成功完成；不会自动重试。",
-                            diagnostics=safe_diagnostics({'error': source.get('error') or source}, secrets=error_secrets, allow_message=True))
+                        failure = response_failure(source, event_type=kind, secrets=error_secrets)
+                        repo.update(request_id, outcome='unknown' if failure.code == 'upstream_outcome_unknown' else 'known')
+                        raise failure
                     if kind == "response.output_text.delta":
                         combined = output_state.delta(event, event_id)
                         if combined is not None:
@@ -1140,6 +1142,23 @@ def recover_agent_requests(library):
         else:
             repo.update(row["id"], state="unknown" if row["upstream_outcome"] == "unknown" else "interrupted",
                         error={"code": "upstream_outcome_unknown" if row["upstream_outcome"] == "unknown" else "interrupted", "message": "后端重启中断了本轮请求；未自动重发。"})
+    # A graceful shutdown can already have marked a parent interrupted while
+    # draining its last child. Only direct recipes have no remaining model step.
+    with connect(repo.library) as conn:
+        recipes = conn.execute("""SELECT r.id FROM agent_requests r
+            JOIN agent_rounds a ON a.id=r.round_id AND a.deleted=0
+            JOIN agent_conversations c ON c.id=r.conversation_id AND c.deleted=0
+            WHERE r.state IN ('unknown','interrupted') AND r.stop_requested=0
+              AND json_valid(r.frozen) AND json_valid(r.error)
+              AND json_extract(r.frozen,'$._executionKind')='prompt_execution'
+              AND json_extract(r.error,'$.code') IN ('upstream_outcome_unknown','interrupted','local_result_pending')
+              AND NOT EXISTS (SELECT 1 FROM agent_tool_jobs t JOIN generation_jobs j ON t.job_id=j.id
+                              WHERE t.request_id=r.id AND j.status NOT IN ('succeeded','accepted'))""").fetchall()
+    for row in recipes:
+        # A damaged batch remains uncertain and must not prevent recovery of
+        # independent requests. No failure here may enqueue a supplier call.
+        with suppress(ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+            repo._recover_request_results(row['id'])
 
 
 def drain_agent_requests(library):
