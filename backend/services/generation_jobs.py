@@ -2995,7 +2995,11 @@ class GenerationJobRepository:
                     raise GenerationJobConflict("Failed generation job has already been retried")
                 if original_metadata.get("_generation_preflight_failed") != job.metadata.get("_generation_preflight_failed"):
                     raise GenerationJobConflict("Another run already consumed this preflight retry")
-                original_metadata.pop("_generation_preflight_failed", None)
+                # Consume the single-use /run permission, but keep the evidence
+                # that this parent never dispatched for the child's lineage check.
+                if original_metadata.pop("_generation_preflight_failed", None) is True:
+                    if original_metadata.get("error_diagnostics") is None:
+                        original_metadata["error_diagnostics"] = {"category": "local_validation"}
                 original_metadata["retried_by_generation_job_id"] = retry_id
                 cursor = conn.execute(
                     """
