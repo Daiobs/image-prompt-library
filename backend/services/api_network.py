@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit, urlunsplit
 import time
+from contextvars import ContextVar
 
 import httpx
 from httpx._utils import URLPattern, get_environment_proxies
 
-from backend.services.api_direct_route import DirectRouteError, direct_local_address
+from backend.services.api_direct_route import DirectRouteError, direct_local_address, direct_route
 
 
 class ApiNetworkError(ValueError):
@@ -76,16 +77,44 @@ def network_identity(settings):
     return {key: value[key] for key, default in NETWORK_DEFAULTS.items() if value[key] != default}
 
 
+class _DirectTransport(httpx.BaseTransport):
+    """Carry the actual scheme to connect_tcp without changing the HTTP origin."""
+
+    def __init__(self, transport):
+        self.transport = transport
+        self._pool = transport._pool
+        self.backend = self._pool._network_backend
+
+    def handle_request(self, request):
+        # The same pool can handle simultaneous requests and non-standard ports.
+        origin = (request.url.raw_host, request.url.port or 443) if request.url.scheme == "https" else None
+        token = self.backend.https_origin.set(origin)
+        try:
+            return self.transport.handle_request(request)
+        finally:
+            self.backend.https_origin.reset(token)
+
+    def close(self):
+        self.transport.close()
+
+
 class _DirectBackend:
     def __init__(self, backend):
         self.backend = backend
+        self.https_origin = ContextVar('https_origin', default=None)
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         name = host.decode("ascii") if isinstance(host, bytes) else host
         authority = f"[{name}]" if ":" in name else name
         try:
             started = time.monotonic()
-            source = direct_local_address(f"http://{authority}:{port}", timeout=timeout)
+            if self.https_origin.get() == (name.encode("ascii"), port):
+                source, target = direct_route(f"https://{authority}:{port}", timeout=timeout, pin_https=True)
+                # Pin only TCP. HTTPCore still uses the original Host, SNI and certificate checks.
+                if target:
+                    host = target
+            else:
+                source = direct_local_address(f"http://{authority}:{port}", timeout=timeout)
         except DirectRouteError as exc:
             raise ApiNetworkError(str(exc)) from None
         if timeout is not None:
@@ -123,6 +152,8 @@ def create_api_transport(settings, url=None):
         raise ApiNetworkError("Could not initialize the API connection. Check the proxy and trusted certificate configuration.") from None
     if policy["network_mode"] == "direct" and hasattr(transport, "_pool"):
         transport._pool._network_backend = _DirectBackend(transport._pool._network_backend)
+        if url is None:  # URL downloads have their own DNS validation and pinning.
+            return _DirectTransport(transport)
     return transport
 
 
