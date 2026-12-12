@@ -34,9 +34,6 @@ class ItemImageUpdate(BaseModel):
     id: str
     role: Literal["result_image", "reference_image"] = "result_image"
 
-class ItemImagesUpdate(BaseModel):
-    images: List[ItemImageUpdate] = Field(min_length=1)
-
 class ClusterRecord(BaseModel):
     id: str
     name: str
@@ -84,6 +81,12 @@ class ItemUpdate(BaseModel):
     notes: Optional[str] = None
     tags: Optional[List[str]] = None
     prompts: Optional[List[PromptIn]] = None
+
+class ItemImagesUpdate(BaseModel):
+    images: List[ItemImageUpdate] = Field(min_length=1)
+    expected_images: Optional[List[ItemImageUpdate]] = None
+    removed_ids: List[str] = Field(default_factory=list)
+    item_update: Optional[ItemUpdate] = None
 
 class ItemBatchRequest(BaseModel):
     item_ids: List[str] = Field(min_length=1, max_length=500)

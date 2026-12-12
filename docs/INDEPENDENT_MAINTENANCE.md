@@ -1,6 +1,6 @@
 # 独立维护说明
 
-维护仓库为 [Brilliant666/image-prompt-library](https://github.com/Brilliant666/image-prompt-library)，集成分支为 `main`，日常修改在功能分支完成后通过 PR 合并。原 `codex/sub2api-images` 分支保留为历史记录。本项目基于 [EddieTYP/image-prompt-library](https://github.com/EddieTYP/image-prompt-library)，保留原作者声明及 AGPL-3.0-or-later 许可证；不是从零开发的项目。
+维护仓库为 [Daiobs/image-prompt-library](https://github.com/Daiobs/image-prompt-library)，集成分支为 `main`，日常修改在功能分支完成后通过 PR 合并。原 `codex/sub2api-images` 分支保留为历史记录。本项目基于 [EddieTYP/image-prompt-library](https://github.com/EddieTYP/image-prompt-library)，保留原作者声明及 AGPL-3.0-or-later 许可证；不是从零开发的项目。
 
 日常使用、隔离开发与健康检查见[快速开始](QUICK_START.md)；
 Cloudflare Pages / Vercel 只读展示、持久化服务器和 Tunnel 入口见[部署指南](DEPLOYMENT.md)。

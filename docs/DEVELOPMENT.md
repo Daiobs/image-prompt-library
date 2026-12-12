@@ -20,7 +20,7 @@ A checkout and an installed application are separate copies; editing
 source does not update an existing installation.
 
 ```bash
-git clone https://github.com/Brilliant666/image-prompt-library.git
+git clone https://github.com/Daiobs/image-prompt-library.git
 cd image-prompt-library
 ./scripts/setup.sh
 export IMAGE_PROMPT_LIBRARY_PATH="$PWD/.local-work/dev/library"
@@ -185,6 +185,25 @@ This is an allowlist, not a content scrubber. Prompts, notes, generation history
 Stop the app before backup or restore. Restore validates and stages the complete archive before replacing the active path, preserves the previous library as a sibling, and rejects the former manifest-less `backup.sh` format instead of guessing how to import it.
 
 See [`BACKUP_AND_RESTORE.md`](BACKUP_AND_RESTORE.md) for the exact payload, credential boundary, commands, failure behavior, and non-goals. Keep backups somewhere outside the repo and outside the active library if the library matters to you.
+
+## Database and request lifecycle
+
+`backend.db.connect()` returns a SQLite connection, not a generator. Use
+`with connect(library) as conn:` for an owned transaction scope: normal exit
+commits, exceptional exit rolls back, and the outermost scope closes the handle,
+including when commit fails. Do not return a live cursor or use the connection
+after leaving that scope. Nested scopes retain SQLite's existing transaction
+semantics; they do not create savepoints. Direct callers still own `close()`;
+`contextlib.closing()` alone does not commit pending work. Helpers borrowing a
+caller's connection must not close it or start another ownership scope.
+
+An Agent stop is claimed against the current durable request state under a write
+transaction. A completion, known failure or local-result-recovery receipt that
+commits first is retained; a stop that commits first retains its stopped state
+and existing dispatch guards. Child cancellation remains conditional and cannot cancel an already successful
+image. This does not promise that a request already sent to a supplier is cancelled
+or unbilled. Local-result repair continues to use the original task without a new
+supplier request.
 
 ## Tests and contribution workflow
 

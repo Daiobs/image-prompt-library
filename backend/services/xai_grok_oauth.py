@@ -15,7 +15,8 @@ import httpx
 from PIL import Image, UnidentifiedImageError
 
 from backend.config import APP_VERSION, resolve_config_path, resolve_grok_auth_path, validate_app_owned_paths
-from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, resolve_generation_input_image_path
+from backend.services.agent_diagnostics import HTTP_TIMEOUT_STATUSES, oauth_image_failure
+from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, frozen_reference_matches, resolve_generation_input_image_path
 from backend.services.image_store import MAX_IMAGE_PIXELS
 from backend.services.openai_codex_native import CodexNativeTemporaryError, normalize_title_suggestion, parse_retry_after_seconds
 
@@ -54,7 +55,9 @@ _refresh_lock = Lock()
 
 
 class GrokOAuthError(RuntimeError):
-    pass
+    def __init__(self, message, *, image_diagnostics=None):
+        super().__init__(message)
+        self.image_diagnostics = image_diagnostics
 
 
 class GrokOAuthTemporaryError(GrokOAuthError):
@@ -534,8 +537,8 @@ class XaiGrokOAuthProvider:
             return job
         if job.status == "cancelled":
             raise GenerationJobConflict("Generation job is cancelled")
-        if job.status not in {"queued", "failed"}:
-            raise GenerationJobConflict("Generation job must be queued or failed before run")
+        if job.status != "queued":
+            raise GenerationJobConflict("Generation job must be queued before run")
         prompt = (job.edited_prompt_text or job.prompt_text or "").strip()
         if not prompt:
             raise GenerationJobConflict("Generation prompt is required")
@@ -549,7 +552,8 @@ class XaiGrokOAuthProvider:
         resolution = str(parameters.get("resolution") or DEFAULT_RESOLUTION).strip().lower()
         if resolution not in SUPPORTED_RESOLUTIONS:
             resolution = DEFAULT_RESOLUTION
-        repo.mark_running(job_id)
+        repo.mark_running(job_id, queued_only=True)
+        result_category = None
         try:
             input_images = self._input_image_data_urls(job, Path(library_path))
             image_bytes = self._generate_image(
@@ -559,7 +563,9 @@ class XaiGrokOAuthProvider:
                 resolution=resolution,
                 input_images=input_images,
             )
+            result_category = "image_decode"
             filename = self._image_filename(image_bytes)
+            result_category = "internal_error"
             return repo.stage_result(job_id, image_bytes, filename, {
                 "provider": PROVIDER_ID,
                 "auth_mode": AUTH_MODE,
@@ -582,20 +588,17 @@ class XaiGrokOAuthProvider:
         except Exception as exc:
             if isinstance(repo.local_result_recovery(job_id), dict):
                 return repo.get_job(job_id)
-            failed = repo.mark_failed(job_id, str(exc))
+            failed = repo.mark_failed(job_id, str(exc), diagnostics=oauth_image_failure(exc, result_category))
             raise GrokOAuthError(failed.error or "Grok image generation failed") from exc
 
     def _input_image_data_urls(self, job, library_path: Path) -> list[dict[str, str]]:
-        raw_images = job.parameters.get("input_images") if isinstance(job.parameters, dict) else None
-        if not isinstance(raw_images, list):
-            return []
+        from backend.services.generation_jobs import oauth_dispatch_inputs
+        raw_images = oauth_dispatch_inputs(job, GrokOAuthError)
         if len(raw_images) > MAX_INPUT_IMAGES:
             raise GrokOAuthError(f"Grok image editing supports up to {MAX_INPUT_IMAGES} input images")
         input_images: list[dict[str, str]] = []
         repo = GenerationJobRepository(library_path)
         for raw in raw_images:
-            if not isinstance(raw, dict):
-                continue
             source = str(raw.get("source") or "uploaded")
             image_id = raw.get("image_id")
             if source == "library" and isinstance(image_id, str) and image_id:
@@ -607,11 +610,13 @@ class XaiGrokOAuthProvider:
                             result_path,
                             allowed_roots={"generation-references"},
                         )
+                        data = image_path.read_bytes()
                     else:
-                        _, image_path, mime_type = repo.resolve_library_reference(image_id)
+                        _, data, mime_type = repo.read_library_reference(image_id)
                 except GenerationJobConflict as exc:
                     raise GrokOAuthError(str(exc)) from exc
-                data = image_path.read_bytes()
+                if not frozen_reference_matches(job, raw, data, library_path=library_path):
+                    raise GrokOAuthError("Frozen library reference changed")
                 _validate_input_image_bytes(data)
                 input_images.append({"type": "image_url", "url": _data_url_from_bytes(data, mime_type=mime_type)})
                 continue
@@ -627,8 +632,12 @@ class XaiGrokOAuthProvider:
                 except GenerationJobConflict as exc:
                     raise GrokOAuthError(str(exc)) from exc
                 data = image_path.read_bytes()
+                if not frozen_reference_matches(job, raw, data, library_path=library_path):
+                    raise GrokOAuthError("Frozen reference image changed")
                 _validate_input_image_bytes(data)
                 input_images.append({"type": "image_url", "url": _data_url_from_bytes(data, mime_type=mime_type)})
+        if len(input_images) != len(raw_images):
+            raise GrokOAuthError("Missing reference image for editing")
         return input_images
 
     def _generate_image(
@@ -670,7 +679,8 @@ class XaiGrokOAuthProvider:
                     json=payload,
                 )
             except httpx.HTTPError as exc:
-                raise GrokOAuthTemporaryError("Grok image generation is temporarily unavailable") from exc
+                raise GrokOAuthTemporaryError("Grok image generation is temporarily unavailable",
+                    image_diagnostics=oauth_image_failure(exc)) from exc
         finally:
             if close_client:
                 client.close()
@@ -681,20 +691,29 @@ class XaiGrokOAuthProvider:
             )
         if response.status_code in {401, 403}:
             raise GrokOAuthError("Grok image access is unavailable for this account. Reconnect or check the account plan.")
-        if response.status_code == 408 or response.status_code >= 500:
+        if response.status_code in HTTP_TIMEOUT_STATUSES or (response.status_code < 400 and response.status_code != 200):
+            category = "read_timeout" if response.status_code >= 400 else "missing_image"
+            raise GrokOAuthTemporaryError("Grok image generation is temporarily unavailable",
+                image_diagnostics={"category": category, "http_status": response.status_code})
+        if response.status_code >= 500:
             raise GrokOAuthTemporaryError("Grok image generation is temporarily unavailable")
         if response.status_code != 200:
             raise GrokOAuthRequestError(f"Grok image generation returned status {response.status_code}")
-        payload = _response_json(response, "Grok image generation")
+        try:
+            payload = _response_json(response, "Grok image generation")
+        except GrokOAuthError as exc:
+            raise GrokOAuthError(str(exc), image_diagnostics={"category": "invalid_json_response", "http_status": 200}) from exc
         data = payload.get("data")
         first = data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else None
         encoded = str(first.get("b64_json", "") or "").strip() if first else ""
         if not encoded:
-            raise GrokOAuthError("Grok image generation returned no image")
+            raise GrokOAuthError("Grok image generation returned no image",
+                image_diagnostics={"category": "missing_image", "http_status": 200})
         try:
             return base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError) as exc:
-            raise GrokOAuthError("Grok image generation returned invalid image data") from exc
+            raise GrokOAuthError("Grok image generation returned invalid image data",
+                image_diagnostics={"category": "base64_decode", "http_status": 200}) from exc
 
     @staticmethod
     def _image_filename(data: bytes) -> str:

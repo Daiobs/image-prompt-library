@@ -20,15 +20,9 @@ from backend.services.openai_compatible import (
     OpenAICompatibleError, OpenAICompatibleProvider, _inspect_image, _safe_value,
 )
 from backend.services.agent_diagnostics import safe_diagnostics
-from backend.services.providers.base import ImageResult
+from backend.services.providers.base import ImageResult, UnexpectedFinalImages
 from backend.services.providers.native_params import GeminiParamMapper, SeedreamParamMapper, SEEDREAM_LEGACY_SINGLE, SEEDREAM_JPEG_ONLY
 from backend.services.providers.profiles import execution_identity, normalize_profile_url, protocol
-
-
-class UnexpectedFinalImages:
-    """Retain all valid finals without silently choosing an unauthorized winner."""
-    def __init__(self, images):
-        self.images = tuple(images)
 
 
 class NativeApiImageProvider(OpenAICompatibleProvider):
@@ -85,8 +79,9 @@ class NativeApiImageProvider(OpenAICompatibleProvider):
         def fail(category, message, error=None):
             diagnostics.update(category=category, provider_ms=round((time.monotonic() - started) * 1000, 3),
                                elapsed_seconds=round(time.monotonic() - started, 3))
-            if error is not None:
-                diagnostics.update(safe_diagnostics({'error': error}, secrets=(settings['api_key'], prompt)))
+            if isinstance(error, dict):
+                diagnostics['error'] = safe_diagnostics({'error': error}, secrets=(settings['api_key'], prompt),
+                                                        allow_message=True)['error']
             raise OpenAICompatibleError(message + '; no automatic retry was attempted.', dict(diagnostics)) from None
         client = self.http_client
         try:
@@ -132,7 +127,10 @@ class NativeApiImageProvider(OpenAICompatibleProvider):
                     except ImageDownloadError as exc: fail(exc.category, str(exc))
                 else:
                     fail('missing_image', 'Native final result contains no image data')
-                decoded = _inspect_image(data, details=True)
+                try:
+                    decoded = _inspect_image(data, details=True)
+                except OpenAICompatibleError:
+                    fail('image_decode', 'The native provider returned an unreadable final image')
                 fmt = decoded['format']
                 expected_mime = entry.get('mime')
                 if expected_mime and expected_mime not in {'PNG': {'image/png'}, 'JPEG': {'image/jpeg', 'image/jpg'}, 'WEBP': {'image/webp'}}[fmt]:
@@ -178,7 +176,8 @@ class GeminiImageProvider(NativeApiImageProvider):
     def _results(self, body, fail):
         feedback = body.get('promptFeedback')
         if isinstance(feedback, dict) and feedback.get('blockReason'):
-            fail('moderation', 'The provider refused this image request')
+            fail('moderation', 'The provider refused this image request',
+                 {'code': 'moderation_blocked', 'moderation_details': {'moderation_stage': 'input'}})
         candidates = body.get('candidates')
         if not isinstance(candidates, list) or not candidates or len(candidates) > 16:
             fail('missing_image', 'Gemini returned no usable image candidate')
@@ -190,7 +189,8 @@ class GeminiImageProvider(NativeApiImageProvider):
             if candidate.get('finishReason') != 'STOP':
                 reason = candidate.get('finishReason')
                 if reason in {'SAFETY', 'IMAGE_SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'RECITATION'}:
-                    failures.append(('moderation', 'The provider refused this image output'))
+                    failures.append(('moderation', 'The provider refused this image output',
+                                     {'code': 'moderation_blocked', 'moderation_details': {'moderation_stage': 'output'}}))
                 else:
                     failures.append(('incomplete_stream', 'Gemini did not confirm a complete final candidate'))
                 # A refused/incomplete candidate's pixels are not successful finals.

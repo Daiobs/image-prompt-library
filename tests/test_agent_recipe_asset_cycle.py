@@ -11,6 +11,66 @@ from scripts.preview_agent import PROMPT_MARKERS, prompt_candidate, synthetic_pn
 from test_preview_agent import preview, submit, wait_request
 
 
+def test_gallery_edit_versions_choose_old_result_branch_and_return_saved_pixels_to_agent(preview, monkeypatch):
+    client, provider, _, library = preview
+    calls = capture_provider(provider, monkeypatch)
+    base = '/api/generation-jobs'
+
+    def create(prompt, source=None, expected='succeeded'):
+        params = {'compatible_profile_id': 'preview'}
+        if source:
+            pixels = (library / source['result_path']).read_bytes()
+            params['input_images'] = [{'source': 'uploaded', 'edit_parent_id': source['id'],
+                                       'data_url': 'data:image/png;base64,' + base64.b64encode(pixels).decode()}]
+        response = client.post(base, headers={'Idempotency-Key': 'example_' + str(len(calls))},
+            json={'mode': 'image_edit' if source else 'text_to_image', 'provider':'openai_compatible',
+                  'model': 'gpt-image-preview', 'prompt_text': prompt, 'parameters': params})
+        assert response.status_code == 200, response.text
+        path = base + '/' + response.json()['id']
+        until = time.monotonic() + 12
+        while time.monotonic() < until:
+            job = client.get(path).json()
+            if job['status'] not in ('queued', 'running'):
+                break
+            time.sleep(0.02)
+        assert job['status'] == expected, job.get('error')
+        return job
+
+    root = create('initial')
+    old = create('  preserve this version\n', root)
+    failed = create('preview-fail-once-version', old, 'failed')
+    sibling = create('edit from initial again', root)
+    versions = client.get(base + '/' + failed['id'] + '/versions')
+    assert versions.status_code == 200, versions.text
+    rows = versions.json()
+    assert [v['id'] for v in rows] == [job['id'] for job in (root, old, failed, sibling)]
+    assert [v['parent_id'] for v in rows] == [None, root['id'], old['id'], root['id']]
+    assert rows[2]['status'] == 'failed' and 'data_url' not in versions.text
+    assert 'prompt_text' not in versions.text and '_queued_target' not in versions.text
+    assert provider.counts['responses'] == 0 and provider.counts['images'] == 4
+    for (_, form), parent in zip(calls[1:], [root, old, root]):
+        assert [data for key, data in form if key in {'image', 'image[]'}] == [(library / parent['result_path']).read_bytes()]
+    assert client.post(base, json={'provider':'openai_compatible', 'mode':'image_edit', 'prompt_text':'wrong',
+        'parameters':{'compatible_profile_id':'preview', 'input_images':[{'source':'uploaded',
+            'edit_parent_id': root['id'], 'data_url':'data:image/png;base64,' +
+            base64.b64encode(synthetic_png(9)).decode()}]}}).status_code == 409
+    assert provider.counts['images'] == 4
+    endpoint = base + '/' + old['id'] + '/accept-as-new-item'
+    receipt = client.post(endpoint, headers={'Idempotency-Key':'accept_selected'})
+    assert receipt.status_code == 200, receipt.text
+    saved = receipt.json()
+    assert saved['item']['prompts'][0]['text'] == old['prompt_text']
+    assert client.get(base + '/' + sibling['id']).json()['status'] == 'succeeded'
+    assert client.get(base + '/' + failed['id']).json()['status'] == 'failed'
+    submit(client, 'chosen-result', '[preview:text] inspect selected version',
+           refs=[{'kind':'library', 'imageId':saved['job']['accepted_image_id']}])
+    assert wait_request(client, 'chosen-result')['request']['state'] == 'completed'
+    pixels = [base64.b64decode(part['image_url'].split(',',1)[1]) for row in calls[-1][1]['input']
+              for part in row.get('content', []) if part.get('type') == 'input_image']
+    assert pixels == [(library / old['result_path']).read_bytes()]
+    assert provider.counts['responses'] == 1 and provider.counts['images'] == 4
+
+
 def patch_context(client, operations):
     current = client.get("/api/agent/conversations/preview").json()
     response = client.patch("/api/agent/conversations/preview/task-context", json={

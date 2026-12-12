@@ -23,9 +23,9 @@ if ($ReleaseBaseUrl) {
     }
 }
 if ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) "SOURCE_MAINTENANCE.json")) -and -not $localReleaseSource) {
-    throw "Release installation is disabled. Maintain source at https://github.com/Brilliant666/image-prompt-library; see README."
+    throw "Release installation is disabled. Maintain source at https://github.com/Daiobs/image-prompt-library; see README."
 }
-$Repo = "Brilliant666/image-prompt-library"
+$Repo = "Daiobs/image-prompt-library"
 $Capability = "windows-powershell-v1"
 
 function Fail-Friendly {

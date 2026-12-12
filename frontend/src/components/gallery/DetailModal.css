@@ -79,3 +79,6 @@
 .pg-detail-refined .pg-save-form .pg-save-mode:hover:not(:disabled) { color:var(--accent); }
 .pg-detail-refined .pg-detail-agent-source { display:inline-flex;align-items:center;gap:6px;margin:0 0 16px;padding:0;border:0;background:transparent;color:var(--accent);font-size:12px; }
 .pg-detail-refined button.pg-detail-agent-source:hover { text-decoration:underline; }
+.pg-detail-versions { display:flex;gap:6px;overflow-x:auto;padding:2px 0 8px;margin-bottom:10px; }
+.pg-detail-versions button { flex:none;white-space:nowrap;padding:5px 10px;border:1px solid color-mix(in srgb,var(--ink) 14%,transparent);border-radius:18px;background:transparent;color:var(--muted);font-size:12px; }
+.pg-detail-versions button[aria-current], .pg-detail-versions button:not(:disabled):hover { color:var(--accent);border-color:currentColor;background:color-mix(in srgb,var(--accent) 7%,transparent);opacity:1; }

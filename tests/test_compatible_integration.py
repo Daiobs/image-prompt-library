@@ -78,6 +78,7 @@ def test_compatible_generation_set_uses_single_image_jobs_without_retry(tmp_path
     from backend.services.openai_compatible import OpenAICompatibleConfig, OpenAICompatibleProvider
 
     library = tmp_path / 'library'
+    monkeypatch.setenv('IMAGE_PROMPT_LIBRARY_OPENAI_COMPATIBLE_CONFIG_PATH', str(tmp_path / 'private.json'))
     config = OpenAICompatibleConfig(tmp_path / 'private.json', library)
     config.save({'base_url': 'https://images.example', 'api_key': 'test-only-key', 'model': 'test-model'})
     image = BytesIO()
@@ -124,7 +125,7 @@ def test_compatible_generation_set_uses_single_image_jobs_without_retry(tmp_path
             function, args = pending.popleft()
             function(*args)
         completed = client.get('/api/generation-jobs/sets/' + group['generation_group_id']).json()
-        assert completed['succeeded'] == count - 1
+        assert completed['succeeded'] == count - 1, [(row['status'], row['error']) for row in completed['jobs']]
         assert completed['failed'] == 1
         assert completed['queued'] == completed['running'] == 0
         assert len(requests) == count

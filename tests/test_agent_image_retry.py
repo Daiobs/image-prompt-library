@@ -203,6 +203,80 @@ def test_retry_does_not_replay_unknown_outcome(source, category):
     assert not calls
 
 
+@pytest.mark.parametrize('uncertain', [True, False])
+def test_hybrid_round_tracks_image_outcome_before_allowing_regenerate(isolated, monkeypatch, uncertain):
+    from backend.services import agent_execution
+    from backend.services.openai_compatible import OpenAICompatibleError
+
+    calls, scheduled = [], []
+    def respond(request):
+        calls.append(request.url.path)
+        if request.url.path == '/v1/responses':
+            return httpx.Response(200, json={'id': 'answer', 'status': 'completed', 'output': [{
+                'id': 'tool', 'type': 'function_call', 'call_id': 'call', 'name': 'generate_image',
+                'arguments': json.dumps({'prompt': 'Synthetic square'})}]})
+        assert request.url.path == '/v1/images/generations'
+        if uncertain:
+            raise httpx.ReadTimeout('No image receipt', request=request)
+        return httpx.Response(402, json={'error': {'code': 'insufficient_quota'}})
+
+    def dispatch(library, *, provider):
+        for job in repo.jobs.next_queued_provider_jobs(provider, limit=10):
+            with pytest.raises(OpenAICompatibleError):
+                _run_provider_job(library, job.id, provider)
+
+    monkeypatch.setattr(agent_execution, 'create_api_client',
+                        lambda *a, **kw: httpx.Client(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr('backend.services.generation_queue.enqueue_generation_jobs', dispatch)
+    monkeypatch.setattr('backend.routers.agent.schedule_request', lambda _, rid: scheduled.append(rid))
+    client = TestClient(create_app(isolated))
+    config = configure(client, isolated, 'http://127.0.0.1:1/v1')
+    snapshot = client.post('/api/agent/conversations', json={'id': 'conv'}).json()
+    repo = AgentRepository(isolated)
+    body = payload(snapshot, config)
+    repo.create_round('conv', AgentRoundCreate(**body))
+    agent_execution.run_request(isolated, 'req_1')
+    original = repo.request('req_1')
+    assert calls == ['/v1/responses', '/v1/images/generations']
+    assert original['state'] == ('unknown' if uncertain else 'failed')
+    assert original['upstream_outcome'] == ('unknown' if uncertain else 'known')
+    replay = dict(body, requestId='replay', expectedRevision=repo.snapshot('conv')['revision'],
+                  origin='regenerate', derivedFromRoundId=original['round_id'])
+    response = client.post('/api/agent/conversations/conv/rounds', json=replay)
+    assert response.status_code == (409 if uncertain else 202), response.text
+    assert scheduled == ([] if uncertain else ['replay'])
+    assert len(calls) == 2
+    client.close()
+
+
+@pytest.mark.parametrize('retry_child', [False, True])
+def test_legacy_known_round_cannot_replay_unknown_child(source, monkeypatch, retry_child):
+    client, repo, job, _, calls = source
+    scheduled = []
+    monkeypatch.setattr('backend.routers.agent.schedule_request', lambda _, rid: scheduled.append(rid))
+    jid = post(source).json()['job']['id'] if retry_child else job.id
+    repo.jobs.mark_failed(jid, 'Lost receipt', diagnostics={'category': 'read_timeout'})
+    original = repo.request('req_1')
+    assert original['upstream_outcome'] == 'known'
+    replay = dict(original['body'], requestId='replay', expectedRevision=repo.snapshot('conv')['revision'],
+                  origin='regenerate', derivedFromRoundId=original['round_id'])
+    response = client.post('/api/agent/conversations/conv/rounds', json=replay)
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'upstream_outcome_unknown'
+    assert not calls and not scheduled
+
+
+def test_interrupted_hybrid_round_with_unknown_child_cannot_resume(source):
+    _, repo, job, _, calls = source
+    repo.jobs.mark_failed(job.id, 'Lost receipt', diagnostics={'category': 'read_timeout'})
+    repo.update('req_1', state='interrupted', outcome='known')
+    assert not repo.snapshot('conv', 'req_1')['request']['canResume']
+    with pytest.raises(AgentError) as exc:
+        repo.resume('req_1', 'resume-1')
+    assert exc.value.code == 'resume_not_safe'
+    assert not calls
+
+
 @pytest.mark.parametrize('mode', ['native', 'off'])
 def test_retry_cannot_change_protocol(source, mode):
     client, _, _, body, calls = source

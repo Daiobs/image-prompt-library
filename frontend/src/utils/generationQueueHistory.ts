@@ -82,6 +82,9 @@ function job(value: unknown): GenerationJobRecord | undefined {
   }
   if (record(value.metadata)) {
     out.metadata = {};
+    if (record(value.metadata.failure) && value.metadata.failure.outcomeUnknown === true) {
+      out.metadata.failure = { outcomeUnknown: true };
+    }
     for (const key of ['retry_of_generation_job_id', 'retried_by_generation_job_id', 'generation_group_id', 'retry_generation_group_id']) {
       if (text(value.metadata[key])) out.metadata[key] = value.metadata[key];
     }

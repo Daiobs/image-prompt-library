@@ -2,7 +2,7 @@
 
 **Save the image, keep the prompt, and continue creating.** A local-first workspace for collecting image references, organizing a personal library, generating images, and refining ideas with an Agent.
 
-[![CI](https://github.com/Brilliant666/image-prompt-library/workflows/CI/badge.svg)](https://github.com/Brilliant666/image-prompt-library/actions/workflows/ci.yml)
+[![CI](https://github.com/Daiobs/image-prompt-library/workflows/CI/badge.svg)](https://github.com/Daiobs/image-prompt-library/actions/workflows/ci.yml)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSE)
 
 **English** · [繁體中文](README_zh-TW.md) · [简体中文](README_zh-CN.md)
@@ -11,7 +11,7 @@
 
 Your library uses local SQLite and local image files. Saving, browsing, searching and organizing need no generation account. Optional AI requests run on the selected provider's servers.
 
-> **Independent maintenance:** maintained by [Brilliant666](https://github.com/Brilliant666/image-prompt-library), based on [EddieTYP/image-prompt-library](https://github.com/EddieTYP/image-prompt-library) **v0.11.2**. This repository is maintained from source; no release installer is offered. Do not overwrite this edition with an upstream installer or updater. This README describes the accompanying source, not a promise that every feature is in a published release or your installed copy. See [maintenance and setup](docs/INDEPENDENT_MAINTENANCE.md).
+> **Independent maintenance:** maintained by [Daiobs](https://github.com/Daiobs/image-prompt-library), based on [EddieTYP/image-prompt-library](https://github.com/EddieTYP/image-prompt-library) **v0.11.2**. This repository is maintained from source; no release installer is offered. Do not overwrite this edition with an upstream installer or updater. This README describes the accompanying source, not a promise that every feature is in a published release or your installed copy. See [maintenance and setup](docs/INDEPENDENT_MAINTENANCE.md).
 
 Upstream history: [v0.11.0 — Grok OAuth](docs/releases/v0.11.0.md) and [v0.11.2 — direct Images requests](docs/releases/v0.11.2.md) are retained as historical release notes from the original project, not current releases of this independent repository. Follow the source-maintenance instructions above rather than upstream installation or update commands.
 
@@ -97,7 +97,7 @@ Choose a path before installing:
 checkout and installed instance rather than cloning over them.
 
 ```sh
-git clone https://github.com/Brilliant666/image-prompt-library.git
+git clone https://github.com/Daiobs/image-prompt-library.git
 cd image-prompt-library
 ```
 

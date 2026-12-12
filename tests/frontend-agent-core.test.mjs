@@ -1007,6 +1007,20 @@ test('uncertain or stopped requests keep recovery warnings instead of a definite
   }
 });
 
+test('legacy unknown image submissions show the warning without a blocked retry action', async t => {
+  for (const maxImageJobs of [2, 0]) {
+    const data = displaySnapshot('failed', { upstreamOutcome: 'unknown' });
+    const round = data.conversation.rounds[0];
+    round.failure = { kind: 'network', outcomeUnknown: true };
+    round.resultSummary = { outcome: 'unknown', outcomeUnknown: true, maxImageJobs, requestState: 'failed', imageJobsCreated: 0 };
+    const h = harness(t, { snapshot: data }); await h.flush();
+    assert.equal(h.find('p', p => p.className === 'agent-round-outcome')[0].children, '结果未知');
+    assert.equal(h.find('button', p => p['aria-label'] === '重试回答').length, maxImageJobs ? 0 : 1);
+    assert.equal(h.submissions.length, 0);
+    h.unmount();
+  }
+});
+
 test('completed response has compact actions and moves historic provenance and request counts into details', async t => {
   const h = harness(t, { snapshot: displaySnapshot('completed') }); await h.flush();
   assert.equal(h.find('div', p => p.className === 'agent-request-status' || p.className === 'agent-request-attention').length, 0);

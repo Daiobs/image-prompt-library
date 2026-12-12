@@ -134,7 +134,9 @@ export function useAgentRunState(options: Options) {
     observer.current = close;
     return () => { close(); if (observation.current === token) observation.current++; if (observer.current === close) observer.current = undefined; };
   }, [options.active, options.useStream, activeId, current?.request?.id, inFlight, observeVersion, apply, setError, setNotice]);
-  const retryProgress = current?.jobs.filter(job => (job.metadata?.agentRetry || current.conversation.rounds.some(round => round.retryTaskIds?.includes(job.id))) && ['queued', 'running'].includes(job.status)).map(job => job.id).join(',') || '';
+  const retryProgress = current?.jobs.filter(job => !job.metadata?.retry_lineage_blocked
+    && (job.metadata?.agentRetry || current.conversation.rounds.some(round => round.retryTaskIds?.includes(job.id)))
+    && ['queued', 'running'].includes(job.status)).map(job => job.id).join(',') || '';
   useEffect(() => {
     if (!options.active || !activeId || !retryProgress || inFlight) return;
     const epoch = selection.current, controller = new AbortController();

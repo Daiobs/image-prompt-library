@@ -2,13 +2,17 @@ import { useEffect, useMemo, useState, type ClipboardEvent, type DragEvent } fro
 import { ChevronLeft, ChevronRight, ImagePlus, Star, Trash2, X } from 'lucide-react';
 import { api, mediaUrl } from '../api/client';
 import { useModalFocus } from '../hooks/useModalFocus';
-import type { ClusterRecord, ImageRecord, ItemDetail, TagRecord, AiProvider, UploadImageRole } from '../types';
+import type { ClusterRecord, ImageRecord, ItemDetail, ItemImageUpdate, TagRecord, AiProvider, UploadImageRole } from '../types';
 import { imageThumbnailPath } from '../utils/images';
 import type { Translator } from '../utils/i18n';
 import SuggestedTitleField from './SuggestedTitleField';
 import CollectionPicker, { type CollectionSelection } from './CollectionPicker';
 import { mergeEditorPrompts } from '../utils/editorPrompts';
 import { CAPTURE_IMAGE_ACCEPT, captureImageError } from '../utils/quickCapture';
+
+function imageEntry(image: ImageRecord): ItemImageUpdate {
+  return { id: image.id, role: image.role || 'result_image' };
+}
 
 function promptText(item: ItemDetail | undefined, language: string) {
   return item?.prompts.find(prompt => prompt.language === language)?.text || '';
@@ -79,6 +83,7 @@ export default function ItemEditorModal({
   const [pasteImageRole, setPasteImageRole] = useState<UploadImageRole>('result_image');
   const [imageDrafts, setImageDrafts] = useState<ImageRecord[]>(item?.images || []);
   const [needsImageReconcile, setNeedsImageReconcile] = useState(false);
+  const [imageConflict, setImageConflict] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [isClosing, setIsClosing] = useState(false);
@@ -106,7 +111,7 @@ export default function ItemEditorModal({
   const missingRequiredImage = !hasExistingResultImage && !resultFile;
   const [saveError, setSaveError] = useState('');
   const imageInputBusy = saving || deleting || isClosing;
-  const imageListBusy = imageInputBusy || needsImageReconcile;
+  const imageListBusy = imageInputBusy || needsImageReconcile || imageConflict;
   const acceptImageFiles = (files: File[], role: UploadImageRole) => {
     if (imageInputBusy || !files.length) return;
     const problem = captureImageError(files);
@@ -217,8 +222,24 @@ export default function ItemEditorModal({
     setImageDrafts(current => current.filter(candidate => candidate.id !== imageId));
   };
 
+  const reloadImages = async () => {
+    if (!persistedItem || imageInputBusy) return;
+    setSaving(true);
+    try {
+      const latest = await api.item(persistedItem.id);
+      setPersistedItem({ ...persistedItem, images: latest.images });
+      setImageDrafts(latest.images);
+      setImageConflict(false);
+      setSaveError('');
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : t('saveFailed'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const save = async () => {
-    if (!title.trim() || !hasPrompt || (missingRequiredImage && !needsImageReconcile) || saving || deleting) return;
+    if (!title.trim() || !hasPrompt || (missingRequiredImage && !needsImageReconcile) || saving || deleting || imageConflict) return;
     setSaving(true);
     setSaveError('');
     try {
@@ -252,15 +273,25 @@ export default function ItemEditorModal({
         ...(unchangedPrompts ? {} : { prompts }),
       };
       const createdNewItem = !currentItem;
-      let saved = currentItem ? await api.updateItem(currentItem.id, {
+      const update = {
         ...payload,
         model: model.trim(),
         source_url: sourceUrl.trim() || null,
         notes: notes.trim() || null,
-      }) : await api.createItem({ ...payload, prompts });
-      setPersistedItem(saved);
-      if (currentItem && !needsImageReconcile && imageDraftChanged) {
-        saved = await api.updateImages(saved.id, imageDrafts.map(image => ({ id: image.id, role: image.role || 'result_image' })));
+      };
+      let saved: ItemDetail;
+      if (!currentItem) {
+        saved = await api.createItem({ ...payload, prompts });
+      } else if (!needsImageReconcile && imageDraftChanged) {
+        const kept = new Set(imageDrafts.map(image => image.id));
+        saved = await api.updateImages(currentItem.id, {
+          images: imageDrafts.map(imageEntry),
+          expected_images: currentItem.images.map(imageEntry),
+          removed_ids: currentItem.images.filter(image => !kept.has(image.id)).map(image => image.id),
+          item_update: update,
+        });
+      } else {
+        saved = await api.updateItem(currentItem.id, update);
       }
       setPersistedItem(saved);
       setImageDrafts(saved.images);
@@ -307,7 +338,11 @@ export default function ItemEditorModal({
       onSaved();
       beginClose();
     } catch (error) {
-      setSaveError(error instanceof Error ? error.message : t('saveFailed'));
+      if (error instanceof Error && error.message === 'item_images_changed') {
+        setImageConflict(true);
+      } else {
+        setSaveError(error instanceof Error ? error.message : t('saveFailed'));
+      }
     } finally {
       setSaving(false);
     }
@@ -469,11 +504,15 @@ export default function ItemEditorModal({
         </div>
 
         {saveError && <p className="form-error" role="alert">{saveError}</p>}
+        {imageConflict && <div className="form-error" role="alert">
+          <p>{t('itemImagesChanged')}</p>
+          <button className="secondary" disabled={imageInputBusy} onClick={reloadImages}>{t('reloadItemImages')}</button>
+        </div>}
 
         <div className="editor-actions">
           {allowDelete && persistedItem && <details className="editor-more-actions"><summary>{t('moreActions')}</summary><button className="danger" disabled={deleting || saving} onClick={deleteReference}><Trash2 size={16} /> {t('deleteReference')}</button></details>}
           <button className="secondary" disabled={deleting || saving} onClick={handleClose}>{t('cancel')}</button>
-          <button className="primary" disabled={!title.trim() || !hasPrompt || (missingRequiredImage && !needsImageReconcile) || saving || deleting} onClick={save}>{saving ? t('saving') : t('saveReference')}</button>
+          <button className="primary" disabled={!title.trim() || !hasPrompt || (missingRequiredImage && !needsImageReconcile) || saving || deleting || imageConflict} onClick={save}>{saving ? t('saving') : t('saveReference')}</button>
         </div>
       </div>
     </div>

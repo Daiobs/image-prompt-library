@@ -41,6 +41,15 @@ def normalize_profile_url(value, mode='versioned', protocol_id='openai_compatibl
     return urlunsplit((parts.scheme, parts.netloc, path, '', ''))
 
 
+def queued_target_identity(settings):
+    """Bind destination, network and account without invalidating frozen model defaults."""
+    from backend.services.api_network import network_identity
+    from .muse import service_preset
+    target = [settings.get('id'), protocol(settings), service_preset(settings),
+              settings.get('base_url'), settings.get('api_key'), network_identity(settings)]
+    return hashlib.sha256(json.dumps(target, separators=(',', ':')).encode()).hexdigest()
+
+
 def execution_identity(settings):
     """Private nonreversible connection identity; never a credential or a public API value."""
     from backend.services.api_network import network_identity

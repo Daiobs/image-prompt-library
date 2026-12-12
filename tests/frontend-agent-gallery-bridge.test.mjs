@@ -54,6 +54,7 @@ function harness(t, name, props = {}, options = {}) {
   globals.window.localStorage = globals.localStorage;
   globals.window.setTimeout = globals.setTimeout; globals.window.clearTimeout = globals.clearTimeout;
   const api = {
+    pendingGeneration: () => undefined,
     generationProviders: async () => [{ provider: 'openai_compatible', can_generate: true, max_input_images: 4 }],
     openAICompatibleProfiles: async () => ({ profiles: [{ id: 'images', model: 'image-model', configured: true, display_name: 'Images' }], default_profile_id: 'images' }),
     generationJobs: async () => ({ jobs: options.jobs || [], total: options.jobs?.length || 0 }),

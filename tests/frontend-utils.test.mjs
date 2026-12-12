@@ -2,13 +2,21 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
+import { setReceipt } from './frontend-generation-submission-fixture.mjs';
 
-async function importTypescript(relativePath) {
-  const source = await readFile(new URL(relativePath, import.meta.url), 'utf8');
-  const javascript = ts.transpileModule(source, {
+async function typescriptUrl(url) {
+  const source = await readFile(url, 'utf8');
+  let javascript = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  return import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+  for (const [, name] of javascript.matchAll(/from ['"](\.\/[^'"]+)['"]/g)) {
+    javascript = javascript.replace(name, await typescriptUrl(new URL(`${name}.ts`, url)));
+  }
+  return `data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`;
+}
+
+async function importTypescript(relativePath) {
+  return import(await typescriptUrl(new URL(relativePath, import.meta.url)));
 }
 
 const {
@@ -18,7 +26,7 @@ const {
 } = await importTypescript('../frontend/src/utils/searchSort.ts');
 const { resolveOriginalPrompt, resolvePromptText } = await importTypescript('../frontend/src/utils/prompts.ts');
 const { downloadFileName, imageCardSources, imageDisplayPath, imageThumbnailPath, selectPrimaryImage } = await importTypescript('../frontend/src/utils/images.ts');
-const { generationFailure, generationModerationGuidance } = await importTypescript('../frontend/src/utils/generationFailures.ts');
+const { canRetryFailedJob, generationFailure, generationModerationGuidance } = await importTypescript('../frontend/src/utils/generationFailures.ts');
 const { generationSetProgressText, providerPauseSeconds } = await importTypescript('../frontend/src/utils/generationSets.ts');
 const { generationAspectRatio } = await importTypescript('../frontend/src/utils/generationAspectRatio.ts');
 const { generationResultActions } = await importTypescript('../frontend/src/utils/generationResultActions.ts');
@@ -41,9 +49,29 @@ const {
 } = await importTypescript('../frontend/src/utils/generationSiblings.ts');
 const { makeTranslator } = await importTypescript('../frontend/src/utils/i18n.ts');
 
+test('only manual scalar labels are exempt from the Gallery Agent ownership guard', () => {
+  for (const [provider, metadata, allowed] of [
+    ['manual_upload', {agent:'Synthetic', agentRetry:'Label'}, true],
+    ['manual_upload', {agent:{roundId:'round-1'}}, false],
+    ['manual_upload', {agentRetry:[]}, false],
+    ['openai_compatible', {agent:'Synthetic'}, false],
+    ['openai_compatible', {retry_lineage_blocked:true}, false],
+    ['openai_compatible', {retry_of_generation_job_id:'ordinary'}, true],
+  ]) {
+    assert.equal(canRetryFailedJob({provider, metadata, status:'failed'}), allowed);
+    assert.equal(generationResultActions({provider, metadata, status:'succeeded', id:'job',
+      result_path:'generation-results/job/result.png'}).discardAndRetry, allowed);
+  }
+});
+
 test('saved history remains reusable without repeating acceptance or discarding library images', () => {
   const pending = { id: 'job-1', status: 'succeeded', result_path: 'generation-results/job-1/result.png' };
   assert.deepEqual(generationResultActions(pending), { reusable: true, save: true, discardAndRetry: true, discard: true, restoreDraft: false });
+  for (const metadata of [{agent:{}}, {agentRetry:{}}, {latestRetryJobId:'retry-1'}]) {
+    const actions = generationResultActions({...pending, provider:'openai_compatible', metadata});
+    assert.equal(actions.discardAndRetry, false);
+    assert.equal(actions.save, true);
+  }
   for (const saved of [
     { ...pending, status: 'accepted', accepted_image_id: 'image-1' },
     { ...pending, status: 'accepted', result_path: 'items/item-1/image.png' },
@@ -574,6 +602,7 @@ test('transparency conflicts are blocked and compression zero survives JSON seri
 
 test('actual frontend API serializes frozen single/batch/edit recipes and preserves prompt bytes', async () => {
   let source = await readFile(new URL('../frontend/src/api/client.ts', import.meta.url), 'utf8');
+  source = source.replace(/import \{[^\n]+\} from '\.\/generationSubmission';/, (await readFile(new URL('../frontend/src/api/generationSubmission.ts', import.meta.url), 'utf8')).replaceAll('export ', ''));
   const readSource = await readFile(new URL('../frontend/src/api/readJson.ts', import.meta.url), 'utf8');
   source = source.replace("import { readJson } from './readJson';", readSource.replaceAll('export ', ''));
   const captureSource = await readFile(new URL('../frontend/src/utils/quickCapture.ts', import.meta.url), 'utf8');
@@ -583,7 +612,11 @@ test('actual frontend API serializes frozen single/batch/edit recipes and preser
   const { api } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
   const originalFetch = globalThis.fetch;
   const requests = [];
-  globalThis.fetch = async (url, init) => { requests.push({ url, body: JSON.parse(init.body) }); return { ok: true, json: async () => ({}) }; };
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    requests.push({ url, body });
+    return Response.json(url.endsWith('/sets') ? setReceipt(body.count) : {id: 'single'});
+  };
   try {
     const recipe = { model: IMAGE25_MODELS[3], quality: 'xhigh', size: '2160x3840', background: 'transparent', output_format: 'webp', output_compression: 0 };
     const prompt = '  A simple object.\n\nKeep original text.  \n';
@@ -766,6 +799,7 @@ test('a rejected older metadata read cannot remove a fresh in-flight request', a
 
 test('history and batch API fresh reads retain filter parameters and bypass the pre-mutation response', async () => {
   let source = await readFile(new URL('../frontend/src/api/client.ts', import.meta.url), 'utf8');
+  source = source.replace(/import \{[^\n]+\} from '\.\/generationSubmission';/, (await readFile(new URL('../frontend/src/api/generationSubmission.ts', import.meta.url), 'utf8')).replaceAll('export ', ''));
   const readSource = await readFile(new URL('../frontend/src/api/readJson.ts', import.meta.url), 'utf8');
   source = source.replace("import { readJson } from './readJson';", readSource.replaceAll('export ', ''));
   const captureSource = await readFile(new URL('../frontend/src/utils/quickCapture.ts', import.meta.url), 'utf8');

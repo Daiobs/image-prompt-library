@@ -179,7 +179,8 @@ export function getAgentRequestFailure(round: AgentRound, request?: AgentRequest
 
 export function getAgentJobFailure(job: GenerationJobRecord): AgentFailurePresentation {
   const value = getAgentFailure(job.metadata?.failure as AgentFailureData | undefined);
-  return job.status === 'unknown' ? { ...value, label: '图片结果未知', action: '请先查看原请求状态，确认结果前不要重复生成。' } : value;
+  const unknown = job.status === 'unknown' || (job.metadata?.failure as AgentFailureData | undefined)?.outcomeUnknown;
+  return unknown ? { ...value, label: '图片结果未知', action: '请先查看原请求状态，确认结果前不要重复生成。' } : value;
 }
 
 export function getAgentFailure(failure: string | AgentFailureData | null | undefined): AgentFailurePresentation {

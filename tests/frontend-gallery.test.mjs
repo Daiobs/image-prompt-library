@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
-import { IDBFactory } from 'fake-indexeddb';
+import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
+import { clientCode, setReceipt, submissionClient } from './frontend-generation-submission-fixture.mjs';
 
 const modules = new Map();
 async function loadTs(relative) {
@@ -23,6 +24,7 @@ async function loadTs(relative) {
 const recipe = await loadTs('../frontend/src/utils/galleryRecipe.ts');
 const agentGalleryBridge = await loadTs('../frontend/src/utils/agentGalleryBridge.ts');
 const drafts = await loadTs('../frontend/src/utils/galleryDraft.ts');
+const localRecovery = await loadTs('../frontend/src/utils/localResultRecovery.ts');
 const compatible = await loadTs('../frontend/src/utils/compatibleRecipe.ts');
 const references = await loadTs('../frontend/src/utils/recipeInputs.ts');
 const preferences = await loadTs('../frontend/src/utils/generationPreferences.ts');
@@ -208,6 +210,7 @@ function inputHarness(t, overrides = {}, apiOverrides = {}, environment = {}) {
     useEffect(effect, deps) { const i = cursor++, old = slots[i]; if (!old || !deps || deps.some((value, index) => !Object.is(value, old.deps[index]))) { effects.push(() => { old?.cleanup?.(); slots[i].cleanup = effect(); }); slots[i] = { deps, cleanup: undefined }; } },
   };
   const api = {
+    pendingGeneration: () => undefined,
     generationProviders: async () => [{ provider: 'openai_compatible', display_name: 'Compatible', max_input_images: 4, can_generate: true }],
     openAICompatibleProfiles: async () => ({ profiles: [{ id: 'original-api', display_name: 'Original API', model: 'gateway-original-alias', configured: true }], default_profile_id: 'original-api' }),
     createGenerationJob: async payload => { state.posts.push(payload); return historicalJob(); },
@@ -311,6 +314,21 @@ for (const count of [1, 3, 5, 10]) test(`confirmed creation immediately delivers
   pending.resolve(count === 1 ? records[0] : { jobs: records }); await h.flush();
   assert.deepEqual(created, [records], 'the gallery receives exact confirmed jobs without another history read');
   assert.equal(h.find('textarea', '画廊提示词').value, originalPrompt);
+});
+
+test('continue editing keeps the selected job binding through draft restore and drops it with the image', async t => {
+  const original = globalThis.fetch;
+  t.after(()=>{globalThis.fetch=original;});
+  globalThis.fetch=async url=>{assert.equal(url,'/media/generation-results/parent/original.png');return new Response('fixture');};
+  const job = historicalJob({id:'parent',result_path:'generation-results/parent/original.png'});
+  const h = inputHarness(t, {command:{id:1,job,editResult:true}}, {}, {readFile:()=> 'data:image/png;base64,AAAA'});
+  await h.flush();await h.flush();
+  h.find('button','生成图片').onClick();await h.flush();
+  const image=h.state.posts[0].parameters.input_images[0];
+  assert.equal(image.data_url,'data:image/png;base64,AAAA');assert.equal(image.edit_parent_id,job.id);
+  const restored=drafts.validateGalleryDraft(recipe.draftFromJob(job,[input('selected',{editParentId:job.id})]));
+  assert.equal(recipe.galleryPayload(restored,4).parameters.input_images[0].edit_parent_id,job.id);
+  assert.equal(recipe.galleryPayload({...restored,inputs:[input('another')]},4).parameters.input_images[0].edit_parent_id,undefined);
 });
 
 test('actual InputBar submit callback locks two same-tick clicks and clears input only after confirmed creation', async t => {
@@ -611,6 +629,77 @@ test('add-image menu opens original upload and Library/history paths without sub
   assert.equal(harness.state.posts.length, 0);
 });
 
+for (const scenario of ['library', 'generated_result', 'three-image set']) test(
+  `a lost ${scenario} submission survives draft hydration and reload without another POST`, async t => {
+    const selected = scenario === 'library'
+      ? { id: 'library-img', name: 'private', source: 'library', sourceItemId: 'item', imageId: 'img' }
+      : { id: 'result-gen', name: 'private', source: 'generated_result', resultPath: 'generation-results/gen/final.png' };
+    const count = scenario === 'three-image set' ? 3 : 1;
+    const draft = recipe.draftFromJob(historicalJob(), count === 1 ? [selected] : []);
+    const originalJob = index => historicalJob({ id: 'original-' + index });
+    const batch = count === 1 ? undefined : setReceipt(count, originalJob);
+    const original = batch?.jobs ?? [originalJob(0)];
+    const shared = new Map(), tab = new Map(), calls = [], received = [];
+    let online = false;
+    const fetch = async (url, init) => {
+      calls.push({ url, method: init.method, id: init.headers?.['Idempotency-Key'] });
+      if (!online) throw Error('reply lost');
+      return Response.json(batch ?? original[0]);
+    };
+    const first = submissionClient(fetch, shared, tab);
+    const job = recipe.galleryPayload(draft, 4);
+    await assert.rejects(count === 1 ? first.createGenerationJob(job, 'gallery')
+      : first.createGenerationSet({ job, count }, 'gallery'), error => !!error.pendingSubmission);
+    assert.ok(!JSON.stringify([...tab, ...shared]).includes('private'));
+    online = true;
+    const second = submissionClient(fetch, shared, tab);
+    t.mock.method(globalThis, 'fetch', async () => ({ ok: true, blob: async () => ({ dataUrl: 'data:image/png;base64,original' }) }));
+    const h = inputHarness(t, { preferences: { persistInputOnRestart: true }, onCreated: rows => received.push(rows) }, {
+      item: async () => ({ images: [{ id: 'img', original_path: 'originals/image.png' }] }),
+      pendingGeneration: second.pendingGeneration,
+      createGenerationJob: second.createGenerationJob, createGenerationSet: second.createGenerationSet,
+      checkSubmission: second.checkSubmission, releaseSubmission: second.releaseSubmission,
+    }, { readGalleryDraft: async () => drafts.validateGalleryDraft(draft), readFile: blob => blob.dataUrl });
+    await h.flush(); await h.flush();
+    if (count === 1) assert.equal(children(h.tree).find(node => node.type === 'img').props.src, 'data:image/png;base64,original');
+    assert.equal(h.find('button', '生成图片').disabled, true);
+    h.find('button', '生成图片').onClick();
+    h.find('textarea', '画廊提示词').onChange({ target: { value: 'newer draft' } }); await h.flush();
+    h.find('button', '检查原回执').onClick(); await h.flush();
+    assert.deepEqual(calls.map(c => c.method), ['POST', 'GET', 'GET']);
+    assert.equal(calls[2].url, '/api/generation-jobs/submissions/' + calls[0].id);
+    assert.deepEqual(received, [original]);
+    assert.equal(h.find('textarea', '画廊提示词').value, 'newer draft');
+    assert.equal(h.find('button', '生成图片').disabled, false);
+    assert.equal(tab.size + shared.size, 0);
+  });
+
+test('checking an uncertain receipt does not submit again or clear a newer draft', async t => {
+  const original = historicalJob({id:'original'}), calls=[], received=[];
+  const pendingSubmission = {key:'opaque',id:'id_1'};
+  const h = inputHarness(t, {onCreated:rows => received.push(rows)}, {
+    createGenerationJob: async () => {
+      calls.push('post');
+      throw Object.assign(new Error('response lost'), {pendingSubmission});
+    },
+    checkSubmission: async action => {
+      calls.push('read');
+      assert.deepEqual(action,pendingSubmission);
+      return {jobs:[original]};
+    },
+  });
+  await h.flush();
+  h.find('textarea','画廊提示词').onChange({target:{value:originalPrompt}}); await h.flush();
+  h.find('button','生成图片').onClick(); await h.flush();
+  h.find('textarea','画廊提示词').onChange({target:{value:'next draft'}}); await h.flush();
+  const read=h.find('button','检查原回执').onClick;
+  read();read();await h.flush();
+  assert.deepEqual(calls,['post','read']);
+  assert.deepEqual(received,[[original]]);
+  assert.equal(h.find('textarea','画廊提示词').value,'next draft');
+  assert.equal(h.find('button','生成图片').disabled,false);
+});
+
 test('actual InputBar failed POST preserves input, blocks retries, and does not send from ordinary Enter or IME', async t => {
   const calls = [];
   const harness = inputHarness(t, {}, { createGenerationJob: async payload => { calls.push(payload); throw Error('uncertain network'); } });
@@ -709,6 +798,228 @@ const persistedLibraryDraft = (inputs = [1, 2].map(index => ({ id: `library-slot
 });
 const localImageItem = index => ({ id: `local-item-${index}`, images: [{ id: `local-image-${index}`, original_path: `originals/synthetic-${index}.png` }] });
 
+for (const count of [1,3]) test(`a restored saved draft in another tab checks its ${count}-image receipt before any new POST`, async t => {
+  const draftId = crypto.randomUUID(), shared = new Map(), calls = [], received = [];
+  const draft = { ...persistedLibraryDraft(), draftId };
+  draft.inputs[1] = {id:'gallery', name:'other', source:'generated_result', resultPath:'generation-results/job/image.png'};
+  const receipt = count === 1 ? historicalJob() : setReceipt(count);
+  let offline = true;
+  const send = async (url, init) => {
+    calls.push({url, method:init.method, id:init.headers?.['Idempotency-Key'], body:init.body});
+    if (offline) throw Error('response lost');
+    return Response.json(receipt);
+  };
+  const first = submissionClient(send, shared), second = submissionClient(send, shared);
+  const submit = (api, job) => count === 1
+    ? api.createGenerationJob(job, 'gallery', draftId)
+    : api.createGenerationSet({job, count}, 'gallery', draftId);
+  const payload = recipe.galleryPayload(draft, 4);
+  await assert.rejects(submit(first, payload), e => !!e.pendingSubmission);
+  const action = first.pendingGeneration('gallery');
+  assert.equal(second.pendingGeneration('gallery', crypto.randomUUID()), undefined);
+  assert.deepEqual(second.pendingGeneration('gallery', draftId), action);
+  assert.equal(action.setCount ?? 1, count);
+  assert.ok(!JSON.stringify([...shared]).includes('Library reference'));
+  // A changed count or language must not bypass the original receipt.
+  await assert.rejects(second.createGenerationJob({...payload,prompt_language:'zh_hans'}, 'gallery', draftId),
+    e => e.pendingSubmission?.id === action.id);
+  assert.deepEqual(calls.map(c => c.method), ['POST','GET']);
+  offline = false;
+  t.mock.method(globalThis, 'fetch', async () => ({ok:true, blob:async()=>({dataUrl:'data:image/png;base64,QUJD'})}));
+  const h = inputHarness(t, {preferences:{persistInputOnRestart:true}, onCreated:rows=>received.push(rows)}, {
+    item:async()=>localImageItem(1), pendingGeneration:second.pendingGeneration, checkSubmission:second.checkSubmission,
+    createGenerationJob:second.createGenerationJob, createGenerationSet:second.createGenerationSet,
+  }, {readGalleryDraft:async()=>drafts.validateGalleryDraft(structuredClone(draft)), readFile:file=>file.dataUrl});
+  await h.flush(); await h.flush();
+  assert.equal(h.find('button','生成图片').disabled, true);
+  h.find('button','生成图片').onClick(); await h.flush();
+  h.find('button','检查原回执').onClick(); await h.flush();
+  assert.deepEqual(calls.map(c => c.method), ['POST','GET','GET']);
+  assert.equal(calls.at(-1).url,'/api/generation-jobs/submissions/' + action.id);
+  assert.deepEqual(received, [receipt.jobs ?? [receipt]]);
+  assert.equal(h.find('button','生成图片').disabled, false);
+  assert.deepEqual(first.pendingGeneration('gallery'), action, 'the original tab still owns its receipt');
+  const inputs = await references.restoreRecipeInputs(draft.inputs, async()=> 'data:image/png;base64,QUJD');
+  await submit(second, recipe.galleryPayload({...draft,inputs}, 4));
+  assert.equal(calls.at(-1).method, 'POST');
+  assert.notEqual(calls.at(-1).id, action.id, 'an explicitly submitted new job has a new operation ID');
+  assert.equal(calls.at(-1).body, calls[0].body, 'hydration preserves the request bytes for both pickers');
+  const body = JSON.parse(calls.at(-1).body);
+  const images = (body.job ?? body).parameters.input_images;
+  assert.equal(images[0].image_id, 'local-image-1');
+  assert.equal(images[1].result_path, 'generation-results/job/image.png');
+  assert.ok(images.every(image => !('data_url' in image)));
+});
+
+async function seedLegacyDraft(t) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: new IDBFactory() });
+  t.after(() => { if (previous) Object.defineProperty(globalThis, 'indexedDB', previous); else delete globalThis.indexedDB; });
+  const legacy = recipe.draftFromJob(historicalJob(), [input('first'),input('second')]);
+  delete legacy.draftId;
+  const db = await new Promise((resolve, reject) => {
+    const request = indexedDB.open('image-prompt-library-workspace-draft', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('draft');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  t.after(() => db.close());
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction('draft', 'readwrite');
+    tx.objectStore('draft').put(legacy, 'current');
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+  });
+  const stored = () => new Promise((resolve, reject) => {
+    const request = db.transaction('draft').objectStore('draft').get('current');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  return {legacy, stored};
+}
+
+test('concurrent legacy draft readers share a committed ID before a batch can race a single image', async t => {
+  const {legacy,stored} = await seedLegacyDraft(t);
+  const [a,b] = await Promise.all([drafts.readGalleryDraft(),drafts.readGalleryDraft()]);
+  const calls = [], shared = new Map();
+  const send = async (url, init) => {
+    calls.push([init.method, url]);
+    if (calls.length < 3) throw Error('lost POST and first check');
+    return Response.json(init.method === 'POST' ? historicalJob() : setReceipt(3));
+  };
+  const first = submissionClient(send,shared), second = submissionClient(send,shared);
+  await assert.rejects(first.createGenerationSet({job:recipe.galleryPayload(a,4),count:3},'gallery',a.draftId),
+    error => error.pendingSubmission?.setCount === 3);
+  const action = first.pendingGeneration('gallery');
+  await assert.rejects(second.createGenerationJob(recipe.galleryPayload(b,4),'gallery',b.draftId),
+    error => error.pendingSubmission?.id === action.id);
+  assert.match(a.draftId,/^[a-f0-9-]{36}$/);
+  assert.equal(a.draftId,b.draftId);
+  assert.equal((await stored()).draftId,a.draftId);
+  assert.deepEqual(recipe.galleryPayload(a,4),recipe.galleryPayload(legacy,4));
+  const reopened = await drafts.readGalleryDraft();
+  const third = submissionClient(send,shared);
+  assert.deepEqual(await third.checkSubmission(third.pendingGeneration('gallery',reopened.draftId)),setReceipt(3));
+  assert.deepEqual(calls.map(([method])=>method),['POST','GET','GET']);
+  assert.equal(calls[2][1],'/api/generation-jobs/submissions/'+action.id);
+});
+
+test('an aborted legacy draft ID write cannot publish a provisional ID or overwrite the saved draft', async t => {
+  const {legacy,stored} = await seedLegacyDraft(t);
+  const put = IDBObjectStore.prototype.put;
+  const abort = t.mock.method(IDBObjectStore.prototype,'put',function(...args) {
+    const request = put.apply(this,args);
+    request.onsuccess = () => this.transaction.abort();
+    return request;
+  });
+  await assert.rejects(drafts.readGalleryDraft());
+  assert.deepEqual(await stored(),legacy);
+  abort.mock.restore();
+  assert.ok((await drafts.readGalleryDraft()).draftId);
+});
+
+test('legacy draft storage failure blocks generation and automatic writes without discarding the original', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let settings;
+  const h = inputHarness(t,{preferences:{persistInputOnRestart:true}, onImageSettingsChange:value=>settings=value}, {}, {
+    readGalleryDraft:async()=>{throw Error('draft transaction aborted');},
+  });
+  await h.flush();
+  h.find('textarea','画廊提示词').onChange({target:{value:originalPrompt}}); await h.flush();
+  h.find('button','生成图片').onClick(); await h.flush();
+  t.mock.timers.tick(400); await h.flush();
+  assert.equal(h.find('button','生成图片').disabled,true);
+  assert.match(children(h.tree).find(node=>node.props?.role==='status'&&node.type==='p').props.children,/草稿/);
+  assert.deepEqual(h.state.persisted,[]);
+  assert.deepEqual(h.state.posts,[]);
+  assert.equal(settings.unavailable,undefined,'a Gallery draft failure does not disable independent Agent image settings');
+  h.update({preferences:{persistInputOnRestart:false}}); await h.flush();
+  t.mock.timers.tick(400); await h.flush();
+  assert.equal(h.find('button','生成图片').disabled,false);
+  assert.deepEqual(h.state.persisted,[]);
+});
+
+test('the same persisted draft cannot be submitted concurrently with a different image count', async () => {
+  const draftId = crypto.randomUUID(), shared = new Map(), posts = [];
+  const started = deferred(), complete = deferred();
+  const fetch = async (_url, init) => {
+    if (init.method === 'GET') return new Response(null, {status:404});
+    posts.push(init.headers['Idempotency-Key']); started.resolve();
+    return complete.promise;
+  };
+  const first = submissionClient(fetch,shared), second = submissionClient(fetch,shared);
+  const job = recipe.galleryPayload(persistedLibraryDraft(),4);
+  const active = first.createGenerationSet({job,count:3}, 'gallery', draftId);
+  await started.promise;
+  assert.equal(second.pendingGeneration('gallery', draftId).setCount,3);
+  await assert.rejects(second.createGenerationJob(job, 'gallery', draftId),
+    e => !!e.rejectedSubmission || e.pendingSubmission?.id === posts[0]);
+  assert.equal(posts.length, 1);
+  complete.resolve(Response.json(setReceipt(3)));
+  await active;
+  assert.equal(shared.size, 0);
+});
+
+test('a failed durable draft journal write refuses the POST without leaving a phantom submission', async () => {
+  const tab = new Map(), shared = new Map();
+  let sent = false;
+  shared.set = function(key,value) {
+    if (key.startsWith('ipl.generation.draft.')) throw Error('storage quota');
+    return Map.prototype.set.call(this,key,value);
+  };
+  const client = submissionClient(async () => { sent = true; },shared,tab);
+  await assert.rejects(client.createGenerationJob(recipe.galleryPayload(persistedLibraryDraft(),4), 'gallery', crypto.randomUUID()),
+    e => e.rejectedSubmission === true);
+  assert.equal(sent, false);
+  assert.equal(shared.size + tab.size, 0);
+});
+
+test('frozen recipe slots validate bytes and retain original indices through removal and draft restore', async () => {
+  const sha256 = 'b5d4045c3f466fa91fe2cc6abe79232a1a57cdf104f7a26e716e0a1e2789df78'; // ABC
+  const job = historicalJob({parameters:{...historicalJob().parameters, input_images:[0,1].map(index=>({
+    id:'original-' + index, source:'library', image_id:'img-' + index,
+    result_path:'generation-references/historical/ref-' + index + '.png', frozen_sha256:sha256,
+  }))}});
+  const originals = references.recipeInputs(job, path => '/media/' + path);
+  const restored = await references.restoreRecipeInputs(originals, async input =>
+    input.id === 'original-0' ? 'data:image/png;base64,REVG' : 'data:image/png;base64,QUJD');
+  assert.deepEqual(restored.map(ref=>ref.missing), [true,false]);
+  assert.throws(()=>recipe.galleryPayload(recipe.draftFromJob(job,restored),4), /参考图缺失/);
+  const draft = drafts.validateGalleryDraft(recipe.draftFromJob(job,restored.slice(1)));
+  const [payload] = recipe.galleryPayload(draft,4).parameters.input_images;
+  assert.equal(payload.recipe_job_id, 'historical');
+  assert.equal(payload.recipe_input_index, 1);
+  assert.equal(payload.source,'uploaded');
+  assert.equal(payload.data_url, 'data:image/png;base64,QUJD');
+  assert.equal(payload.image_id, undefined);
+  assert.equal(payload.result_path, undefined);
+  const replaced = references.fillRecipeInputs(restored,[input('QUJD')],2);
+  assert.equal(recipe.galleryPayload(recipe.draftFromJob(job,replaced),4).parameters.input_images[0].recipe_job_id, undefined);
+});
+
+for (const [role,status,allowed] of [['reference_image',404,true],['result_image',404,false],['reference_image',503,false]]) {
+  test(`Library ${role} with provider provenance and for-image ${status} preserves the correct attachment boundary`, async t => {
+    const item = {...localImageItem(1), title:'parent', prompts:[{text:originalPrompt,is_original:true}]};
+    const image = item.images[0];
+    Object.assign(image,{role,generation_provider:'openai_compatible'});
+    const lookup = t.mock.method(globalThis,'fetch', async()=>Response.json({detail:'recipe unavailable'},{status}));
+    const client = submissionClient(undefined,new Map());
+    const h = inputHarness(t,{command:{id:111,item,imageId:image.id}},{generationJobForImage:client.generationJobForImage});
+    await h.flush(); await h.flush();
+    assert.equal(lookup.mock.calls[0].arguments[0],'/api/generation-jobs/for-image/'+image.id);
+    assert.equal(h.find('button','生成图片').disabled, !allowed);
+    h.find('button','生成图片').onClick(); await h.flush();
+    assert.equal(h.state.posts.length,Number(allowed));
+    if (allowed) {
+      const [selected] = h.state.posts[0].parameters.input_images;
+      assert.equal(selected.image_id,image.id);
+      assert.equal(selected.role,role);
+      assert.equal(selected.source,'library');
+      assert.equal(selected.recipe_job_id, undefined);
+    }
+  });
+}
+
 test('persisted Library references hydrate verified original previews in order before submission', async t => {
   const first = deferred(), second = deferred(), requests = [], lookups = [];
   t.mock.method(globalThis, 'fetch', async url => { requests.push(url); return { ok: true, blob: async () => ({ dataUrl: `data:image/png;base64,original-${url.endsWith('1.png') ? 'one' : 'two'}` }) }; });
@@ -734,7 +1045,12 @@ test('persisted Library references hydrate verified original previews in order b
   assert.equal(payload.prompt_text, originalPrompt);
   assert.equal(payload.model, stored.recipe.model);
   assert.equal(payload.parameters.quality, stored.recipe.quality);
-  assert.deepEqual(payload.parameters.input_images.map(value => [value.id, value.data_url, value.source_item_id]), [['library-slot-1', 'data:image/png;base64,original-one', 'local-item-1'], ['library-slot-2', 'data:image/png;base64,original-two', 'local-item-2']]);
+  // The exact decoded bytes above belong to the previews. Keep Library identity
+  // at the API boundary so reloading the same draft leaves its paid action intact.
+  assert.deepEqual(payload.parameters.input_images.map(value => [value.id, value.source, value.image_id, value.source_item_id, value.data_url, value.result_path]), [
+    ['library-slot-1', 'library', 'local-image-1', 'local-item-1', undefined, undefined],
+    ['library-slot-2', 'library', 'local-image-2', 'local-item-2', undefined, undefined],
+  ]);
   assert.deepEqual(Object.fromEntries(['stream', 'partial_images', 'response_format', 'base_url_mode'].map(key => [key, payload.parameters[key]])), { stream: false, partial_images: 0, response_format: 'auto', base_url_mode: 'custom' });
 });
 
@@ -1046,6 +1362,7 @@ function workspaceHarness(t, api, overrides = {}, environment = {}) {
     '../ToolbarSelect': { __esModule: true, default: 'ToolbarSelect' },
     '../../utils/generationSiblings': generationSiblings,
     '../../utils/galleryHistory': history,
+    '../../utils/localResultRecovery': localRecovery,
     '../../utils/generationQueueHistory': queueHistory,
     // Grouping/retry collapsing has separate real-component coverage in explore-view.test.mjs.
     '../GenerationQueueDrawer': { __esModule: true, default: 'GenerationQueueDrawer', groupGenerationQueueJobs: jobs => [...new Set(jobs.map(job => job.generation_group_id))].map(id => ({ generationGroupId: id, jobs: jobs.filter(job => job.generation_group_id === id) })) },
@@ -1454,6 +1771,176 @@ test('actual history load-more callbacks can reach entries beyond 1000 through b
   assert.ok(calls.every(call => call.limit <= 1000)); assert.ok(calls.some(call => call.offset > 0));
 });
 
+test('a newer composer edit wins while the Gallery card is still fetching its full recipe', async t => {
+  const original = historicalJob(), lookup = deferred();
+  const workspace = workspaceHarness(t, {
+    generationJobs: async () => ({ jobs: [original], total: 1 }), generationJob: () => lookup.promise,
+  });
+  await workspace.flush();
+  const bar = inputHarness(t, workspace.node('InputBar')); await bar.flush();
+  const restoring = workspace.node('TaskGrid').onReuse(original);
+  bar.find('textarea', '画廊提示词').onChange({target: {value: 'typed after restore click'}});
+  await bar.flush();
+  lookup.resolve(original); await restoring; await workspace.flush();
+  bar.update(workspace.node('InputBar')); await bar.flush();
+  assert.equal(bar.find('textarea', '画廊提示词').value, 'typed after restore click');
+  assert.deepEqual(bar.state.posts, []);
+});
+
+test('leaving Gallery cancels a late Native restore even after returning to Gallery', async t => {
+  const native = historicalJob({provider: 'agent_native', metadata:{agent:{conversationId:'target'}}});
+  const lookup = deferred(), handoffs = [];
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({ jobs: [native], total: 1 }), generationJob: () => lookup.promise,
+  }, {onSendToAgent: (...args) => handoffs.push(args)});
+  await h.flush();
+  const restoring = h.node('TaskGrid').onReuse(native);
+  h.update({active:false}); await h.flush();
+  h.update({active:true}); await h.flush();
+  lookup.resolve(native); await restoring; await h.flush();
+  assert.deepEqual(handoffs, []);
+  assert.equal(h.node('InputBar').command, undefined);
+});
+
+test('a locally recovered off-page version refreshes in place and never replaces a newer selection', async t => {
+  const root = historicalJob({id:'root'});
+  const pending = historicalJob({id:'retained',status:'failed',result_path:null,
+    metadata:{local_result_recovery:{state:'pending',can_recover:true}}});
+  const done = {...pending,metadata:{},status:'succeeded',result_path:'generation-results/retained/file.png'};
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({jobs:[root],total:1}),
+    generationJob: async id => id === root.id ? root : pending,
+  });
+  await h.flush();
+  h.node('TaskGrid').onOpen(root); await h.flush();
+  h.node('DetailModal').onVersion(pending.id); await h.flush();
+  const apply = h.node('DetailModal').onChange;
+  apply(done); await h.flush();
+  assert.deepEqual(h.node('DetailModal').job,done);
+  h.node('DetailModal').onVersion(root.id); await h.flush();
+  apply(done); await h.flush();
+  assert.equal(h.node('DetailModal').job.id, root.id);
+});
+
+test('returning to an off-page version before local recovery finishes can reconcile without its unmounted button', async t => {
+  t.mock.timers.enable({apis:['setInterval']});
+  const b = historicalJob({id:'B'}), reads = [];
+  const a = historicalJob({id:'A',status:'failed',result_path:null,
+    metadata:{local_result_recovery:{state:'pending',can_recover:true}}});
+  const done = {...a,metadata:{},status:'succeeded',result_path:'generation-results/A/file.png'};
+  let version = a;
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({jobs:[b],total:1}),
+    generationJob: async id => { reads.push(id); return id === b.id ? b : version; },
+  },{}, {document:{visibilityState:'visible'}});
+  await h.flush();
+  h.node('TaskGrid').onOpen(a); await h.flush();
+  const invalidate = h.node('DetailModal').onChange;
+  h.node('DetailModal').onVersion(b.id); await h.flush();
+  h.node('DetailModal').onVersion(a.id); await h.flush();
+  for(let i=0;i<3;i++) { t.mock.timers.tick(4000); await h.flush(); }
+  assert.deepEqual(reads,['A','B','A'], 'pending local evidence alone must not create indefinite polling');
+  // The first recovery control is gone. Only the authoritative record changed.
+  version = done;
+  invalidate(); await h.flush();
+  assert.deepEqual(h.node('DetailModal').job,done);
+  for(let i=0;i<3;i++) {
+    h.node('button',p=>p['aria-label']==='刷新生成历史').onClick(); await h.flush();
+  }
+  assert.deepEqual(h.node('DetailModal').job,done);
+  assert.deepEqual(reads,['A','B','A','A']);
+});
+
+for (const when of ['reopening','refreshing']) test(`a slow off-page recovery read while ${when} cannot leave an obsolete failed version`, async t => {
+  t.mock.timers.enable({apis:['setInterval']});
+  const b = historicalJob({id:'B'}), reads = [], delayed=deferred();
+  const a = historicalJob({id:'A',status:'failed',result_path:null,
+    metadata:{local_result_recovery:{state:'pending',can_recover:true}}});
+  const done = {...a,metadata:{},status:'succeeded',result_path:'generation-results/A/file.png'};
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({jobs:[b],total:1}),
+    generationJob: async (id,opts) => {
+      reads.push([id,!!opts?.fresh]);
+      if(id==='B')return b;
+      if(reads.length===3&&when==='reopening'||reads.length===4&&when==='refreshing')return delayed.promise;
+      return reads.length===4?done:a;
+    },
+  },{}, {document:{visibilityState:'visible'}});
+  await h.flush();
+  h.node('TaskGrid').onOpen(a); await h.flush();
+  const invalidate = h.node('DetailModal').onChange;
+  h.node('DetailModal').onVersion(b.id); await h.flush();
+  h.node('DetailModal').onVersion(a.id); await h.flush();
+  invalidate(); await h.flush();
+  t.mock.timers.tick(4000); await h.flush();
+  delayed.resolve(when==='reopening'?a:done); await h.flush();
+  assert.deepEqual(h.node('DetailModal').job,done);
+  assert.deepEqual(reads,[['A',false],['B',false],['A',false],['A',true]]);
+});
+
+test('reopening an off-page version after recovery shares only reads started after the change', async t => {
+  const { readJson } = await loadTs('../frontend/src/api/readJson.ts');
+  const a = historicalJob({id:'A', status:'failed', result_path:null,
+    metadata:{local_result_recovery:{state:'pending',can_recover:true}}});
+  const b = historicalJob({id:'B'});
+  const done = {...a, metadata:{}, status:'succeeded', result_path:'generation-results/A/file.png'};
+  const delayed = deferred(), reads = [];
+  let current = a;
+  t.mock.method(globalThis, 'fetch', async (id, options) => {
+    assert.equal(options.method ?? 'GET', 'GET');
+    const snapshot = id === b.id ? b : current;
+    reads.push(id);
+    if (reads.length === 3) await delayed.promise;
+    return Response.json(snapshot);
+  });
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({jobs:[b], total:1}),
+    generationJob: (id, options) => readJson(id, undefined, options),
+  });
+  await h.flush();
+  h.node('TaskGrid').onOpen(a); await h.flush();
+  const invalidate = h.node('DetailModal').onChange;
+  h.node('DetailModal').onVersion(b.id); await h.flush();
+  const selectA = () => h.node('DetailModal').onVersion(a.id);
+  selectA(); selectA(); await h.flush();
+  current = done;
+  invalidate(); await h.flush();
+  assert.equal(h.node('DetailModal').job.id, b.id);
+  selectA(); selectA(); await h.flush();
+  delayed.resolve(); await h.flush();
+  assert.deepEqual(h.node('DetailModal').job, done);
+  assert.deepEqual(reads, ['A','B','A','A'], 'one shared GET per mutation revision');
+});
+
+test('selected running versions outside the page refresh until terminal without overwriting another selection', async t => {
+  const root = historicalJob({ id: 'root' }), reads = [], late = deferred();
+  const pending = historicalJob({id: 'off-page', status: 'running', result_path: null});
+  const done = {...pending, status: 'succeeded', result_path: 'generation-results/off-page/result.png'};
+  let version = pending;
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({ jobs: [root], total: 1 }),
+    generationJob: async id => { reads.push(id); return id === root.id ? root : version; },
+  });
+  await h.flush();
+  h.node('TaskGrid').onOpen(root); await h.flush();
+  h.node('DetailModal').onVersion(pending.id); await h.flush();
+  assert.equal(h.node('DetailModal').job.status, 'running');
+  version = done;
+  h.update({refreshKey:1}); await h.flush();
+  assert.deepEqual(h.node('DetailModal').job, done);
+  h.update({refreshKey:2}); await h.flush();
+  assert.deepEqual(reads, ['root', 'off-page', 'off-page']);
+  h.node('DetailModal').onVersion(root.id); await h.flush();
+  version = pending;
+  h.node('DetailModal').onVersion(pending.id); await h.flush();
+  version = late.promise;
+  h.update({refreshKey:3}); await h.flush();
+  assert.equal(reads.length, 6);
+  h.node('DetailModal').onVersion(root.id); await h.flush();
+  late.resolve(done); await h.flush();
+  assert.equal(h.node('DetailModal').job.id, root.id);
+});
+
 test('actual late detail responses cannot replace a newer selection or reopen a closed detail', async t => {
   const a = historicalJob({ id: 'a' }), b = historicalJob({ id: 'b' });
   const first = deferred(), second = deferred(), third = deferred(); let count = 0;
@@ -1650,8 +2137,10 @@ for (const provider of ['openai_codex_oauth_native', 'xai_grok_oauth']) test(`ac
 
 const pickerSource = await readFile(new URL('../frontend/src/components/gallery/ReferencePicker.tsx', import.meta.url), 'utf8');
 const pickerJs = ts.transpileModule(pickerSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+const pickerHookJs = ts.transpileModule(await readFile(new URL('../frontend/src/hooks/useReferencePicker.ts', import.meta.url), 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
+const libraryCard = id => ({id, label: id, image_id: id + '-image', preview_path: 'thumbs/' + id + '.png', result_path: null});
 function pickerHarness(t, api) {
-  const slots = [], effects = []; let cursor = 0, dirty = false, tree;
+  const slots = [], effects = [], timers = new Map(); let cursor = 0, dirty = false, tree, timerId = 0;
   const selected = []; let closed = 0;
   const hooks = {
     useState(initial) { const i = cursor++; if (!(i in slots)) slots[i] = typeof initial === 'function' ? initial() : initial; return [slots[i], value => { slots[i] = typeof value === 'function' ? value(slots[i]) : value; dirty = true; }]; },
@@ -1660,10 +2149,18 @@ function pickerHarness(t, api) {
   };
   const jsx = (type, props) => ({ type, props });
   const deps = { react: hooks, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' }, '../../api/client': { api, mediaUrl: path => `/media/${path}` }, '../../hooks/useModalFocus': { useModalFocus: () => ({ containerRef: {}, handleModalKeyDown() {} }) } };
+  deps['../../hooks/useReferencePicker'] = {};
+  new Function('exports', 'require', 'setTimeout', 'clearTimeout', pickerHookJs)(deps['../../hooks/useReferencePicker'],
+    name => name === '../api/client' ? {api} : deps[name],
+    callback => { timers.set(++timerId, callback); return timerId; }, id => timers.delete(id));
   const module = { exports: {} };
   new Function('require', 'module', 'exports', pickerJs)(name => { assert.ok(name in deps, `unmocked picker dependency: ${name}`); return deps[name]; }, module, module.exports);
   const render = () => { dirty = false; cursor = 0; tree = module.exports.default({ onSelect: value => selected.push(value), onClose: () => closed++ }); effects.splice(0).forEach(effect => effect()); };
-  const flush = async () => { for (let i = 0; i < 20; i++) { if (dirty) render(); await Promise.resolve(); } if (dirty) render(); };
+  const flush = async () => { for (let i = 0; i < 20; i++) {
+    if (dirty) render();
+    const callbacks = [...timers.values()]; timers.clear(); callbacks.forEach(callback => callback());
+    await Promise.resolve();
+  } if (dirty) render(); };
   render(); t.after(() => slots.forEach(slot => slot?.cleanup?.()));
   const button = label => { const node = children(tree).find(node => node.type === 'button' && (node.props.children === label || children(node).some(child => child.type === 'span' && child.props.children === label))); assert.ok(node, `picker button ${label}`); return node.props; };
   return { flush, button, selected, get tree() { return tree; }, get closed() { return closed; } };
@@ -1672,7 +2169,10 @@ function pickerHarness(t, api) {
 test('actual reference picker ignores out-of-order details and responses after tab switch or close', async t => {
   const first = deferred(), second = deferred(), switched = deferred(), closing = deferred(); let count = 0;
   const item = id => ({ id, title: id, images: [{ id: `${id}-image`, original_path: `originals/${id}.png`, role: 'reference_image' }] });
-  const harness = pickerHarness(t, { items: async () => ({ items: [item('A'), item('B')], total: 2 }), generationJobs: async () => ({ jobs: [], total: 0 }), item: () => [first, second, switched, closing][count++].promise });
+  const harness = pickerHarness(t, {
+    referenceImages: async ({source}) => source === 'library' ? {items: [libraryCard('A'), libraryCard('B')], total: 2} : {items: [], total: 0},
+    item: () => [first, second, switched, closing][count++].promise,
+  });
   await harness.flush(); harness.button('A').onClick(); harness.button('B').onClick();
   second.resolve(item('B')); await harness.flush(); first.resolve(item('A')); await harness.flush();
   assert.deepEqual(children(harness.tree).filter(node => node.type === 'img').map(node => node.props.alt), ['B']);
@@ -1688,15 +2188,105 @@ test('actual reference picker ignores out-of-order details and responses after t
 
 test('actual reference picker serializes repeated load-more clicks and appends one page', async t => {
   const page = deferred(), calls = [];
-  const harness = pickerHarness(t, { items: async options => { calls.push(options); return options.offset ? page.promise : { items: [{ id: 'A', title: 'A' }], total: 2 }; }, generationJobs: async () => ({ jobs: [], total: 0 }) });
-  await harness.flush(); const more = harness.button('加载更多参考（搜索已加载结果）').onClick; more(); more(); await harness.flush();
+  const harness = pickerHarness(t, { referenceImages: async options => { calls.push(options); return options.offset ? page.promise : {items: [libraryCard('A')], total: 2}; } });
+  await harness.flush(); const more = harness.button('加载更多参考').onClick; more(); more(); await harness.flush();
   assert.equal(calls.length, 2); assert.equal(calls[1].offset, 1);
-  assert.equal(harness.button('加载更多参考（搜索已加载结果）').disabled, true);
-  page.resolve({ items: [{ id: 'B', title: 'B' }], total: 2 }); await harness.flush();
+  assert.equal(harness.button('加载更多参考').disabled, true);
+  page.resolve({items: [libraryCard('B')], total: 2}); await harness.flush();
   assert.equal(children(harness.tree).filter(node => node.type === 'span' && node.props.children === 'B').length, 1);
-  assert.equal(children(harness.tree).some(node => node.type === 'button' && node.props.children === '加载更多参考（搜索已加载结果）'), false);
+  assert.equal(children(harness.tree).some(node => node.type === 'button' && node.props.children === '加载更多参考'), false);
 });
 
+
+test('reference picker requests only the active source and uses the original result even when the search match is outside the label', async t => {
+  const calls = [], stalePage = deferred(), staleSearch = deferred();
+  const card = {id: 'job-71', image_id: null, label: '摘要', preview_path: 'small.webp', result_path: 'generated/full.png'};
+  const h = pickerHarness(t, {referenceImages: async options => {
+    calls.push(options);
+    if (options.offset) return stalePage.promise;
+    if (options.source === 'library') return {items: Array.from({length: 60}, (_, i) => libraryCard('lib-' + i)), total: 100};
+    if (!options.q) return staleSearch.promise;
+    return {items: [card], total: 1};
+  }});
+  await h.flush();
+  assert.deepEqual(calls, [{source: 'library', q: '', offset: 0, limit: 60}]);
+  h.button('加载更多参考').onClick(); await h.flush();
+  h.button('画廊').onClick(); await h.flush();
+  const search = children(h.tree).find(node => node.props?.['aria-label'] === '搜索参考图').props;
+  search.onChange({target: {value: '全文 & 搜索'}}); await h.flush();
+  assert.deepEqual(calls.slice(1), [
+    {source: 'library', q: '', offset: 60, limit: 60},
+    {source: 'gallery', q: '', offset: 0, limit: 60},
+    {source: 'gallery', q: '全文 & 搜索', offset: 0, limit: 60},
+  ]);
+  stalePage.resolve({items: [libraryCard('obsolete')], total: 100});
+  staleSearch.reject(Error('old search failed')); await h.flush();
+  assert.deepEqual(children(h.tree).filter(node => node.type === 'img').map(node => node.props.src), ['/media/small.webp']);
+  assert.equal(children(h.tree).some(node => node.props?.role === 'alert'), false);
+  h.button('摘要').onClick();
+  assert.deepEqual(h.selected, [{id: 'result-job-71', name: 'job-71', source: 'generated_result',
+    resultPath: 'generated/full.png', previewUrl: '/media/generated/full.png'}]);
+  assert.equal(h.closed, 1);
+});
+
+test('reference picker keeps loaded cards after a page failure, retries the same offset and opens the exact Library image', async t => {
+  const offsets = [], opened = [];
+  const h = pickerHarness(t, {
+    referenceImages: async ({offset}) => {
+      offsets.push(offset);
+      if (offsets.length === 2) throw Error('page unavailable');
+      return offset ? {items: [libraryCard('A'), libraryCard('B')], total: 3} : {items: [libraryCard('A')], total: 3};
+    },
+    item: async id => {
+      opened.push(id);
+      return {id, title: 'title B', images: [
+        {id: 'B-image', role: 'result_image', original_path: 'first.png'},
+        {id: 'second', role: 'reference_image', original_path: 'second.png', preview_path: 'second.webp'},
+      ]};
+    },
+  });
+  await h.flush(); h.button('加载更多参考').onClick(); await h.flush();
+  assert.ok(h.button('A'));
+  assert.match(children(h.tree).find(node => node.props?.role === 'alert').props.children, /page unavailable/);
+  h.button('加载更多参考').onClick(); await h.flush();
+  assert.deepEqual(offsets, [0, 1, 1]);
+  assert.equal(children(h.tree).some(node => node.props?.role === 'alert'), false);
+  assert.deepEqual(children(h.tree).filter(node => node.type === 'span').map(node => node.props.children), ['A', 'B']);
+  assert.equal(children(h.tree).some(node => node.props?.children === '加载更多参考'), false);
+  h.button('B').onClick(); await h.flush();
+  assert.deepEqual(opened, ['B']);
+  h.button('参考图').onClick();
+  assert.deepEqual(h.selected, [{id: 'library-second', name: 'title B', source: 'library', imageId: 'second',
+    sourceItemId: 'B', previewUrl: '/media/second.webp', role: 'reference_image'}]);
+});
+
+test('reference picker client encodes search and pagination and never uses the live API in demo mode', async () => {
+  const calls = [];
+  const client = demo => {
+    const exports = {};
+    const demoFetch = async url => {
+      calls.push(url);
+      return Response.json([{id: 'none', title: '无图', tags: [], prompts: []},
+        {id: 'one', title: '示例', tags: [], prompts: [{text: 'needle'}], first_image: {id: 'img', thumb_path: 'thumb.webp', original_path: 'full.png'}}]);
+    };
+    new Function('exports', 'require', 'fetch', 'testEnv', clientCode)(exports,
+      name => name === './readJson' ? {readJson: async url => {calls.push(url); return {items: []}; }} : {},
+      demoFetch, {VITE_DEMO_MODE: String(demo), BASE_URL: '/sandbox/'});
+    return exports.api;
+  };
+  const query = {source: 'gallery', q: 'A&B + 风景', limit: 60, offset: 120};
+  await client(false).referenceImages(query);
+  const url = new URL(calls.shift(), 'http://localhost');
+  assert.equal(url.pathname, '/api/reference-images');
+  assert.deepEqual(Object.fromEntries(url.searchParams), {...query, limit: '60', offset: '120'});
+  const demo = client(true);
+  assert.deepEqual(await demo.referenceImages(query), {items: [], total: 0, limit: 60, offset: 120});
+  assert.deepEqual(await demo.referenceImages({source: 'library', q: 'needle', offset: 0, limit: 60}), {
+    items: [{id: 'one', label: '示例', image_id: 'img', preview_path: 'thumb.webp', result_path: null}],
+    total: 1, offset: 0, limit: 60,
+  });
+  assert.deepEqual(calls, ['/sandbox/demo-data/items.json']);
+});
 
 const syncedCatalog = (id = 'gpt-image-catalog-new') => ({models: [{id, image_generation: null}], fetched_at: '2026-10-20T10:00:00Z', checked_at: '2026-10-20T10:00:00Z', error: null});
 const catalogChoices = h => children(h.tree).filter(node => node.type === 'button' && node.props['data-model-id']).map(node => node.props['data-model-id']);

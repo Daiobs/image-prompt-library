@@ -59,7 +59,7 @@ def assert_source_maintenance_notice(markdown: str, filename: str) -> None:
     assert any(all(has_concept(part, filename, concept) for concept in (
         "independent", "source", "no_installer", "protect"
     )) for part in maintenance), f"{filename}: linked maintenance notice must explain source-only distribution and protect it from upstream overwrites"
-    assert "https://github.com/Brilliant666/image-prompt-library" in markdown
+    assert "https://github.com/Daiobs/image-prompt-library" in markdown
     assert "https://github.com/EddieTYP/image-prompt-library" in markdown
     # The README must not turn retained upstream history into an install entry.
     assert not re.search(r"(?:curl|irm|iwr|Invoke-WebRequest)[^\n]*raw\.githubusercontent\.com/EddieTYP", markdown, re.I)

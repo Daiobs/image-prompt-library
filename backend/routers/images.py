@@ -1,11 +1,19 @@
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from PIL import UnidentifiedImageError
-from backend.repositories import ItemRepository, StoredImageInput
+from backend.repositories import ItemImageFileMissing, ItemImagesConflict, ItemRepository, StoredImageInput
 from backend.schemas import ItemDetail, ItemImagesUpdate
 from backend.services.image_store import store_image
+from backend.services.reference_images import ReferenceImagePage, ReferenceSource, list_reference_images
 router = APIRouter()
 
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+
+
+@router.get("/reference-images", response_model=ReferenceImagePage)
+def reference_images(request: Request, source: ReferenceSource, q: str = "",
+                     limit: int = Query(60, ge=1, le=100), offset: int = Query(0, ge=0, le=2**63 - 1)):
+    return list_reference_images(request.app.state.library_path, source, q, limit, offset)
+
 
 @router.post("/items/{item_id}/images")
 async def upload_image(request: Request, item_id: str, file: UploadFile = File(...), role: str = Form("result_image")):
@@ -23,8 +31,15 @@ async def upload_image(request: Request, item_id: str, file: UploadFile = File(.
         stored = store_image(request.app.state.library_path, data, file.filename or "image.png")
     except (ValueError, UnidentifiedImageError) as exc:
         raise HTTPException(400, str(exc)) from exc
-    rec = repository.add_image(item_id, StoredImageInput(stored.original_path, stored.thumb_path, stored.preview_path, width=stored.width, height=stored.height, file_sha256=stored.file_sha256, role=role))
-    return rec
+    try:
+        return repository.add_image(item_id, StoredImageInput(
+            stored.original_path, stored.thumb_path, stored.preview_path, width=stored.width,
+            height=stored.height, file_sha256=stored.file_sha256, role=role,
+        ))
+    except KeyError as exc:
+        raise HTTPException(404, "Item not found") from exc
+    except ItemImageFileMissing as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 @router.put("/items/{item_id}/images", response_model=ItemDetail)
 def update_images(request: Request, item_id: str, payload: ItemImagesUpdate):
@@ -33,5 +48,7 @@ def update_images(request: Request, item_id: str, payload: ItemImagesUpdate):
         return repository.update_images(item_id, payload)
     except KeyError as exc:
         raise HTTPException(404, "Item not found") from exc
+    except ItemImagesConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

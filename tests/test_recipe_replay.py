@@ -208,3 +208,8 @@ def test_inline_bytes_take_precedence_over_conflicting_nonlibrary_path(replay):
     broken = client.get(f"/api/generation-jobs/{stored.id}").json()["parameters"]["input_images"]
     assert len(broken) == 2
     assert "result_path" not in broken[0]
+    before = repo.list_jobs().total
+    rejected = client.post("/api/generation-jobs", json={"provider": "openai_compatible", "model": stored.model,
+                           "prompt_text": "Synthetic", "mode": "image_edit", "parameters": parameters})
+    assert rejected.status_code == 409
+    assert repo.list_jobs().total == before

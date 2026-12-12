@@ -114,6 +114,7 @@ function harness(t, apiOverrides = {}, propOverrides = {}, environment = {}) {
     open() { node((props, type) => type === 'button' && props['aria-controls'] === 'generation-work-queue').onClick(); },
     close() { node((props, type) => type === 'button' && props['aria-label'] === 'close').onClick(); },
     rows: () => nodes(tree).filter(value => value.props?.className?.startsWith('generation-queue-row status-')),
+    failures: () => nodes(tree).filter(value => value.props?.className === 'generation-queue-failure status-failed'),
     loading: () => Boolean(node(props => props.className === 'muted queue-loading')),
     activeSignal: () => Boolean(node(props => props['aria-label'] === 'queueActiveJobs')),
     button: label => node((props, type) => type === 'button' && (props['aria-label'] === label || props.children === label)),
@@ -145,6 +146,17 @@ test('closed summary never becomes a one-row detail page; opening waits for the 
   h.calls.at(-1).resolve(result([job('latest-detail')]));
   await h.flush();
   assert.equal(h.rows().length, 1, 'a completed detail read remains authoritative');
+});
+
+test('unknown paid outcomes and Agent jobs never offer the generic retry action', async t => {
+  const rows = [{ failure: { outcomeUnknown: true } }, { restored_outcome_unknown: true }, { agent: { requestId: 'r' } }]
+    .map((metadata, i) => job('blocked-' + i, { status: 'failed', metadata }));
+  const h = harness(t);
+  h.calls[0].resolve(result(rows)); await h.flush(); h.open(); await h.flush();
+  h.calls.at(-1).resolve(result(rows)); await h.flush();
+  assert.equal(h.failures().length, 3);
+  assert.equal(h.button('queueRetryFailed'), undefined);
+  assert.equal(h.button('queueRetry'), undefined);
 });
 
 test('actual queue shows local registration recovery and refreshes the same job without offering paid failure retry', async t => {

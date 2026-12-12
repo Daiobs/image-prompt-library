@@ -356,12 +356,26 @@ def native_receipts_for_request(jobs,request_id,*,limit=100,cursor=None):
     return result
 
 
+def retire_native_receipt(library, job, proof):
+    """Only retire the exact validated Native proof after local registration."""
+    if (job.provider != 'agent_native' or job.id != proof['jobId']
+            or job.status not in {'succeeded', 'accepted'}
+            or job.result_path != proof['result']['path']
+            or job.result_sha256 != proof['result']['sha256']):
+        return
+    # Failed cleanup is harmless. Leave the marker for a later validated pass.
+    with _LOCK, suppress(OSError, RecoveryConflict):
+        marker = job_directory(library, job.id) / NATIVE_RECEIPT_NAME
+        if _read_regular(marker, MAX_NATIVE_RECEIPT_BYTES) == _encoded(proof).encode():
+            marker.unlink()
+
+
 def ensure_native_job(jobs,job_id):
     """Materialize one original job and Agent mapping, without any upstream IO."""
     directory = job_directory(jobs.library_path,job_id)
-    if not os.path.lexists(directory/NATIVE_RECEIPT_NAME):
-        return
     with _LOCK:
+        if not os.path.lexists(directory/NATIVE_RECEIPT_NAME):
+            return
         value,data = _read_native_file(jobs.library_path,job_id)
         with closing(connect(jobs.library_path)) as conn,conn:
             conn.execute('BEGIN IMMEDIATE')
@@ -386,7 +400,9 @@ def ensure_native_job(jobs,job_id):
                         or job.metadata.get('_generation_accept_claim')
                         or job.status not in {'queued','running','failed','succeeded','accepted'}):
                     raise RecoveryConflict(BLOCKED_MESSAGE)
-                if job.result_path and (job.result_path != value['result']['path'] or job.result_sha256 != value['result']['sha256']):
+                if ((job.result_path or job.status in {'succeeded','accepted'})
+                        and (job.result_path != value['result']['path'] or job.result_sha256 != value['result']['sha256']
+                             or job.prompt_text != value['prompt'])):
                     raise RecoveryConflict(BLOCKED_MESSAGE)
                 if not job.result_path:
                     metadata = dict(job.metadata)
@@ -437,16 +453,16 @@ def ensure_native_job(jobs,job_id):
                     round_data['outputTaskIds'][slot[0]] = entry[1]
                 conn.execute('UPDATE agent_rounds SET data=? WHERE id=?',(_encoded(round_data),value['roundId']))
                 conn.execute('UPDATE agent_conversations SET revision=revision+1,updated_at=? WHERE id=?',(milliseconds,value['conversationId']))
-            if value['step'] == request['usage']['responseStepsStarted']:
+            if (row is None or not row['result_path']) and value['step'] == request['usage']['responseStepsStarted']:
                 conn.execute("UPDATE agent_requests SET upstream_outcome='known',updated_at=MAX(updated_at+1,?) WHERE id=?",
                              (time.time_ns()//1_000_000,value['requestId']))
             conn.commit()
         job = jobs.get_job(job_id)
         if job.status in {'succeeded','accepted'} and job.result_sha256 == value['result']['sha256']:
-            with suppress(OSError):
-                (directory/NATIVE_RECEIPT_NAME).unlink()
+            retire_native_receipt(jobs.library_path, job, value)
             return
         write_receipt(jobs.library_path,job,value['result']['path'],data)
+        return value
 
 
 def recover_native_results(jobs,*,provider=None,limit=100):
@@ -467,9 +483,7 @@ def recover_native_results(jobs,*,provider=None,limit=100):
     for path in sorted(paths,key=order):
         job_id = path.parent.name
         try:
-            ensure_native_job(jobs,job_id)
             jobs.recover_local_result(job_id)
-            ensure_native_job(jobs,job_id)  # Clear only after same-hash DB commit.
             result['recovered'].append(job_id)
         except (OSError,ValueError,KeyError,sqlite3.Error):
             result['blocked'].append(job_id)

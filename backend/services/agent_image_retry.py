@@ -12,30 +12,28 @@ import httpx
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
-from backend.agent_schemas import AgentImageConfig
+from backend.agent_schemas import AgentImageConfig, AgentParams
 from backend.db import connect
 from backend.schemas import GenerationJobCreate
-from backend.services.agent_diagnostics import classify_failure, safe_diagnostics
+from backend.services.agent_diagnostics import classify_failure, image_outcome_unknown, safe_diagnostics
 from backend.services.agent_repository import AgentError, AgentRepository, encoded, fingerprint, profile_digest
 from backend.services.api_network import ApiNetworkError, create_api_client
 from backend.services.agent_image_inputs import encode_verified_image
 from backend.services.generation_jobs import (
-    GenerationJobConflict, GenerationJobRepository, _remember_queue_start, now, resolve_generation_input_image_path,
+    GenerationJobConflict, GenerationJobRepository, _remember_queue_start, frozen_reference_matches, now, resolve_generation_input_image_path,
     sanitize_generation_parameters,
 )
 from backend.services.openai_compatible import OpenAICompatibleConfig, OpenAICompatibleError, OpenAICompatibleProvider, normalize_image_parameters
 from backend.services.providers.registry import image_provider_for_profile
 from backend.services.providers.registry import text_provider_for_profile
 from backend.services import agent_execution_timing as timing
+from backend.services.generation_retry_lineage import agent_attempts
 
 
-class RetryParams(BaseModel):
-    model_config = ConfigDict(extra='forbid')
+class RetryParams(AgentParams):
     size: str
     quality: str
     output_format: Literal['auto', 'png', 'jpeg', 'webp']
-    provider_options: dict[str, str | int | bool] | None = None
-    output_compression: int | None = Field(default=None, ge=0, le=100)
     moderation: Literal['auto', 'low'] | None = None
     background: Literal['auto', 'opaque', 'transparent'] | None = None
 
@@ -59,16 +57,7 @@ def _link(job):
 
 
 def _known_failure(job):
-    diagnostics = (job.metadata or {}).get('error_diagnostics') or {}
-    failure = classify_failure(diagnostics)
-    native_terminal = (job.provider in {'agent_native', 'agent_native_batch'}
-                       and _link(job).get('nativeTerminalStatus') == 'failed')
-    if failure['outcomeUnknown'] or not (
-        type(diagnostics.get('http_status')) is int and diagnostics['http_status'] >= 400
-        or failure['kind'] in {'quota', 'model_unsupported', 'moderation', 'rate_limit', 'authentication', 'reference_missing'}
-        or diagnostics.get('category') == 'local_validation'
-        or native_terminal
-    ):
+    if image_outcome_unknown(job.provider, job.metadata or {}):
         raise AgentError('retry_outcome_unknown', '原图片请求的结果尚未确认，请先核对原请求；不会自动重放。')
 
 
@@ -138,25 +127,26 @@ class AgentImageRetryRepository:
                            or not isinstance(ref.get('sha256'), str) or len(ref['sha256']) != 64
                            for ref, spec in zip(snapshot['references'], inputs))):
                 raise AgentError('reference_missing', '原生图片的原始参考图记录不完整，不能直接重试；请重新确认参考图。', 400)
-        root = conn.execute('SELECT metadata FROM generation_jobs WHERE id=?', (root_id,)).fetchone()
-        if not root:
+        attempts, invalid = agent_attempts(conn, conversation_id, round_id=link['roundId'])
+        if root_id not in attempts or attempts.get(job.id, {}).get('root_id') != root_id:
             raise AgentError('not_found', '原图片任务的来源记录不可用。', 404)
-        # The root tracks the latest attempt across retry-of-retry branches.
-        # Traverse older chains as well, rather than treating a failed parent
-        # as permission to bypass its still-running child.
-        for metadata in (json.loads(root['metadata']), job.metadata or {}):
-            previous_id = metadata.get('latestRetryJobId') or metadata.get('retried_by_generation_job_id')
-            visited = set()
-            while previous_id:
-                if previous_id in visited or len(visited) >= 1000:
-                    raise AgentError('retry_pending', '重试来源链需要核对，不会重复提交。')
-                visited.add(previous_id)
-                previous = conn.execute('SELECT * FROM generation_jobs WHERE id=?', (previous_id,)).fetchone()
-                if not previous or previous['status'] not in {'failed', 'succeeded', 'accepted'}:
-                    raise AgentError('retry_pending', '原图片已有重试，请先检查该任务，不会重复提交。')
-                previous_job = self.jobs._record_from_row(previous)
-                self._terminal(previous_job)
-                previous_id = previous_job.metadata.get('latestRetryJobId') or previous_job.metadata.get('retried_by_generation_job_id')
+        if root_id in invalid:
+            raise AgentError('retry_pending', '重试来源链需要核对，不会重复提交。')
+        # Both kinds of child can coexist. The newest attempt alone cannot
+        # prove that an older Gallery or Agent sibling was acknowledged.
+        for jid, attempt in attempts.items():
+            if attempt['root_id'] != root_id or jid == job.id:
+                continue
+            previous = self.jobs.get_job(jid)
+            if (previous.status == 'discarded' and not previous.metadata.get('restored_outcome_unknown')
+                    and not (previous.metadata.get('failure') or {}).get('outcomeUnknown')
+                    and self.jobs.local_result_recovery(jid) is None):
+                # A cleared successful ancestor does not invalidate the chosen
+                # child. The source itself passed _terminal(require_asset=True).
+                continue
+            if previous.status not in {'failed', 'succeeded', 'accepted'}:
+                raise AgentError('retry_pending', '原图片已有重试，请先检查该任务，不会重复提交。')
+            self._terminal(previous)
         return job, link, root_id
 
     def _references(self, conn, job):
@@ -272,17 +262,21 @@ class AgentImageRetryRepository:
             # Current shared controls are the complete settings snapshot. Never
             # inherit hidden/omitted settings from an older image's recipe.
             parameters = body.params.model_dump(exclude_none=True)
+            queue_metadata = {}
             parameters.update(compatible_profile_id=profile_id, model=model, input_images=inputs)
             provider = 'agent_native_batch' if native else 'openai_compatible'
             try:
                 if native:
+                    if parameters.get('service_preset') == 'muse' or 'requested_aspect_ratio' in parameters:
+                        raise ValueError('Muse parameters require a Muse Images connection')
                     # Validate image settings without inventing a model for the
                     # wire when the Responses provider chooses its default.
                     parameters = normalize_image_parameters({**parameters, 'model': model or 'native-default'})
                     parameters['model'] = model
                 else:
                     parameters = self.jobs._freeze_compatible_request(GenerationJobCreate(provider=provider, model=model,
-                        prompt_text=job.prompt_text, edited_prompt_text=job.edited_prompt_text, parameters=parameters, mode=job.mode)).parameters
+                        prompt_text=job.prompt_text, edited_prompt_text=job.edited_prompt_text, parameters=parameters, mode=job.mode),
+                        queue_metadata=queue_metadata).parameters
             except (ValueError, OpenAICompatibleError):
                 raise AgentError('invalid_parameters', '重试参数无效，请检查当前供应商的图片参数。', 400) from None
             parameters, copies = self.jobs._prepare_reference_input_clones(job_id, parameters)
@@ -299,7 +293,7 @@ class AgentImageRetryRepository:
                 lineage['confirmedRecipe'] = {'recipeFingerprint': recipe['fingerprint'], 'taskId': recipe['taskId'],
                     'taskRevision': recipe['taskRevision'], 'promptVersionId': recipe['promptVersionId'],
                     'promptSource': recipe['promptSource'], 'sourceRoundId': source['roundId']}
-            metadata = {'agentRetry': lineage, 'retry_of_generation_job_id': job.id, 'retry_reason': 'agent_current_config',
+            metadata = {**queue_metadata, 'agentRetry': lineage, 'retry_of_generation_job_id': job.id, 'retry_reason': 'agent_current_config',
                         **({'reference_image_copies': copies} if copies else {})}
             metadata = sanitize_generation_parameters(metadata, redact_image_data=True)
             conn.execute('''INSERT INTO generation_jobs(id,source_item_id,mode,provider,model,status,prompt_language,
@@ -340,6 +334,8 @@ def run_agent_image_retry(library, job_id):
         if job.provider == 'agent_native_batch':
             return _run_native_retry(library, job, profile)
         class FrozenConfig:
+            agent_identity_verified = True  # profileDigest checked before this retry's dispatch.
+
             def validate_path(self, path):
                 OpenAICompatibleConfig(library_path=path).validate_path(path)
             def read(self, profile_id=None):
@@ -394,36 +390,43 @@ def _run_native_retry(library, job, profile):
         if mask:
             inputs.sort(key=lambda spec: spec['result_path'] != mask['targetPath'])
         confirmed_recipe = None
+        source_hashes = []
         if link.get('confirmedRecipe'):
-            confirmed_recipe = AgentRepository(library).request(link['sourceRequestId'])['round']['directRecipe']
+            from backend.services.agent_recipe_execution import native_recipe_binding, verify_recipe_fingerprint
+            confirmed_recipe = AgentRepository(library).request(link['sourceRequestId'])['round'].get('directRecipe')
+            verify_recipe_fingerprint(confirmed_recipe, link['confirmedRecipe'].get('recipeFingerprint'))
         for index, spec in enumerate(inputs):
             path, mime = resolve_generation_input_image_path(library, spec['result_path'], allowed_roots={'generation-references'})
+            data = path.read_bytes()
+            if not frozen_reference_matches(job, spec, data, library_path=library):
+                raise AgentError('reference_missing', '原始冻结参考图片已改变，未调用图片接口。', 400)
             if confirmed_recipe:
-                from backend.services.agent_recipe_execution import native_recipe_binding
                 content.append(native_recipe_binding(confirmed_recipe['references'][index]))
-            content.append({'type': 'input_image', 'image_url': encode_verified_image(path.read_bytes(), mime)})
+                # Recipes identify the original bytes, before lossless request compression.
+                source_hashes.append(hashlib.sha256(data).hexdigest())
+            content.append({'type': 'input_image', 'image_url': encode_verified_image(data, mime)})
         image_tool = {'type': 'image_generation', 'action': 'auto', **native_image_parameters(job.parameters)}
         if job.model:
             image_tool['model'] = job.model
         if mask:
             path, mime = resolve_generation_input_image_path(library, mask['path'], allowed_roots={'generation-references'})
-            image_tool['input_image_mask'] = {'image_url': encode_verified_image(path.read_bytes(), mime)}
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != mask['sha256']:
+                raise AgentError('reference_missing', '原始冻结蒙版已改变，未调用图片接口。', 400)
+            image_tool['input_image_mask'] = {'image_url': encode_verified_image(data, mime)}
         body = {'model': link['textModel'], 'stream': False, 'input': [{'role': 'user', 'content': content}],
                 'tools': [image_tool], 'tool_choice': {'type': 'image_generation'}, 'max_tool_calls': 1}
         check_owner()
         jobs.record_execution(job.id, phase='generating', preparationMs=timing.elapsed(started))
         payload = None
         with create_api_client(profile, timeout=httpx.Timeout(profile['timeout'], connect=min(10, profile['timeout']))) as client:
-            provider_started = timing.monotonic()
-            if link.get('confirmedRecipe'):
+            if confirmed_recipe:
                 from backend.services.agent_recipe_execution import record_recipe_dispatch
-                recipe = AgentRepository(library).request(link['sourceRequestId'])['round']['directRecipe']
-                actual = [base64.b64decode(item['image_url'].split(',', 1)[1]) for item in content if item['type'] == 'input_image']
-                if (content[0]['text'] != recipe['prompt'] or recipe['fingerprint'] != link['confirmedRecipe']['recipeFingerprint']
-                        or len(actual) != len(recipe['references']) or any(hashlib.sha256(data).hexdigest() != reference['sha256']
-                        for data, reference in zip(actual, recipe['references']))):
+                if (content[0]['text'] != confirmed_recipe['prompt']
+                        or source_hashes != [reference['sha256'] for reference in confirmed_recipe['references']]):
                     raise AgentError('reference_missing', '原配方图片已改变；未调用图片接口。', 400)
                 record_recipe_dispatch(library, job)
+            provider_started = timing.monotonic()
             with response_stream(client, 'POST', profile['base_url'].rstrip('/') + '/responses', is_complete=lambda: payload is not None, text_provider=text_provider_for_profile(profile),
                                  headers={'Authorization': 'Bearer ' + profile['api_key']}, json=body) as response:
                 if not response.is_success:
@@ -469,7 +472,8 @@ def _run_native_retry(library, job, profile):
         if jobs.local_result_recovery(job.id) is not None:
             return jobs.get_job(job.id)
         if claimed and jobs.get_job(job.id).status == 'running':
-            diagnostics = exception_diagnostics(exc) if provider_started is not None else safe_diagnostics({'category': 'local_validation'})
+            missing_reference = isinstance(exc, AgentError) and exc.code == 'reference_missing'
+            diagnostics = exception_diagnostics(exc) if provider_started is not None or missing_reference else safe_diagnostics({'category': 'local_validation'})
             measurements = {'providerMs': provider_ms if provider_ms is not None else timing.elapsed(provider_started)} if provider_started is not None else {'preparationMs': timing.elapsed(started)}
             jobs.mark_failed(job.id, exc.message if isinstance(exc, (AgentError, ApiNetworkError)) else '原生图片请求未完成；不会自动重试。', diagnostics=diagnostics)
             jobs.record_execution(job.id, phase='unknown' if classify_failure(diagnostics)['outcomeUnknown'] else 'failed', **measurements)

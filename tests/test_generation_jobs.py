@@ -531,7 +531,39 @@ def test_accept_into_missing_item_leaves_generation_result_reviewable(tmp_path):
     assert after["accepted_image_id"] is None
 
 
-def test_interrupted_accept_into_item_resumes_only_with_same_target(tmp_path, monkeypatch):
+def seed_interrupted_legacy_save(repo, job_id, *, target=None, include_image=True, marker=None):
+    """Recreate rows an older non-atomic save had already committed at crash time."""
+    from backend.repositories import StoredImageInput
+
+    job = repo.get_job(job_id)
+    mode = "existing_item" if target else "new_item"
+    if target is None:
+        target = repo.items.create_item(ItemCreate(
+            title="Original interrupted item",
+            prompts=[PromptIn(language="en", text=job.prompt_text, is_original=True, provenance={
+                "kind": "generation_variant" if job.source_item_id else "generation_standalone",
+                "source_generation_job_id": job_id,
+            })],
+        ))
+    image_id = None
+    if include_image:
+        media = repo._store_prepared_image(repo._prepare_result_image(job))
+        image_id = repo.items.add_image(target.id, StoredImageInput(**vars(media))).id
+    metadata = {
+        "_generation_accept_claim": {"mode": mode, "token": "accept_0123456789abcdef"},
+        "_generation_accept_claim_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if marker:
+        artifacts = {"mode": mode, "item_id": target.id}
+        if marker == "image":
+            artifacts.update(result_image_id=image_id, references_complete=True, image_ids=[image_id])
+        metadata["_generation_accept_artifacts"] = artifacts
+    with connect(repo.library_path) as db:
+        db.execute("UPDATE generation_jobs SET metadata=? WHERE id=?", (json.dumps(metadata), job_id))
+    return target.id, image_id
+
+
+def test_interrupted_accept_into_item_resumes_only_with_same_target(tmp_path):
     library = tmp_path / "library"
     repo = GenerationJobRepository(library)
     target = repo.items.create_item(
@@ -543,22 +575,7 @@ def test_interrupted_accept_into_item_resumes_only_with_same_target(tmp_path, mo
     job = repo.create_job(GenerationJobCreate(provider="manual_upload", prompt_text="grouped result"))
     repo.stage_result(job.id, png_bytes("teal"), "generated.png")
 
-    class SimulatedCrash(BaseException):
-        pass
-
-    record_artifacts = repo._record_acceptance_artifacts
-    record_calls = 0
-
-    def crash_after_image_write(*args, **kwargs):
-        nonlocal record_calls
-        record_calls += 1
-        if record_calls == 2:
-            raise SimulatedCrash()
-        return record_artifacts(*args, **kwargs)
-
-    monkeypatch.setattr(repo, "_record_acceptance_artifacts", crash_after_image_write)
-    with pytest.raises(SimulatedCrash):
-        repo.accept_result(job.id, target.id)
+    _, prior_image_id = seed_interrupted_legacy_save(repo, job.id, target=target, marker="target")
 
     crashed = repo.get_job(job.id)
     assert crashed.metadata["_generation_accept_artifacts"]["item_id"] == target.id
@@ -578,8 +595,8 @@ def test_interrupted_accept_into_item_resumes_only_with_same_target(tmp_path, mo
     with pytest.raises(GenerationJobConflict, match="same target item"):
         repo.accept_result(job.id, other.id)
 
-    monkeypatch.setattr(repo, "_record_acceptance_artifacts", record_artifacts)
     accepted = repo.accept_result(job.id, target.id)
+    assert accepted.job.accepted_image_id == prior_image_id
     assert accepted.job.status == "accepted"
     assert accepted.item.id == target.id
     assert len(repo.items.get_item(target.id).images) == 1
@@ -2101,6 +2118,8 @@ def test_accept_reuses_side_effects_after_crash_before_finalize_and_legacy_claim
     with pytest.raises(SimulatedCrash):
         repo.accept_result(job.id)
 
+    assert repo.items.get_item(source.id).images == []
+    _, prior_image_id = seed_interrupted_legacy_save(repo, job.id, target=source)
     crashed = repo.get_job(job.id)
     stale_at = (datetime.now(timezone.utc) - timedelta(minutes=11)).isoformat()
     legacy_metadata = dict(crashed.metadata)
@@ -2118,6 +2137,7 @@ def test_accept_reuses_side_effects_after_crash_before_finalize_and_legacy_claim
     accepted = repo.accept_result(job.id)
 
     assert accepted.job.status == "accepted"
+    assert accepted.job.accepted_image_id == prior_image_id
     assert len(repo.items.get_item(source.id).images) == 1
     assert accepted.job.accepted_image_id == repo.items.get_item(source.id).images[0].id
     assert not any(key.startswith("_generation_accept_") for key in accepted.job.metadata)
@@ -2167,6 +2187,8 @@ def test_accept_as_new_reuses_item_and_image_after_crash_before_finalize(tmp_pat
     with pytest.raises(SimulatedCrash):
         repo.accept_result_as_new_item(job.id)
 
+    assert repo.items.list_items(limit=10).total == 1
+    prior_item_id, prior_image_id = seed_interrupted_legacy_save(repo, job.id)
     crashed = repo.get_job(job.id)
     stale_at = (datetime.now(timezone.utc) - timedelta(minutes=11)).isoformat()
     legacy_metadata = dict(crashed.metadata)
@@ -2184,6 +2206,7 @@ def test_accept_as_new_reuses_item_and_image_after_crash_before_finalize(tmp_pat
     accepted = repo.accept_result_as_new_item(job.id)
 
     assert accepted.job.status == "accepted"
+    assert (accepted.item.id, accepted.job.accepted_image_id) == (prior_item_id, prior_image_id)
     assert accepted.item.id != source.id
     assert repo.items.list_items(limit=10).total == 2
     assert len(accepted.item.images) == 1
@@ -2231,7 +2254,7 @@ def test_stale_timestamped_accept_claim_is_recovered_for_discard(tmp_path):
     assert discarded.status == "discarded"
 
 
-def test_stale_acceptance_artifacts_must_resume_before_discard(tmp_path, monkeypatch):
+def test_stale_acceptance_artifacts_must_resume_before_discard(tmp_path):
     library = tmp_path / "library"
     repo = GenerationJobRepository(library)
     source = repo.items.create_item(
@@ -2242,17 +2265,7 @@ def test_stale_acceptance_artifacts_must_resume_before_discard(tmp_path, monkeyp
     )
     repo.stage_result(job.id, png_bytes("purple"), "generated.png")
 
-    class SimulatedCrash(BaseException):
-        pass
-
-    finalize = repo._finalize_acceptance
-
-    def crash_before_finalize(*_args, **_kwargs):
-        raise SimulatedCrash()
-
-    monkeypatch.setattr(repo, "_finalize_acceptance", crash_before_finalize)
-    with pytest.raises(SimulatedCrash):
-        repo.accept_result(job.id)
+    _, prior_image_id = seed_interrupted_legacy_save(repo, job.id, target=source, marker="image")
 
     crashed = repo.get_job(job.id)
     assert crashed.metadata.get("_generation_accept_artifacts")
@@ -2271,13 +2284,13 @@ def test_stale_acceptance_artifacts_must_resume_before_discard(tmp_path, monkeyp
     with pytest.raises(GenerationJobConflict, match="interrupted save"):
         repo.discard_and_retry_job(job.id)
 
-    monkeypatch.setattr(repo, "_finalize_acceptance", finalize)
     accepted = repo.accept_result(job.id)
+    assert accepted.job.accepted_image_id == prior_image_id
     assert accepted.job.status == "accepted"
     assert len(repo.items.get_item(source.id).images) == 1
 
 
-def test_stale_new_item_without_artifact_marker_must_resume_before_discard(tmp_path, monkeypatch):
+def test_stale_new_item_without_artifact_marker_must_resume_before_discard(tmp_path):
     library = tmp_path / "library"
     repo = GenerationJobRepository(library)
     source = repo.items.create_item(
@@ -2288,17 +2301,7 @@ def test_stale_new_item_without_artifact_marker_must_resume_before_discard(tmp_p
     )
     repo.stage_result(job.id, png_bytes("plum"), "generated.png")
 
-    class SimulatedCrash(BaseException):
-        pass
-
-    record_artifacts = repo._record_acceptance_artifacts
-    monkeypatch.setattr(
-        repo,
-        "_record_acceptance_artifacts",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(SimulatedCrash()),
-    )
-    with pytest.raises(SimulatedCrash):
-        repo.accept_result_as_new_item(job.id)
+    prior_item_id, _ = seed_interrupted_legacy_save(repo, job.id, include_image=False)
 
     crashed = repo.get_job(job.id)
     assert crashed.metadata.get("_generation_accept_artifacts") is None
@@ -2318,14 +2321,15 @@ def test_stale_new_item_without_artifact_marker_must_resume_before_discard(tmp_p
     with pytest.raises(GenerationJobConflict, match="interrupted save"):
         repo.discard_and_retry_job(job.id)
 
-    monkeypatch.setattr(repo, "_record_acceptance_artifacts", record_artifacts)
     accepted = repo.accept_result_as_new_item(job.id)
+    assert accepted.item.id == prior_item_id
+    assert len(accepted.item.images) == 1
     assert accepted.job.status == "accepted"
     assert repo.items.list_items(limit=10).total == 2
     assert accepted.item.id != source.id
 
 
-def test_stale_existing_item_without_artifact_marker_must_resume_before_discard(tmp_path, monkeypatch):
+def test_stale_existing_item_without_artifact_marker_must_resume_before_discard(tmp_path):
     library = tmp_path / "library"
     repo = GenerationJobRepository(library)
     source = repo.items.create_item(
@@ -2336,17 +2340,7 @@ def test_stale_existing_item_without_artifact_marker_must_resume_before_discard(
     )
     repo.stage_result(job.id, png_bytes("orchid"), "generated.png")
 
-    class SimulatedCrash(BaseException):
-        pass
-
-    record_artifacts = repo._record_acceptance_artifacts
-    monkeypatch.setattr(
-        repo,
-        "_record_acceptance_artifacts",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(SimulatedCrash()),
-    )
-    with pytest.raises(SimulatedCrash):
-        repo.accept_result(job.id)
+    _, prior_image_id = seed_interrupted_legacy_save(repo, job.id, target=source)
 
     crashed = repo.get_job(job.id)
     assert crashed.metadata.get("_generation_accept_artifacts") is None
@@ -2366,8 +2360,8 @@ def test_stale_existing_item_without_artifact_marker_must_resume_before_discard(
     with pytest.raises(GenerationJobConflict, match="interrupted save"):
         repo.discard_and_retry_job(job.id)
 
-    monkeypatch.setattr(repo, "_record_acceptance_artifacts", record_artifacts)
     accepted = repo.accept_result(job.id)
+    assert accepted.job.accepted_image_id == prior_image_id
     assert accepted.job.status == "accepted"
     assert len(repo.items.get_item(source.id).images) == 1
 
@@ -2735,8 +2729,9 @@ def test_app_startup_marks_interrupted_running_jobs_failed_and_drains_queued(tmp
     }
 
 
-def test_generation_queue_runs_at_most_five_native_jobs(tmp_path, monkeypatch):
+def test_generation_queue_runs_at_most_ten_native_jobs(tmp_path, monkeypatch):
     from backend.services import generation_queue
+    assert generation_queue.MAX_CONCURRENT_GENERATION_JOBS == 10
 
     deadline = time.time() + 3
     while generation_queue._active and time.time() < deadline:
@@ -2748,7 +2743,7 @@ def test_generation_queue_runs_at_most_five_native_jobs(tmp_path, monkeypatch):
     job_ids = [repo.create_job(GenerationJobCreate(
         provider="openai_codex_oauth_native",
         prompt_text=f"queued job {index}",
-    )).id for index in range(6)]
+    )).id for index in range(11)]
     submitted = []
     isolated_active: set[str] = set()
     monkeypatch.setattr(generation_queue, "_active", isolated_active)
@@ -2766,7 +2761,7 @@ def test_generation_queue_runs_at_most_five_native_jobs(tmp_path, monkeypatch):
     assert len(submitted_ids) == generation_queue.MAX_CONCURRENT_GENERATION_JOBS
     assert submitted_ids < set(job_ids)
     assert isolated_active == submitted_ids
-    assert [repo.get_job(job_id).status for job_id in job_ids] == ["queued"] * 6
+    assert [repo.get_job(job_id).status for job_id in job_ids] == ["queued"] * 11
 
 
 def test_generation_queue_clears_drained_backoff_per_provider(tmp_path, monkeypatch):
@@ -3019,7 +3014,8 @@ def test_provider_rate_limit_backoff_is_durable_and_simultaneous_incidents_do_no
 def test_synchronous_generation_guard_shares_production_cap(tmp_path):
     from backend.services import generation_queue
 
-    held = [generation_queue._provider_slots.acquire(blocking=False) for _ in range(5)]
+    held = [generation_queue._provider_slots.acquire(blocking=False)
+            for _ in range(generation_queue.MAX_CONCURRENT_GENERATION_JOBS)]
     assert all(held)
     try:
         with pytest.raises(GenerationJobConflict, match="concurrency limit"):
@@ -3091,7 +3087,9 @@ def test_queue_worker_gives_other_provider_first_chance_at_released_slot(tmp_pat
         provider=other_provider,
         prompt_text="waiting for a shared slot",
     ))
-    active_jobs = {"finishing-job", "active-2", "active-3", "active-4", "active-5"}
+    active_jobs = {"finishing-job"} | {
+        f"active-{i}" for i in range(2, generation_queue.MAX_CONCURRENT_GENERATION_JOBS + 1)
+    }
     active_providers = {job_id: provider for job_id in active_jobs}
     submitted = []
     helper_started = Event()

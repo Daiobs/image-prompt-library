@@ -19,8 +19,8 @@ function evaluate(js, dependencies, clock = {}) {
 }
 const component = await compile('../frontend/src/components/gallery/DetailModal.tsx');
 const agentGalleryBridge = evaluate(await compile('../frontend/src/utils/agentGalleryBridge.ts'), {});
-const recipe = evaluate(await compile('../frontend/src/utils/galleryRecipe.ts'), { './compatibleRecipe': {}, './compatibleProfiles': {}, './promptTemplateVariables': {} });
 const inputUtils = evaluate(await compile('../frontend/src/utils/recipeInputs.ts'), {});
+const recipe = evaluate(await compile('../frontend/src/utils/galleryRecipe.ts'), { './compatibleRecipe': {}, './compatibleProfiles': {}, './promptTemplateVariables': {}, './recipeInputs': inputUtils });
 function descendants(node) {
   if (!node || typeof node !== 'object') return [];
   return [node, ...(Array.isArray(node.props?.children) ? node.props.children.flat(Infinity) : [node.props?.children]).flatMap(descendants)];
@@ -52,7 +52,7 @@ function harness(t, job, overrides = {}) {
   }, { localStorage: overrides.storage ?? { getItem: () => null, setItem() {} }, setTimeout(callback) { timers.push(callback); return timers.length; }, clearTimeout(id) { timers[id - 1] = undefined; } });
   function render() {
     cursor = 0; dirty = false;
-    tree = DetailModal({ job, t: key => key, onClose() {}, onLightbox() {}, onChange: () => events.changed++, onAccepted: (id, autoTitle) => { events.accepted.push(id); events.naming.push(autoTitle); }, onReuse: (...args) => events.reused.push(args) });
+    tree = DetailModal({ job, t: key => key, onClose() {}, onLightbox() {}, onChange: updated => { events.changed++; events.updated = updated; }, onAccepted: (id, autoTitle) => { events.accepted.push(id); events.naming.push(autoTitle); }, onReuse: (...args) => events.reused.push(args), onVersion: overrides.onVersion });
     effects.splice(0).forEach(effect => effect());
   }
   async function flush() { for (let i = 0; i < 20; i++) { if (dirty) render(); await Promise.resolve(); } if (dirty) render(); }
@@ -70,6 +70,16 @@ const job = {
   metadata: { requested: { quality: 'high', moderation: 'low' }, decoded_image: { width: 941, height: 1676, format: 'webp' } },
 };
 
+test('a detached detail recovery requests workspace invalidation without replaying an old job', async t => {
+  const pending = {...job, status:'failed', result_path:null,metadata:{
+    local_result_recovery:{state:'pending',can_recover:true}}};
+  const h = harness(t,pending);
+  h.find('local-result-recovery').onRefreshRequired();
+  assert.equal(h.events.changed,1);
+  assert.equal(h.events.updated,undefined);
+  assert.deepEqual(h.events.writes,[]);
+});
+
 test('actual Gallery detail gives retained results a local action without supplier-failure or paid-resubmission guidance', async t => {
   const pending = { ...job, status: 'failed', result_path: null, error: 'Old generic provider failure', metadata: {
     local_result_recovery: { state: 'pending', message: '图片已取得，本地保存记录待恢复。', can_recover: true } } };
@@ -79,6 +89,8 @@ test('actual Gallery detail gives retained results a local action without suppli
   assert.equal(h.find('p', props => props.children === pending.error), undefined);
   control.onRecovered({ ...pending, id: pending.id, status: 'succeeded', result_path: job.result_path }); await h.flush();
   assert.equal(h.events.changed, 1); assert.deepEqual(h.events.writes, []);
+  assert.equal(h.events.updated.id, pending.id);
+  assert.equal(h.events.updated.result_path, job.result_path);
 });
 
 test('detail copy preserves exact text and changes only local copy feedback with an original-file download', async t => {
@@ -100,6 +112,21 @@ test('detail copy preserves exact text and changes only local copy feedback with
   const config = h.find('dl', props => props.className === 'pg-detail-parameters');
   const rows = descendants({ props: config }).filter(node => node.type === 'div' && node.props.children?.[0]?.type === 'dt');
   assert.equal(rows.find(node => node.props.children[0].props.children === '请求质量').props.children[1].props.children, 'high');
+});
+
+test('versions select an earlier result without generating or saving, including from a failed edit', async t => {
+  const selected = [];
+  const versions = [{id:'initial',parent_id:null,status:'succeeded'}, {id:'older',parent_id:'initial',status:'accepted'},
+    {id:job.id,parent_id:'older',status:'failed'}, {id:'alternative',parent_id:'initial',status:'succeeded'}];
+  const h = harness(t, {...job, status:'failed', result_path:null}, {
+    onVersion:id=>selected.push(id),
+    api:{ generationVersions:async id=>{ assert.equal(id, job.id);return versions; } },
+  });
+  await h.flush();
+  assert.ok(h.find('button', props => props['aria-current'] === 'true' && props.title.includes('V2')));
+  h.find('button', props => props['aria-label'] === '查看 V2 · 已收录').onClick();
+  assert.deepEqual(selected, ['older']);
+  assert.deepEqual(h.events.writes, []);assert.deepEqual(h.events.reused, []);
 });
 
 test('detail copy failure clears previous success feedback', async t => {

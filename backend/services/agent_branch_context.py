@@ -63,7 +63,41 @@ def submission_seed(conversation, rounds, body, original_request=None):
                 tasks.current(conversation, rounds, body.parentRoundId))
     source = next(r for r in rounds if r['id'] == body.derivedFromRoundId)
     stored = source.get('_taskInputState')
-    if isinstance(stored, dict) and stored.get('version') == 1:
+    drafts = json.loads(conversation['editing_tasks'])
+    saved = drafts.get(editing.branch_key(source['id']))
+    saved_context = saved.get('taskContext') if isinstance(saved, dict) else None
+    if source.get('kind') == 'prompt_execution':
+        # A direct execution has no assistant answer. Its task is the accepted
+        # input with dispatch receipts appended. Exclude the replaced operation.
+        recipe = source['directRecipe']
+        original = source['taskContext']
+        state = copy.deepcopy(original)
+        state.update(branchRoundId=body.parentRoundId, revision=recipe['taskRevision'])
+        binding = original_request['frozen'].get('_recipeBranch')
+        if binding:
+            available = {**source.get('_taskPromptArchive', {}), **{p['id']: p for p in state['promptVersions']}}
+            state['promptVersions'] = [copy.deepcopy(available[pid]) for pid in binding['promptIds']]
+            state['executedPromptVersionId'] = binding['executedPromptVersionId']
+        else:
+            state['promptVersions'] = [p for p in state['promptVersions'] if
+                (p.get('execution') or {}).get('promptVersionId') != recipe['promptVersionId']]
+            if not any(p['id'] == state['executedPromptVersionId'] for p in state['promptVersions']):
+                state['executedPromptVersionId'] = None
+        if saved_context:
+            state = _manual_overlay(state, original, saved_context, body.parentRoundId)
+        # Keep manual text edits, but only the submitted attachments authorize
+        # images. The verified recipe supplies roles only for its exact order.
+        if [r.model_dump(exclude_none=True) for r in body.refs] != [r['source'] for r in recipe['references']]:
+            # A changed attachment set requires fresh roles. Never reinstate a
+            # removed target through the original task's hidden bindings.
+            state.update(target=None, auxiliaries=[], targetExplicit=False, pendingUserTask=False)
+            if state['taskType'] == 'image_edit':
+                state['taskType'] = 'chat'
+        else:
+            state.update(target=copy.deepcopy(original.get('target')), auxiliaries=copy.deepcopy(original['auxiliaries']),
+                         targetExplicit=bool(original.get('target')), taskType=original['taskType'], pendingUserTask=False)
+        return tasks.project_editing(state), state
+    elif isinstance(stored, dict) and stored.get('version') == 1:
         edit, state = copy.deepcopy(stored.get('editingTask')), copy.deepcopy(stored.get('taskContext'))
     else:
         # Legacy: original request history froze the ancestors before this
@@ -71,10 +105,8 @@ def submission_seed(conversation, rounds, body, original_request=None):
         parent = next((r for r in (original_request or {}).get('history', []) if r['id'] == body.parentRoundId), None)
         edit, state = (copy.deepcopy((parent or {}).get('editingTask')),
                        copy.deepcopy((parent or {}).get('taskContext')))
-    drafts = json.loads(conversation['editing_tasks'])
-    saved = drafts.get(editing.branch_key(source['id']))
-    if isinstance(saved, dict) and saved.get('taskContext'):
-        state = _manual_overlay(state, source.get('taskContext'), saved['taskContext'], body.parentRoundId)
+    if saved_context:
+        state = _manual_overlay(state, source.get('taskContext'), saved_context, body.parentRoundId)
         edit = tasks.project_editing(state, edit)
     elif isinstance(saved, dict) and saved.get('_kind') != tasks.ENVELOPE:
         edit, state = copy.deepcopy(saved), None

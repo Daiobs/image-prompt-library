@@ -612,7 +612,7 @@ def test_readme_prefers_independent_source_maintenance_and_preserves_historical_
     assert "Node.js 24" in readme
     assert "GitHub Release assets" in installation
     assert "source/development installs" in installation
-    assert "git clone https://github.com/Brilliant666/image-prompt-library.git" in (
+    assert "git clone https://github.com/Daiobs/image-prompt-library.git" in (
         ROOT / "docs" / "DEVELOPMENT.md"
     ).read_text(encoding="utf-8")
     assert "Node.js" in installation
@@ -1043,7 +1043,7 @@ def test_posix_latest_release_skips_prerelease_and_installs_stable(tmp_path):
             {
                 "name": name.replace(stable_version, version),
                 "browser_download_url": (
-                    "https://github.com/Brilliant666/image-prompt-library/"
+                    "https://github.com/Daiobs/image-prompt-library/"
                     f"releases/download/{version}/{name.replace(stable_version, version)}"
                 ),
             }
@@ -1083,7 +1083,7 @@ def test_posix_latest_release_skips_prerelease_and_installs_stable(tmp_path):
         "    def geturl(self): return self.url\n"
         "def _open(url, *args, **kwargs):\n"
         "    value = getattr(url, 'full_url', str(url))\n"
-        f"    if value.endswith('/releases/latest'): return Response(b'', 'https://github.com/Brilliant666/image-prompt-library/releases/tag/{incompatible_version}')\n"
+        f"    if value.endswith('/releases/latest'): return Response(b'', 'https://github.com/Daiobs/image-prompt-library/releases/tag/{incompatible_version}')\n"
         "    if '/releases?per_page=' in value:\n"
         "        page = urllib.parse.parse_qs(urllib.parse.urlparse(value).query).get('page', ['1'])[0]\n"
         "        return io.BytesIO(json.dumps(FIRST_PAGE if page == '1' else RELEASES).encode())\n"

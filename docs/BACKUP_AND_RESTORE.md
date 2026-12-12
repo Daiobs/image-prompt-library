@@ -51,8 +51,23 @@ The `.tar.gz` archive has a fixed, versioned layout:
 - `library/previews/**`
 - `library/generation-results/**`
 - `library/generation-references/**`
+- `library/import-staging/` files individually claimed by pending import drafts in version 2
 
 The manifest records the archive format version, app version, required storage roots, SQLite migration ledger, and every file's relative path, size, and SHA-256. Paths never contain the local library location, machine username, or hostname. Empty storage roots are recreated during restore.
+
+Libraries with pending local draft images use archive format 2. The five permanent storage roots stay the same. Backup reads only the `staged_path` entries needed for pending imports. Shared images are included once. The archive excludes unrelated staging files and images belonging only to accepted, discarded or duplicate drafts. Remote URLs and original source paths remain descriptive. The app checks the same image format, size and pixel limits used during import, rejects redirected paths and links, and verifies any SHA-256 already recorded in the draft.
+
+Repository imports derive the staged filename from the original bytes and decoded image format. For example, a JPEG named `photo.jfif` gets a `.jpg` staging name without re-encoding. Existing `.jfif` drafts remain readable. Replace unsupported or damaged images in the source repository before importing them.
+
+If an old pending draft blocks backup, restore the original staged bytes when possible. Otherwise, while the app is running, inspect `GET /api/import-drafts?status=staged` and review the affected draft by ID. To explicitly retire that draft, use `POST /api/import-drafts/{draft_id}/discard?confirmed=true`. This keeps its history and local files. Future archives omit any staged file that no other pending draft needs. Keep a separate copy of the source before retiring the draft. Stop the app again before backup.
+
+If a draft image is already missing at backup time, the manifest lists its relative path in `missing_import_images`. Backup, verification and restore warn about these omissions. The affected draft retains its original record and needs the missing image before it can be accepted. Check the source material and keep any earlier recovery copies. A changed digest, unsafe path, or an image disappearing during backup prevents publication.
+
+Libraries without pending local draft images continue to use format 1. Earlier format 1 archives may contain draft records without their staged images. Verification and restore report this limitation while preserving the rest of the library. Use this release or a newer compatible release to read format 2 archives.
+
+Backup and verification also compare file content with recorded SHA-256 values for originals, generation results, Agent assets and frozen references. Older files without a registered digest still undergo path, presence and manifest checks. A frozen copy remains required even after its source is discarded. A source path kept only for provenance can refer to a removed file.
+
+Generation and save receipts retain the SHA-256 digests of the submission ID and request. Interrupted saves can carry the same pair alongside the internal save lease. Archive checks reject raw submission IDs, malformed digest pairs and additional fields in the lease.
 
 SHA-256 detects accidental corruption; it is not a signature. Someone who can deliberately rewrite an archive can also rewrite its manifest.
 
@@ -63,6 +78,10 @@ Backup uses SQLite's snapshot API rather than copying a potentially live `db.sql
 Restore validates the complete archive and extracts it into a fresh sibling staging directory before touching the active library. Validation reads the gzip stream through its CRC and size trailer, so truncated or container-corrupt archives fail before restore. It also rejects unsupported format versions, old manifest-less archives, checksum mismatches, unknown or divergent database migrations, absolute or traversing paths, links, special files, duplicate/case-conflicting names, extra payload files, and missing referenced media.
 
 If the archived database is an older known migration prefix, only the staged copy is migrated. The active library remains unchanged if validation or migration fails.
+
+Restore also holds unfinished automated work in the staged database. A request that was waiting at backup time might have been billed or completed later. On the restored copy, generation and Agent requests are marked as uncertain, as are pending or running capture organization and automatic Gallery title jobs. Check the original provider history before authorizing fresh work. A normal restart of the live library still processes its queue. Manual uploads remain local.
+
+Valid pending image receipts are restored with their original bytes. Startup can finish local registration on the same task without contacting a provider. Native receipts are retired after matching registration. Discard stops if remaining evidence cannot be verified and safely cleared. Preserve the files for review if verification fails.
 
 After successful validation, restore over an existing library:
 

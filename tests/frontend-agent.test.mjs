@@ -299,28 +299,41 @@ test('configuration reads and saves do not dispatch model requests', async () =>
 // Deferred replies exercise ordering without browser timing or model calls.
 const pickerSource = await readFile(new URL('../frontend/src/components/agent/AgentReferencePicker.tsx', import.meta.url), 'utf8');
 const pickerJs = ts.transpileModule(pickerSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+const pickerHookJs = ts.transpileModule(await readFile(new URL('../frontend/src/hooks/useReferencePicker.ts', import.meta.url), 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
 function pickerNodes(node) { return !node || typeof node !== 'object' ? [] : [node, ...[node.props?.children].flat(Infinity).flatMap(pickerNodes)]; }
 function pickerDeferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
-function pickerHarness(t) {
+function pickerHarness(t, referenceImages) {
   const slots = [], effects = [], timers = new Map(), replies = [];
   let cursor = 0, dirty = false, tree, timerId = 0, unmounted = false;
-  const state = { closed: 0, lateUpdates: 0 };
+  const state = { closed: 0, lateUpdates: 0, selected: [], requests: [], details: [] };
   const hooks = {
     useState(initial) { const i = cursor++; if (!(i in slots)) slots[i] = typeof initial === 'function' ? initial() : initial; return [slots[i], value => { if (unmounted) state.lateUpdates++; slots[i] = typeof value === 'function' ? value(slots[i]) : value; dirty = true; }]; },
     useRef(initial) { const i = cursor++; if (!(i in slots)) slots[i] = { current: initial }; return slots[i]; },
     useEffect(effect, deps) { const i = cursor++, old = slots[i]; if (!old || deps.some((value, index) => !Object.is(value, old.deps[index]))) { effects.push(() => { old?.cleanup?.(); slots[i].cleanup = effect(); }); slots[i] = { deps, cleanup: undefined }; } },
   };
   const jsx = (type, props) => ({ type, props });
-  const items = ['a', 'b'].map(id => ({ id, title: id.toUpperCase(), first_image: { id: `img-${id}`, original_path: `${id}.png` } }));
+  const items = ['a', 'b'].map(id => ({ id, label: id.toUpperCase(), image_id: `img-${id}`, preview_path: `${id}.png`, result_path: null }));
+  const api = {
+    referenceImages: async options => {
+      state.requests.push(options);
+      if (referenceImages) return referenceImages(options);
+      return options.source === 'library' ? {items, total: 2} : {items: [], total: 0};
+    },
+    item: id => { state.details.push(id); return replies.shift().promise; },
+  };
   const deps = {
     react: hooks, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' }, 'lucide-react': new Proxy({}, { get: (_, key) => key }),
-    '../../api/client': { api: { items: async () => ({ items, total: 2 }), generationJobs: async () => ({ jobs: [], total: 0 }), item: () => replies.shift().promise }, mediaUrl: path => `/media/${path}` },
+    '../../api/client': { api, mediaUrl: path => `/media/${path}` },
     '../../utils/playground/agentImageReferences': refs, '../../hooks/useModalFocus': { useModalFocus: () => ({ containerRef: null, handleModalKeyDown() {} }) },
     './AgentReferencePicker.css': {},
   };
   const module = { exports: {} };
+  deps['../../hooks/useReferencePicker'] = {};
+  new Function('exports', 'require', 'setTimeout', 'clearTimeout', pickerHookJs)(deps['../../hooks/useReferencePicker'],
+    name => name === '../api/client' ? {api} : deps[name],
+    callback => { timers.set(++timerId, callback); return timerId; }, id => timers.delete(id));
   new Function('require', 'module', 'exports', 'setTimeout', 'clearTimeout', pickerJs)(name => { assert.ok(name in deps, `unmocked picker dependency: ${name}`); return deps[name]; }, module, module.exports, callback => { timers.set(++timerId, callback); return timerId; }, id => timers.delete(id));
-  const render = () => { dirty = false; cursor = 0; tree = module.exports.AgentReferencePicker({ remaining: 4, onClose: () => state.closed++, onSelect() {} }); effects.splice(0).forEach(effect => effect()); };
+  const render = () => { dirty = false; cursor = 0; tree = module.exports.AgentReferencePicker({ remaining: 4, onClose: () => state.closed++, onSelect: choices => { state.selected = choices; } }); effects.splice(0).forEach(effect => effect()); };
   const flush = async () => { for (let i = 0; i < 20; i++) { if (dirty && !unmounted) render(); const callbacks = [...timers.values()]; timers.clear(); callbacks.forEach(callback => callback()); await Promise.resolve(); } };
   const nodes = (type, predicate = () => true) => pickerNodes(tree).filter(node => node.type === type && predicate(node.props)).map(node => node.props);
   const unmount = () => { if (!unmounted) { unmounted = true; slots.forEach(slot => slot?.cleanup?.()); } };
@@ -350,4 +363,64 @@ test('actual Agent picker ignores late detail replies after a newer item, tab sw
   afterClose.resolve(detail('a')); await harness.flush(); assert.equal(harness.state.closed, 1); assert.equal(harness.nodes('strong')[0].children, '选择引用图片');
   const afterUnmount = harness.enqueue(); detailButtons()[0].onClick(); harness.unmount(); afterUnmount.resolve(detail('a')); await harness.flush();
   assert.equal(harness.state.lateUpdates, 0);
+});
+
+test('Agent picker preserves Library and detail image IDs across server searches and selects the original Gallery job', async t => {
+  const library = {id: 'item', label: 'Library card', image_id: 'cover-image', preview_path: 'cover.webp', result_path: null};
+  const gallery = {id: 'job-65', label: '摘要', image_id: null, preview_path: 'thumb.webp', result_path: 'result.png'};
+  const old = pickerDeferred();
+  const h = pickerHarness(t, ({source, q}) => source === 'library' ? {items: [library], total: 1}
+    : q ? {items: [gallery], total: 1} : old.promise);
+  const click = label => h.nodes('button', props => props['aria-label'] === label || props.children === label)[0].onClick();
+  await h.flush();
+  assert.deepEqual(h.state.requests, [{source: 'library', q: '', limit: 60, offset: 0}]);
+  click('选择 Library card'); await h.flush();
+  const detail = h.enqueue(); click('查看此条目的全部图片');
+  assert.deepEqual(h.state.details, ['item']);
+  detail.resolve({id: 'item', title: 'Detail', images: [{id: 'second-image', original_path: 'second.png'}]});
+  await h.flush(); click('选择 Detail'); await h.flush();
+  h.nodes('button', props => [props.children].flat().includes('返回列表'))[0].onClick(); await h.flush();
+  click('画廊'); await h.flush();
+  const input = h.nodes('input')[0];
+  assert.doesNotMatch(input.placeholder, /已加载/);
+  input.onChange({target: {value: '正文匹配'}}); await h.flush();
+  old.resolve({items: [{...gallery, id: 'obsolete'}], total: 1}); await h.flush();
+  assert.deepEqual(h.state.requests.slice(1), [
+    {source: 'gallery', q: '', limit: 60, offset: 0},
+    {source: 'gallery', q: '正文匹配', limit: 60, offset: 0},
+  ]);
+  assert.deepEqual(h.nodes('img').map(img => img.src), ['/media/thumb.webp']);
+  click('选择 摘要'); await h.flush();
+  h.nodes('button', props => props.className === 'agent-primary')[0].onClick();
+  assert.deepEqual(h.state.selected, [
+    {reference: {kind: 'library', imageId: 'cover-image'}, label: 'Library card', url: '/media/cover.webp'},
+    {reference: {kind: 'library', imageId: 'second-image'}, label: 'Detail', url: '/media/second.png'},
+    {reference: {kind: 'job', jobId: 'job-65'}, label: '摘要', url: '/media/result.png'},
+  ]);
+  assert.equal(h.state.closed, 1);
+});
+
+test('Agent picker retries a failed page without losing the selection or applying a late page after close', async t => {
+  const page = pickerDeferred();
+  let attempts = 0;
+  const card = {id: 'a', label: 'A', image_id: 'img-a', preview_path: 'a.webp', result_path: null};
+  const h = pickerHarness(t, ({offset}) => {
+    if (offset === 0) return {items: [card], total: 2};
+    if (++attempts === 1) throw Error('retry page');
+    return page.promise;
+  });
+  const more = () => h.nodes('button', props => props.children === '加载更多参考')[0];
+  await h.flush();
+  h.nodes('button', props => props['aria-label'] === '选择 A')[0].onClick(); await h.flush();
+  more().onClick(); await h.flush();
+  assert.match(h.nodes('p', props => props.role === 'alert')[0].children, /retry page/);
+  assert.equal(h.nodes('button', props => props['aria-label'] === '选择 A')[0]['aria-pressed'], true);
+  more().onClick(); more().onClick(); await h.flush();
+  assert.deepEqual(h.state.requests.map(request => request.offset), [0, 1, 1]);
+  assert.equal(more().disabled, true);
+  h.nodes('button', props => props['aria-label'] === '关闭选择图片')[0].onClick();
+  page.resolve({items: [{...card, id: 'b', image_id: 'img-b', label: 'B'}], total: 2}); await h.flush();
+  assert.equal(h.state.closed, 1);
+  assert.equal(h.nodes('button', props => props['aria-label'] === '选择 B').length, 0);
+  assert.equal(h.nodes('p', props => props.role === 'alert').length, 0);
 });

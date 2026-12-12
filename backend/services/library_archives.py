@@ -11,6 +11,7 @@ import gc
 import gzip
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -29,9 +30,12 @@ from types import SimpleNamespace
 
 from backend import config, db
 from backend.services.generation_jobs import sanitize_generation_error, sanitize_generation_parameters
+from backend.services.import_drafts import (
+    IMPORT_STAGING_ROOT, MAX_IMPORT_IMAGE_BYTES, ImportDraftConflict, inspect_import_image, resolve_import_staging_path,
+)
 
 ARCHIVE_FORMAT = "image-prompt-library"
-ARCHIVE_VERSION = 1
+ARCHIVE_VERSION = 2
 MANIFEST_NAME = "manifest.json"
 LIBRARY_PREFIX = "library"
 MANIFEST_KEYS = {
@@ -240,11 +244,106 @@ def _canonical_member(name: str) -> str:
     return PurePosixPath(_canonical_relative(name, require_file_root=False)).as_posix()
 
 
-def _file_hash(path: Path) -> tuple[int, str]:
+def _import_image_path(value: Any) -> str:
+    # This exception is local to draft ownership. Formal images/results cannot
+    # point into staging and the directory is never recursively archived.
+    if not isinstance(value, str) or not value.startswith(IMPORT_STAGING_ROOT + "/"):
+        raise _error("Invalid staged import image path")
+    path = _canonical_relative(value, require_file_root=False)
+    # Older repository drafts preserved the original JPEG suffix.
+    if PurePosixPath(path).suffix.lower() not in {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif"}:
+        raise _error("Unsupported staged import image extension")
+    return path
+
+
+def _pending_import_images(conn: sqlite3.Connection) -> dict[str, str | None]:
+    if not conn.execute("PRAGMA table_info(import_drafts)").fetchone():
+        return {}
+    images: dict[str, str | None] = {}
+    folded: set[str] = set()
+    rows = conn.execute("""SELECT media FROM import_drafts WHERE status='staged'
+                           AND duplicate_of_item_id IS NULL AND accepted_item_id IS NULL""")
+    for row in rows:
+        try:
+            entries = json.loads(row[0])
+        except (TypeError, ValueError) as exc:
+            raise _error("Invalid staged import media record") from exc
+        if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+            raise _error("Invalid staged import media record")
+        for entry in entries:
+            if not entry.get("staged_path"):
+                continue  # Remote URLs and original_path are descriptive only.
+            # Version 1 retained descriptive database values only, even for
+            # unimportable drafts. Enforce path policy before any filesystem
+            # access and for every version 2 manifest entry.
+            if not isinstance(entry["staged_path"], str):
+                raise _error("Invalid staged import image path")
+            rel = entry["staged_path"].replace("\\", "/")
+            digest = entry.get("file_sha256")
+            if digest == "":
+                digest = None
+            if digest is not None:
+                if not isinstance(digest, str) or not re.fullmatch("[a-fA-F0-9]{64}", digest):
+                    raise _error("Invalid staged import image SHA-256")
+                digest = digest.lower()
+            if rel not in images:
+                key = _collision_key(rel)
+                if key in folded:
+                    raise _error("Case-colliding staged import image paths")
+                folded.add(key)
+            if images.get(rel) and digest and images[rel] != digest:
+                raise _error("Conflicting staged import image SHA-256 values")
+            images[rel] = digest or images.get(rel)
+    return images
+
+
+def _staged_source(library: Path, relative: str) -> Path | None:
+    _import_image_path(relative)
+    try:
+        source = resolve_import_staging_path(library, relative, require_file=False)
+        if source.lstat().st_size > MAX_IMPORT_IMAGE_BYTES:
+            raise _error("Staged import image exceeds the file size limit")
+        return source
+    except FileNotFoundError:
+        return None
+    except (ImportDraftConflict, OSError) as exc:
+        raise _error("Unsafe or unreadable staged import image") from exc
+
+
+def _validate_import_images(library: Path, pending: dict[str, str | None],
+                            hashes: dict[str, str], missing: list[str] | None) -> None:
+    # Version 1 never carried draft bytes. Preserve the database as it was,
+    # including its unfulfilled references, and surface the limitation.
+    unavailable = list(pending) if missing is None else missing
+    present = {path for path in hashes if path.startswith(IMPORT_STAGING_ROOT + "/")}
+    if (present.intersection(unavailable) or present.union(unavailable) != set(pending)):
+        raise _error("Backup staged import images do not match the pending draft records")
+    for rel in present:
+        if pending[rel] and hashes[rel] != pending[rel]:
+            raise _error("Database staged import image SHA-256 does not match the archived file")
+        path = _staged_source(library, rel)
+        if path is None:
+            raise _error("Missing staged import image in the archive")
+        try:
+            stream, _ = _open_regular_source(path)
+            with stream:
+                data = stream.read(MAX_IMPORT_IMAGE_BYTES + 1)
+            if len(data) > MAX_IMPORT_IMAGE_BYTES or hashlib.sha256(data).hexdigest() != hashes[rel]:
+                raise _error("Staged import image changed during verification")
+            inspect_import_image(data)
+        except (ImportDraftConflict, OSError) as exc:
+            raise _error("Could not validate staged import image content") from exc
+    if unavailable:
+        logging.getLogger(__name__).warning(
+            "Backup excludes %d missing staged import image(s). Affected drafts require re-staging before acceptance.",
+            len(unavailable))
+
+
+def _file_hash(path: Path, *, limit: int = MAX_FILE_SIZE) -> tuple[int, str]:
     digest = hashlib.sha256()
     try:
         handle, opened = _open_regular_source(path)
-        if opened.st_size > MAX_FILE_SIZE:
+        if opened.st_size > min(limit, MAX_FILE_SIZE):
             handle.close()
             raise _error(f"Library file exceeds the per-file size limit: {path}")
         with handle:
@@ -266,8 +365,8 @@ def _stage_file(source: Path, destination: Path, expected_size: int, expected_ha
         with source_handle, destination.open("xb") as output:
             for chunk in iter(lambda: source_handle.read(1024 * 1024), b""):
                 written += len(chunk)
-                if written > MAX_FILE_SIZE:
-                    raise _error(f"Library file exceeds the per-file size limit: {source}")
+                if written > min(MAX_FILE_SIZE, expected_size):
+                    raise _error(f"Library file changed during backup: {source}")
                 digest.update(chunk)
                 output.write(chunk)
             final = os.fstat(source_handle.fileno())
@@ -382,6 +481,8 @@ def _validate_schema_contract(conn: sqlite3.Connection, ledger: list[str]) -> No
         required_tables.add("gallery_title_jobs")
     if migration_count >= 18:
         required_tables.add("agent_frozen_sources")
+    if migration_count >= 20:
+        required_tables.add("generation_submissions")
     schema_objects = {
         str(row[0]): (str(row[1]), str(row[2] or ""))
         for row in conn.execute("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view')")
@@ -434,6 +535,8 @@ def _validate_schema_contract(conn: sqlite3.Connection, ledger: list[str]) -> No
         required_columns["agent_frozen_sources"] = {"source_key", "asset_id"}
     if migration_count >= 19:
         required_columns.setdefault('agent_conversations', set()).add('editing_tasks')
+    if migration_count >= 20:
+        required_columns["generation_submissions"] = {"request_id", "fingerprint", "kind", "resource_id", "created_at"}
     for table, expected in required_columns.items():
         actual = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
         missing_columns = sorted(expected - actual)
@@ -441,7 +544,8 @@ def _validate_schema_contract(conn: sqlite3.Connection, ledger: list[str]) -> No
             raise _error(f"Library database schema is missing required column: {table}.{missing_columns[0]}")
 
 
-def _validate_database(path: Path, *, library: Path | None = None) -> list[str]:
+def _validate_database(path: Path, *, library: Path | None = None,
+                       hashes: dict[str, str] | None = None) -> tuple[list[str], dict[str, str | None]]:
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(path)
@@ -456,9 +560,9 @@ def _validate_database(path: Path, *, library: Path | None = None) -> list[str]:
         _validate_schema_contract(conn, ledger)
         _validate_no_stored_credentials(conn)
         if library is not None:
-            _validate_referenced_paths(conn, library)
+            _validate_referenced_paths(conn, library, hashes)
             _validate_result_recovery_records(conn, library)
-        return ledger
+        return ledger, _pending_import_images(conn)
     except LibraryArchiveError:
         raise
     except sqlite3.Error as exc:
@@ -508,8 +612,18 @@ def _validate_result_recovery_records(conn: sqlite3.Connection, library: Path) -
         conn.row_factory = previous_factory
 
 
+def _submission_digests(value: Any) -> bool:
+    return (isinstance(value, (tuple, list)) and len(value) == 2
+            and all(isinstance(part, str) and re.fullmatch(r"[0-9a-f]{64}", part) for part in value))
+
+
 def _validate_no_stored_credentials(conn: sqlite3.Connection) -> None:
     """Reject archives that would copy credential-shaped legacy JSON."""
+
+    if conn.execute("PRAGMA table_info(generation_submissions)").fetchone():
+        for request_id, fingerprint in conn.execute("SELECT request_id, fingerprint FROM generation_submissions"):
+            if not _submission_digests((request_id, fingerprint)):
+                raise _error("Library database contains a non-digest generation submission identifier")
 
     for table, column in (
         ("generation_jobs", "parameters"),
@@ -531,16 +645,21 @@ def _validate_no_stored_credentials(conn: sqlite3.Connection) -> None:
                 inspected_payload = dict(payload)
                 claim = inspected_payload.get("_generation_accept_claim")
                 if isinstance(claim, dict):
+                    # The only permitted optional field is the hashed
+                    # action ID and recipe fingerprint of an interrupted save.
                     valid_internal_claim = (
-                        set(claim) == {"token", "mode"}
+                        (set(claim) == {"token", "mode"} or (
+                            set(claim) == {"token", "mode", "submission"}
+                            and _submission_digests(claim["submission"])
+                        ))
                         and isinstance(claim.get("token"), str)
                         and _INTERNAL_ACCEPT_CLAIM_TOKEN_RE.fullmatch(claim["token"]) is not None
-                        and claim.get("mode") in {"existing_item", "new_item"}
+                        and claim.get("mode") in ("existing_item", "new_item")
                     )
                     if not valid_internal_claim:
                         raise _error(
                             "Library database contains an invalid internal generation acceptance claim; "
-                            "remove the affected generation record before creating a backup"
+                            "preserve the original library and inspect the interrupted save"
                         )
                     inspected_payload["_generation_accept_claim"] = {"mode": claim["mode"]}
             if sanitize_generation_parameters(inspected_payload) != inspected_payload:
@@ -560,8 +679,13 @@ def _validate_no_stored_credentials(conn: sqlite3.Connection) -> None:
                 )
 
 
-def _validate_referenced_paths(conn: sqlite3.Connection, library: Path) -> None:
-    def validate(value: Any, label: str, *, required: bool = False) -> None:
+def _validate_referenced_paths(conn: sqlite3.Connection, library: Path, hashes: dict[str, str] | None) -> None:
+    """Check database ownership against the already hashed archive payload.
+
+    A legacy file without a registered digest still needs a safe path. A source
+    link can outlive its original, whereas a frozen execution copy must survive.
+    """
+    def validate(value: Any, label: str, *, required: bool = False, digest=None) -> None:
         if value is None or value == "":
             if required:
                 raise _error(f"Database {label} must reference a library file")
@@ -572,25 +696,79 @@ def _validate_referenced_paths(conn: sqlite3.Connection, library: Path) -> None:
         if rel == "db.sqlite":
             raise _error(f"Database {label} points at db.sqlite instead of library media")
         target = library / Path(*PurePosixPath(rel).parts)
-        if not _within(target, library) or not target.is_file() or _is_reparse_or_link(target):
+        if ((hashes is not None and rel not in hashes) or not _within(target, library)
+                or not target.is_file() or _is_reparse_or_link(target)):
             raise _error(f"Database {label} references a missing or unsafe library file: {value}")
+        if digest is not None and digest != "":
+            actual = hashes.get(rel) if hashes is not None else _file_hash(target)[1]
+            if not isinstance(digest, str) or actual != digest.lower():
+                raise _error(f"Database {label} SHA-256 does not match the archived file: {value}")
+
+    def frozen_path(value: Any) -> Any:
+        # Old database entries kept the caller's OS separators and dot
+        # segments. PurePosixPath preserves ".." and absolute roots for
+        # rejection below. Archive member spelling remains strict.
+        if isinstance(value, str):
+            return PurePosixPath(value.replace("\\", "/")).as_posix()
+        return value
+
+    def frozen_reference(path: Any, digest: Any) -> None:
+        path = frozen_path(path)
+        if (not isinstance(path, str) or not path.startswith("generation-references/")
+                or len(PurePosixPath(path).parts) < 3):
+            raise _error("Invalid frozen generation reference path")
+        # Inline copies carry a full digest. A short suffix on an older clone
+        # cannot establish identity, but the copy still has to be present.
+        match = re.fullmatch(r"input-\d+-([0-9a-f]{64})\.\w+", PurePosixPath(path).name)
+        if match:
+            if digest is not None and digest != match[1]:
+                raise _error("Conflicting SHA-256 records for a frozen input image")
+            digest = match[1]
+        validate(path, "generation_jobs.frozen_reference", required=True, digest=digest)
+
+    def records(value: Any) -> Iterator[dict]:
+        # Older manual uploads also used these fields for labels or counts.
+        if isinstance(value, list):
+            yield from (entry for entry in value if isinstance(entry, dict))
+
+    def frozen_inputs(parameters: dict, metadata: dict) -> None:
+        # Do not validate source_result_path / source_original_path. They record
+        # lineage, not a dependency on keeping a discarded original around.
+        for spec in records(parameters.get("input_images")):
+            path = spec.get("result_path")
+            if "frozen_sha256" in spec or (isinstance(path, str) and frozen_path(path).startswith("generation-references/")):
+                frozen_reference(path, spec.get("frozen_sha256"))
+        copies = metadata.get("reference_image_copies")
+        retry = metadata.get("agentRetry")
+        retry = retry if isinstance(retry, dict) else {}
+        agent = metadata.get("agent")
+        native = agent.get("nativeReferenceSnapshot") if isinstance(agent, dict) else None
+        native = native if isinstance(native, dict) else {}
+        for entries, key in ((copies, "copied_path"), (retry.get("referenceHashes"), "path"),
+                             (native.get("references"), "path"), ([retry.get("maskReference")], "path")):
+            for entry in records(entries):
+                if key in entry or "sha256" in entry:
+                    frozen_reference(entry.get(key), entry.get("sha256"))
 
     try:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(images)")}
         if columns:
             selected = [name for name in ("original_path", "thumb_path", "preview_path") if name in columns]
-            for row in conn.execute(f"SELECT {','.join(selected)} FROM images"):
+            digest = "file_sha256" if "file_sha256" in columns else "NULL"
+            for row in conn.execute(f"SELECT {','.join(selected)}, {digest} FROM images"):
                 for name, value in zip(selected, row):
-                    validate(value, f"images.{name}", required=name == "original_path")
+                    original = name == "original_path"
+                    validate(value, f"images.{name}", required=original, digest=row[-1] if original else None)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(generation_jobs)")}
         if "result_path" in columns:
-            for row in conn.execute("SELECT result_path FROM generation_jobs"):
-                validate(row[0], "generation_jobs.result_path")
+            for row in conn.execute("SELECT result_path,result_sha256,parameters,metadata FROM generation_jobs"):
+                validate(row[0], "generation_jobs.result_path", digest=row[1])
+                frozen_inputs(json.loads(row[2] or "{}"), json.loads(row[3] or "{}"))
         columns = {row[1] for row in conn.execute("PRAGMA table_info(agent_assets)")}
         if "path" in columns:
-            for row in conn.execute("SELECT path FROM agent_assets"):
-                validate(row[0], "agent_assets.path", required=True)
-    except sqlite3.Error as exc:
+            for row in conn.execute("SELECT path,sha256 FROM agent_assets"):
+                validate(row[0], "agent_assets.path", required=True, digest=row[1])
+    except (sqlite3.Error, TypeError, AttributeError, json.JSONDecodeError) as exc:
         raise _error("Could not validate database library references") from exc
 
 
@@ -818,7 +996,21 @@ def backup_library(
             raise _error(f"Archive output already exists; choose a new path: {output}")
         output.parent.mkdir(parents=True, exist_ok=True)
         entries = _iter_payload_files(library)
+        hashes = {relative: digest for relative, _, _, digest in entries}
+        _, pending = _validate_database(library / "db.sqlite", library=library, hashes=hashes)
+        missing = []
+        for relative in sorted(pending):
+            source = _staged_source(library, relative)
+            if source is None:
+                missing.append(relative)
+                continue
+            size, digest = _file_hash(source, limit=MAX_IMPORT_IMAGE_BYTES)
+            hashes[relative] = digest
+            entries.append((relative, source, size, digest))
+        entries.sort(key=lambda entry: entry[0])
         total_payload = sum(size for _, _, size, _ in entries)
+        if total_payload > MAX_TOTAL_UNCOMPRESSED_SIZE or len(entries) + 1 > MAX_MEMBER_COUNT:
+            raise _error("Library payload exceeds the archive size or member-count limit")
         try:
             same_device = os.stat(library.parent).st_dev == os.stat(output.parent).st_dev
         except OSError as exc:
@@ -831,7 +1023,6 @@ def backup_library(
         )
         if not same_device:
             _require_free_space(output.parent, total_payload + cushion, operation="backup output")
-        ledger = _validate_database(library / "db.sqlite", library=library)
         # Stage the DB snapshot and media files in a sibling temporary directory
         # so the tar stream is internally consistent and never enters library/.
         with tempfile.TemporaryDirectory(prefix=f".{library.name}.archive-", dir=str(library.parent)) as temp_name:
@@ -844,12 +1035,18 @@ def backup_library(
                     _snapshot_database(source, staged)
                     size, digest = _file_hash(staged)
                 else:
+                    if relative in pending and _staged_source(library, relative) != source:
+                        raise _error("Staged import image changed during backup")
                     _stage_file(source, staged, size, digest)
                 staged_entries.append((relative, staged, size, digest))
-            ledger = _validate_database(stage / "db.sqlite", library=stage)
+            ledger, snapshot_pending = _validate_database(stage / "db.sqlite", library=stage, hashes=hashes)
+            if snapshot_pending != pending or any(_staged_source(library, path) is not None for path in missing):
+                raise _error("Pending imports changed during backup")
+            _validate_import_images(stage, snapshot_pending, hashes, missing)
             manifest = {
                 "format": ARCHIVE_FORMAT,
-                "format_version": ARCHIVE_VERSION,
+                "format_version": ARCHIVE_VERSION if pending else 1,
+                **({"missing_import_images": missing} if pending else {}),
                 "app_version": config.APP_VERSION,
                 "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "required_storage_roots": list(REQUIRED_STORAGE_ROOTS),
@@ -962,13 +1159,18 @@ def _parse_manifest(manifest_data: bytes, members: dict[str, tarfile.TarInfo]) -
         raise _error("Backup manifest is not valid UTF-8 JSON") from exc
     if not isinstance(manifest, dict):
         raise _error("Backup manifest must be a JSON object")
-    if set(manifest) != MANIFEST_KEYS:
-        raise _error("Backup manifest has an invalid top-level schema")
     if manifest.get("format") != ARCHIVE_FORMAT:
         raise _error("Backup manifest has an unsupported format identity")
     version = manifest.get("format_version")
-    if not isinstance(version, int) or isinstance(version, bool) or version != ARCHIVE_VERSION:
+    if type(version) is not int or version not in (1, ARCHIVE_VERSION):
         raise _error(f"Backup manifest version is unsupported: {version!r}")
+    expected_keys = MANIFEST_KEYS if version == 1 else MANIFEST_KEYS | {"missing_import_images"}
+    if set(manifest) != expected_keys:
+        raise _error("Backup manifest has an invalid top-level schema")
+    if version == ARCHIVE_VERSION:
+        missing = manifest["missing_import_images"]
+        if not isinstance(missing, list) or missing != sorted({_import_image_path(path) for path in missing}):
+            raise _error("Backup manifest has an invalid missing import image list")
     if not isinstance(manifest.get("app_version"), str) or not manifest["app_version"].strip():
         raise _error("Backup manifest app_version is invalid")
     if not isinstance(manifest.get("created_at"), str) or not manifest["created_at"].strip():
@@ -995,14 +1197,17 @@ def _parse_manifest(manifest_data: bytes, members: dict[str, tarfile.TarInfo]) -
         path = item["path"]
         if not isinstance(path, str) or not path.startswith(f"{LIBRARY_PREFIX}/"):
             raise _error("Backup manifest file path is outside library/")
-        relative = _canonical_relative(path.removeprefix(f"{LIBRARY_PREFIX}/"))
+        relative = path.removeprefix(f"{LIBRARY_PREFIX}/")
+        staged = version == ARCHIVE_VERSION and relative.startswith(IMPORT_STAGING_ROOT + "/")
+        relative = _import_image_path(relative) if staged else _canonical_relative(relative)
         canonical = f"{LIBRARY_PREFIX}/{relative}"
         if _collision_key(canonical) in folded:
             raise _error(f"Backup manifest contains duplicate/case-colliding path: {path}")
         folded.add(_collision_key(canonical))
         size = item["size"]
         digest = item["sha256"]
-        if not isinstance(size, int) or isinstance(size, bool) or size < 0 or size > MAX_FILE_SIZE:
+        limit = min(MAX_IMPORT_IMAGE_BYTES, MAX_FILE_SIZE) if staged else MAX_FILE_SIZE
+        if type(size) is not int or size < 0 or size > limit:
             raise _error(f"Backup manifest has an invalid file size: {path}")
         if not isinstance(digest, str) or len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
             raise _error(f"Backup manifest has an invalid SHA256: {path}")
@@ -1096,12 +1301,18 @@ def _extract_and_validate(archive: Path, stage_library: Path) -> dict[str, Any]:
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
             _assert_directory(root, label=f"Staged storage root {root_name}")
         _assert_active_library(stage_library)
-        ledger = _validate_database(stage_library / "db.sqlite", library=stage_library)
+        hashes = _manifest_hashes(manifest)
+        ledger, pending = _validate_database(stage_library / "db.sqlite", library=stage_library, hashes=hashes)
+        _validate_import_images(stage_library, pending, hashes, manifest.get("missing_import_images"))
         if ledger != manifest["migrations"]:
             raise _error("Backup manifest migration ledger does not match the staged database")
         return manifest
     except Exception:
         raise
+
+
+def _manifest_hashes(manifest: dict) -> dict[str, str]:
+    return {entry["path"].removeprefix(f"{LIBRARY_PREFIX}/"): entry["sha256"] for entry in manifest["files"]}
 
 
 def _verify_to_temp(archive: Path, temp_parent: Path) -> tuple[dict[str, Any], Path]:
@@ -1120,6 +1331,55 @@ def verify_backup(archive_path: Path | str, library_path: Path | str | None = No
     with tempfile.TemporaryDirectory(prefix=".library-archive-verify-") as temp_name:
         manifest, _ = _verify_to_temp(archive, Path(temp_name))
     return manifest
+
+
+def _hold_restored_work(library: Path) -> None:
+    """A historical queue cannot prove that work has not run since the backup.
+
+    Only the unpublished restore copy changes. In particular, leave receipts,
+    job identities, and local recovery sources intact. Normal startup recovers
+    validated local results before dispatch and never replays these holds.
+    """
+    from backend.repositories import now
+    from backend.services.agent_repository import ACTIVE_STATES, AgentRepository
+
+    message = "历史备份中的任务未重发，请核对备份后原请求是否已完成。"
+    timestamp = now()
+    organizers = ("capture_organizer_jobs", "gallery_title_jobs")
+    pending = "status IN ('pending','running')"
+    automated = "provider!='manual_upload' AND status IN ('queued','running')"
+    active = tuple(sorted(ACTIVE_STATES))
+    active_requests = f"state IN ({','.join('?' for _ in active)})"
+    try:
+        agent = AgentRepository(library)
+        with db.connect(library) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for table in organizers:
+                conn.execute(f"UPDATE {table} SET status='uncertain', category='interrupted', completed_at=? "
+                             f"WHERE {pending}", (timestamp,))
+            # Unknown historical provider IDs may be automated by a later
+            # release. Only a purely local manual upload may remain queued.
+            conn.execute(f"""
+                UPDATE generation_jobs SET status='failed', error=?, completed_at=?, updated_at=?,
+                   metadata=json_set(metadata,
+                       '$.restored_outcome_unknown',json('true'),
+                       '$.error_diagnostics',json_object('category','incomplete_stream'),
+                       '$.failure',json_object('kind','unknown','outcomeUnknown',json('true'),'message',?))
+                WHERE {automated}
+                """, (message, timestamp, timestamp, message))
+            rows = conn.execute(f"SELECT * FROM agent_requests WHERE {active_requests}", active).fetchall()
+            for row in rows:
+                agent._update_request(conn, row, state="unknown", outcome="unknown",
+                                      error={"code": "upstream_outcome_unknown", "message": message})
+            # A trigger can silently ignore an UPDATE. Require the actual
+            # no-dispatch invariant before publishing the staged database.
+            if (conn.execute(f"SELECT 1 FROM generation_jobs WHERE {automated} LIMIT 1").fetchone()
+                    or conn.execute(f"SELECT 1 FROM agent_requests WHERE {active_requests} LIMIT 1", active).fetchone()
+                    or any(conn.execute(f"SELECT 1 FROM {table} WHERE {pending} LIMIT 1").fetchone()
+                           for table in organizers)):
+                raise _error("Could not secure outstanding work in the staged restore")
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
+        raise _error("Could not secure outstanding work in the staged restore") from exc
 
 
 def restore_library(
@@ -1147,6 +1407,7 @@ def restore_library(
         with tempfile.TemporaryDirectory(prefix=f".{library.name}.restore-", dir=str(library.parent)) as temp_name:
             manifest, stage_library = _verify_to_temp(archive, Path(temp_name))
             ledger = manifest["migrations"]
+            hashes = _manifest_hashes(manifest)
             if len(ledger) < len(db.MIGRATIONS):
                 try:
                     db.init_db(stage_library)
@@ -1154,10 +1415,11 @@ def restore_library(
                     raise _error("Could not upgrade the restored database using known migrations") from exc
                 for root_name in REQUIRED_STORAGE_ROOTS:
                     (stage_library / root_name).mkdir(parents=True, exist_ok=True)
-                upgraded_ledger = _validate_database(stage_library / "db.sqlite", library=stage_library)
+                upgraded_ledger, _ = _validate_database(stage_library / "db.sqlite", library=stage_library, hashes=hashes)
                 if upgraded_ledger != db.MIGRATIONS:
                     raise _error("Restored database did not reach the current known migration ledger")
-            final_ledger = _validate_database(stage_library / "db.sqlite", library=stage_library)
+            _hold_restored_work(stage_library)
+            final_ledger, _ = _validate_database(stage_library / "db.sqlite", library=stage_library, hashes=hashes)
             if final_ledger != db.MIGRATIONS:
                 raise _error("Restored database migration ledger is not current")
             if _assert_active_library(library, must_exist=False) != active_exists:

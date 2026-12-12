@@ -1146,10 +1146,12 @@ test('multi-image Library management and grouped batch save reuse existing modal
     readFile(`${ROOT}/frontend/src/utils/i18n.ts`, 'utf8'),
   ]);
 
-  assert.match(client, /updateImages: \(id: string, images: ItemImageUpdate\[\]\)/);
+  assert.match(client, /updateImages: async \(id: string, edit: ItemImageEdit\)/);
   assert.match(client, /acceptGenerationJobIntoItem: \(id: string, itemId: string\)/);
   assert.match(editor, /className="item-image-manager"/);
-  assert.match(editor, /await api\.updateImages\(saved\.id/);
+  assert.match(editor, /await api\.updateImages\(currentItem\.id/);
+  assert.match(editor, /expected_images: currentItem\.images\.map\(imageEntry\)/);
+  assert.match(editor, /removed_ids: currentItem\.images\.filter/);
   assert.match(editor, /makePrimaryImage\(image\.id\)/);
   assert.match(editor, /updateImageRole\(image\.id/);
   assert.match(editor, /removeImage\(image\.id\)/);
@@ -1390,11 +1392,12 @@ test('Explore/detail CSS keeps responsive grids, token controls, CJK hierarchy, 
 test('compatible image providers retain the existing batch count menu and queue-set submission', async () => {
   const generation = await readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8');
   const countTrigger = generation.slice(generation.indexOf('ref={generationCountTriggerRef}'), generation.indexOf('><ChevronDown size={17}', generation.indexOf('ref={generationCountTriggerRef}')));
-  assert.match(countTrigger, /disabled=\{busy \|\| recipeBlocked \|\| Boolean\(compatibleError\) \|\| !selectedProviderCanGenerateDraft \|\| !promptText\.trim\(\) \|\| hasMissingTemplateValues\}/);
+  assert.match(countTrigger, /disabled=\{busy \|\| !!pendingSubmission \|\| recipeBlocked \|\| Boolean\(compatibleError\) \|\| !selectedProviderCanGenerateDraft \|\| !promptText\.trim\(\) \|\| hasMissingTemplateValues\}/);
   assert.doesNotMatch(countTrigger, /openai_compatible/);
   assert.match(generation, /GENERATION_SET_OPTIONS: Exclude<GenerationSetCount, 1>\[\] = \[3, 5, 10\]/);
   assert.match(generation, /onClick=\{\(\) => createJob\(count\)\}/);
-  assert.match(generation, /api\.createGenerationSet\(\{ job: jobPayload, count \}\)/);
+  assert.match(generation, /api\.createGenerationJob\(jobPayload, 'panel'\)/);
+  assert.match(generation, /api\.createGenerationSet\(\{ job: jobPayload, count \}, 'panel'\)/);
   assert.doesNotMatch(generation, /provider === 'openai_compatible'[^\n]*count !== 1/);
 });
 

@@ -134,7 +134,7 @@ def test_failed_new_acceptance_physically_rolls_back_incomplete_item(tmp_path, m
     repo.stage_result(job.id, image_bytes(), "image.png")
     def fail_add(*args, **kwargs):
         raise OSError("injected image record failure")
-    monkeypatch.setattr(repo.items, "add_image", fail_add)
+    monkeypatch.setattr(repo.items, "add_image_in_transaction", fail_add)
     with pytest.raises(OSError, match="injected"):
         repo.accept_result_as_new_item(job.id)
     with db.connect(library) as conn:

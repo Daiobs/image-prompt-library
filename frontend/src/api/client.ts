@@ -1,11 +1,20 @@
 import type { ConnectionDiscoveryDraft, ConnectionModelDiscovery } from '../types';
-import type { TitleSuggestionProvider, OpenAICompatibleConfig, OpenAICompatibleProfiles, AppConfig, AppUpdateRequest, AppUpdateResult, AppUpdateStatus, CleanupApplyRequest, CleanupApplyResult, CleanupPreview, ClusterRecord, CodexNativeAuthPollRequest, CodexNativeAuthPollResponse, CodexNativeAuthStart, GenerationJobAcceptAsNewItemPayload, GenerationJobAcceptResult, GenerationJobCreate, GenerationJobList, GenerationJobRecord, GenerationJobRetryResult, GenerationJobSetCreate, GenerationJobSetRecord, GenerationProviderStatus, GrokOAuthPollRequest, ItemBatchRequest, ItemBatchResult, ItemCreate, ItemDetail, ItemImageUpdate, ItemList, ItemSortMode, ItemSummary, ProviderDeviceAuthStart, TagRecord, TitleSuggestionRequest, TitleSuggestionResponse, UploadImageRole } from '../types';
+import type { TitleSuggestionProvider, OpenAICompatibleConfig, OpenAICompatibleProfiles, AppConfig, AppUpdateRequest, AppUpdateResult, AppUpdateStatus, CleanupApplyRequest, CleanupApplyResult, CleanupPreview, ClusterRecord, CodexNativeAuthPollRequest, CodexNativeAuthPollResponse, CodexNativeAuthStart, GenerationJobAcceptAsNewItemPayload, GenerationJobAcceptResult, GenerationJobCreate, GenerationJobList, GenerationJobRecord, GenerationJobRetryResult, GenerationJobSetCreate, GenerationJobSetRecord, GenerationProviderStatus, GrokOAuthPollRequest, ItemBatchRequest, ItemBatchResult, ItemCreate, ItemDetail, ItemImageEdit, ItemList, ItemSortMode, ItemSummary, ProviderDeviceAuthStart, TagRecord, TitleSuggestionRequest, TitleSuggestionResponse, UploadImageRole } from '../types';
 import type { ImageRecord, ItemUpdate, ModelCatalog, OpenAICompatibleProfileSave } from '../types';
 import { readJson } from './readJson';
+import type { MetadataReadOptions } from './readJson';
+import { submitGenerationAction, readSubmission, releasePending, pendingGeneration, type GenerationComposer, type PendingSubmission } from './generationSubmission';
 import { DEFAULT_ITEM_SORT } from '../utils/searchSort';
 import { captureFormData, type CaptureLanguageResult, type CaptureRequest } from '../utils/quickCapture';
 
 const API = '';
+export type GalleryVersion = {id: string; parent_id: string | null; status: string};
+export type ReferenceSource = 'library' | 'gallery';
+export type ReferenceImage = {
+  id: string; label: string; image_id: string | null; preview_path: string; result_path: string | null;
+};
+type ReferenceQuery = { source: ReferenceSource; q: string; limit: number; offset: number };
+type ReferencePage = { items: ReferenceImage[]; total: number; limit: number; offset: number };
 const isDemoMode = import.meta.env.VITE_DEMO_MODE === 'true';
 const DEMO_DATA_BASE = `${import.meta.env.BASE_URL || '/'}demo-data`.replace(/\/+/g, '/');
 
@@ -29,7 +38,7 @@ function demoUrl(path: string) {
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
   const r = await fetch(API + url, { headers: init?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' }, ...init });
-  if (!r.ok) throw new Error(await responseError(r));
+  if (!r.ok) throw Object.assign(new Error(await responseError(r)), {status:r.status});
   return r.json();
 }
 
@@ -110,6 +119,17 @@ async function demoItemList(params: Record<string, string | number | boolean | u
   return { items: filtered.sort(demoItemSort(sort)).slice(offset, offset + limit), total: filtered.length, limit, offset };
 }
 
+async function demoReferenceImages({source, q, limit, offset}: ReferenceQuery): Promise<ReferencePage> {
+  if (source === 'gallery') return {items: [], total: 0, limit, offset};
+  const page = await demoItemList({q: q + ' has:image', sort: 'updated_desc', limit, offset});
+  const items = page.items.map(item => {
+    const image = item.first_image!;
+    return {id: item.id, label: item.title, image_id: image.id, result_path: null,
+      preview_path: image.thumb_path || image.preview_path || image.original_path};
+  });
+  return {...page, items};
+}
+
 async function demoItem(id: string): Promise<ItemDetail> {
   const allItems = await demoItems();
   const item = allItems.find(candidate => candidate.id === id);
@@ -184,6 +204,7 @@ export const api = isDemoMode ? {
   cleanupPreview: () => Promise.resolve<CleanupPreview>({ broken_image_records: [], unreferenced_files: [], total_bytes: 0, preview_token: 'demo' }),
   applyCleanup: (_payload: CleanupApplyRequest) => demoReadOnly(),
   items: demoItemList,
+  referenceImages: demoReferenceImages,
   item: demoItem,
   createItem: (_payload: ItemCreate) => demoReadOnly(),
   capture: (_payload: CaptureRequest) => demoReadOnly(),
@@ -195,7 +216,7 @@ export const api = isDemoMode ? {
   batchItems: (_payload: ItemBatchRequest) => demoReadOnly(),
   favorite: (_id: string) => demoReadOnly(),
   uploadImage: (_id: string, _file: File, _role: UploadImageRole = 'result_image') => demoReadOnly(),
-  updateImages: (_id: string, _images: ItemImageUpdate[]) => demoReadOnly(),
+  updateImages: (_id: string, _edit: ItemImageEdit) => demoReadOnly(),
   generationProviders: () => Promise.resolve<GenerationProviderStatus[]>([
     {
       provider: 'manual_upload',
@@ -273,8 +294,12 @@ export const api = isDemoMode ? {
   }),
   generationJobForImage: (_id: string) => demoReadOnly(),
   generationJob: (_id: string) => demoReadOnly(),
-  createGenerationJob: (_payload: GenerationJobCreate) => demoReadOnly(),
-  createGenerationSet: (_payload: GenerationJobSetCreate) => demoReadOnly(),
+  generationVersions: (_id: string) => demoReadOnly(),
+  createGenerationJob: (_payload: GenerationJobCreate, _composer?: GenerationComposer, _draftId?: string) => demoReadOnly(),
+  pendingGeneration: (_composer: GenerationComposer, _draftId?: string) => undefined,
+  checkSubmission: (_action: PendingSubmission) => demoReadOnly(),
+  releaseSubmission: (_action: PendingSubmission) => {},
+  createGenerationSet: (_payload: GenerationJobSetCreate, _composer?: GenerationComposer, _draftId?: string) => demoReadOnly(),
   generationSet: (_id: string) => demoReadOnly(),
   cancelRemainingGenerationSet: (_id: string) => demoReadOnly(),
   runGenerationJob: (_id: string) => demoReadOnly(),
@@ -300,6 +325,10 @@ export const api = isDemoMode ? {
   applyCleanup: (payload: CleanupApplyRequest) => json<CleanupApplyResult>('/api/cleanup/apply', { method: 'POST', body: JSON.stringify(payload) }),
   items: (params: Record<string, string | number | boolean | undefined>) => { const qs = new URLSearchParams(); Object.entries(params).forEach(([k,v]) => { if (v !== undefined && v !== '') qs.set(k, String(v)); }); return json<ItemList>(`/api/items?${qs}`); },
   item: (id: string) => json<ItemDetail>(`/api/items/${id}`),
+  referenceImages: ({source, q, limit, offset}: ReferenceQuery) => {
+    const params = new URLSearchParams({source, q, limit: String(limit), offset: String(offset)});
+    return readJson<ReferencePage>(`/api/reference-images?${params}`, undefined, {fresh: true});
+  },
   createItem: (payload: ItemCreate) => json<ItemDetail>('/api/items', { method: 'POST', body: JSON.stringify(payload) }),
   capture: createCaptureRequest,
   detectCaptureLanguage: (text: string, signal?: AbortSignal) => json<CaptureLanguageResult>('/api/captures/detect-language', { method: 'POST', body: JSON.stringify({ text }), signal }),
@@ -310,7 +339,14 @@ export const api = isDemoMode ? {
   batchItems: (payload: ItemBatchRequest) => json<ItemBatchResult>('/api/items/batch', { method: 'POST', body: JSON.stringify(payload) }),
   favorite: (id: string) => json<ItemDetail>(`/api/items/${id}/favorite`, { method: 'POST' }),
   uploadImage: (id: string, file: File, role: UploadImageRole = 'result_image') => { const fd = new FormData(); fd.set('file', file); fd.set('role', role); return json<ImageRecord>(`/api/items/${id}/images`, { method: 'POST', body: fd }); },
-  updateImages: (id: string, images: ItemImageUpdate[]) => json<ItemDetail>(`/api/items/${id}/images`, { method: 'PUT', body: JSON.stringify({ images }) }),
+  updateImages: async (id: string, edit: ItemImageEdit): Promise<ItemDetail> => {
+    const response = await fetch(`${API}/api/items/${id}/images`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(edit),
+    });
+    if (response.status === 409) throw new Error('item_images_changed');
+    if (!response.ok) throw new Error(await responseError(response));
+    return response.json();
+  },
   generationProviders: () => readJson<GenerationProviderStatus[]>('/api/generation-providers'),
   openAICompatibleProfiles: () => readJson<OpenAICompatibleProfiles>('/api/generation-providers/openai-compatible/profiles'),
   openAICompatibleModels: (id: string) => readJson<ModelCatalog>(`/api/generation-providers/openai-compatible/profiles/${encodeURIComponent(id)}/models`),
@@ -329,16 +365,20 @@ export const api = isDemoMode ? {
   suggestTitle: suggestTitleRequest,
   generationJobs: (params: Record<string, string | number | boolean | undefined> = {}, options?: { fresh?: boolean }) => { const qs = new URLSearchParams(); Object.entries(params).forEach(([k,v]) => { if (v !== undefined && v !== '') qs.set(k, String(v)); }); return readJson<GenerationJobList>(`/api/generation-jobs?${qs}`, undefined, options); },
   generationJobForImage: (id: string) => json<GenerationJobRecord>(`/api/generation-jobs/for-image/${encodeURIComponent(id)}`),
-  generationJob: (id: string) => readJson<GenerationJobRecord>(`/api/generation-jobs/${id}`),
-  createGenerationJob: (payload: GenerationJobCreate) => json<GenerationJobRecord>('/api/generation-jobs', { method: 'POST', body: JSON.stringify(payload) }),
-  createGenerationSet: (payload: GenerationJobSetCreate) => json<GenerationJobSetRecord>('/api/generation-jobs/sets', { method: 'POST', body: JSON.stringify(payload) }),
+  generationJob: (id: string, options?: MetadataReadOptions) => readJson<GenerationJobRecord>(`/api/generation-jobs/${id}`, undefined, options),
+  generationVersions: (id: string) => readJson<GalleryVersion[]>(`/api/generation-jobs/${encodeURIComponent(id)}/versions`),
+  createGenerationJob: (payload: GenerationJobCreate, composer?: GenerationComposer, draftId?: string) => submitGenerationAction<GenerationJobRecord>('/api/generation-jobs', payload, responseError, composer && { composer, draftId }),
+  createGenerationSet: (payload: GenerationJobSetCreate, composer?: GenerationComposer, draftId?: string) => submitGenerationAction<GenerationJobSetRecord>('/api/generation-jobs/sets', payload, responseError, { composer, draftId, setCount: payload.count }),
+  pendingGeneration,
+  checkSubmission: (action: PendingSubmission) => readSubmission<GenerationJobRecord | GenerationJobSetRecord>(action),
+  releaseSubmission: (action: PendingSubmission) => releasePending(action),
   generationSet: (id: string, options?: { fresh?: boolean }) => readJson<GenerationJobSetRecord>(`/api/generation-jobs/sets/${id}`, undefined, options),
   cancelRemainingGenerationSet: (id: string) => json<GenerationJobSetRecord>(`/api/generation-jobs/sets/${id}/cancel-remaining`, { method: 'POST' }),
   runGenerationJob: (id: string) => json<GenerationJobRecord>(`/api/generation-jobs/${id}/run`, { method: 'POST' }),
   uploadGenerationResult: (id: string, file: File) => { const fd = new FormData(); fd.set('file', file); return json<GenerationJobRecord>(`/api/generation-jobs/${id}/result`, { method: 'POST', body: fd }); },
-  acceptGenerationJob: (id: string) => json<GenerationJobAcceptResult>(`/api/generation-jobs/${id}/accept`, { method: 'POST' }),
-  acceptGenerationJobIntoItem: (id: string, itemId: string) => json<GenerationJobAcceptResult>(`/api/generation-jobs/${id}/accept-into-item`, { method: 'POST', body: JSON.stringify({ item_id: itemId }) }),
-  acceptGenerationJobAsNewItem: (id: string, payload: GenerationJobAcceptAsNewItemPayload = {}) => json<GenerationJobAcceptResult>(`/api/generation-jobs/${id}/accept-as-new-item`, { method: 'POST', body: JSON.stringify(payload) }),
+  acceptGenerationJob: (id: string) => submitGenerationAction<GenerationJobAcceptResult>(`/api/generation-jobs/${id}/accept`, undefined, responseError, {jobId:id}),
+  acceptGenerationJobIntoItem: (id: string, itemId: string) => submitGenerationAction<GenerationJobAcceptResult>(`/api/generation-jobs/${id}/accept-into-item`, {item_id:itemId}, responseError, {jobId:id, itemId}),
+  acceptGenerationJobAsNewItem: (id: string, payload: GenerationJobAcceptAsNewItemPayload = {}) => submitGenerationAction<GenerationJobAcceptResult>(`/api/generation-jobs/${id}/accept-as-new-item`, payload, responseError, {jobId:id}),
   galleryTitleStatus: (itemId: string) => json<{status: string; category: string}>(`/api/items/${encodeURIComponent(itemId)}/gallery-title-status`),
   cancelGenerationJob: (id: string) => json<GenerationJobRecord>(`/api/generation-jobs/${id}/cancel`, { method: 'POST' }),
   retryGenerationJob: (id: string) => json<GenerationJobRecord>(`/api/generation-jobs/${id}/retry`, { method: 'POST' }),
