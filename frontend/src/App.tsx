@@ -504,7 +504,7 @@ export default function App() {
         <strong>{t('onlineReadOnlyDemo')}</strong>
         <span>{t('runLocallyForPrivateLibrary')}</span>
         <span>{t('localInstallHighlights')}</span>
-        <a href="https://github.com/EddieTYP/image-prompt-library" target="_blank" rel="noreferrer">{t('viewOnGitHub')}</a>
+        <a href="https://github.com/Daiobs/image-prompt-library" target="_blank" rel="noreferrer">{t('viewOnGitHub')}</a>
       </div>
     )}
     {/* Static-test compatibility marker: <main className="app-main"> */}

@@ -635,7 +635,7 @@ export default function ConfigPanel({
             </div>
             <div role="tabpanel" id="settings-panel-about" aria-labelledby="settings-tab-about" hidden={activeSection !== 'about'}>
       <section className="setting-group"><h3>{en ? 'Source and licenses' : '来源与许可证'}</h3>
-        <p><a href="https://github.com/Brilliant666/image-prompt-library" target="_blank" rel="noreferrer">Brilliant666/image-prompt-library</a> · AGPL-3.0-or-later</p>
+        <p><a href="https://github.com/Daiobs/image-prompt-library" target="_blank" rel="noreferrer">Daiobs/image-prompt-library</a> · AGPL-3.0-or-later</p>
         <p className="muted">{en ? 'Based on EddieTYP/image-prompt-library. Workspace interactions adapted from CookSleep/gpt_image_playground under MIT.' : '基于 EddieTYP/image-prompt-library；画廊、Agent 与分组设置交互适配自 CookSleep/gpt_image_playground（MIT）。'}</p>
         <p className="muted">Playground: <code>1e9d5af60aadd9117a835cc2da43908b8e3370dd</code></p>
       </section>

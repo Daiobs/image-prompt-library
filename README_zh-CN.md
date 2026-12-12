@@ -2,7 +2,7 @@
 
 **保存图片和提示词，随时接着创作。** 一个本地优先的图片工作台，用于收集参考、整理个人图库、生成图片，并通过 Agent 推敲和完善想法。
 
-[![CI](https://github.com/Brilliant666/image-prompt-library/workflows/CI/badge.svg)](https://github.com/Brilliant666/image-prompt-library/actions/workflows/ci.yml)
+[![CI](https://github.com/Daiobs/image-prompt-library/workflows/CI/badge.svg)](https://github.com/Daiobs/image-prompt-library/actions/workflows/ci.yml)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSE)
 
 [English](README.md) · [繁體中文](README_zh-TW.md) · **简体中文**
@@ -11,7 +11,7 @@
 
 图库使用本地 SQLite 和图片文件。保存、浏览、搜索和整理无需生图账号；可选的 AI 请求由所选供应商的服务器处理。
 
-> **独立维护：** 本项目由 [Brilliant666](https://github.com/Brilliant666/image-prompt-library) 维护，基于 [EddieTYP/image-prompt-library](https://github.com/EddieTYP/image-prompt-library) **v0.11.2**。当前采用源码维护，尚无本仓库的 Releases 或发行安装包，请勿使用上游安装器或更新命令覆盖此版本。本 README 描述随附源码的功能，不代表这些功能均已发布或已安装到你的电脑。启动与更新方式见[独立维护说明](docs/INDEPENDENT_MAINTENANCE.md)。
+> **独立维护：** 本项目由 [Daiobs](https://github.com/Daiobs/image-prompt-library) 维护，基于 [EddieTYP/image-prompt-library](https://github.com/EddieTYP/image-prompt-library) **v0.11.2**。当前采用源码维护，尚无本仓库的 Releases 或发行安装包，请勿使用上游安装器或更新命令覆盖此版本。本 README 描述随附源码的功能，不代表这些功能均已发布或已安装到你的电脑。启动与更新方式见[独立维护说明](docs/INDEPENDENT_MAINTENANCE.md)。
 
 上游历史：[v0.11.0 — Grok OAuth](docs/releases/v0.11.0.md) 与 [v0.11.2 — 直接 Images 请求](docs/releases/v0.11.2.md) 保留原项目的历史发行说明，不是本独立仓库的当前发行版。请遵循上方源码维护步骤，不要执行上游安装或更新命令。
 
@@ -92,7 +92,7 @@ Responses 进度会实时推送至浏览器，连接不可用时退回只读轮�
 **首次获取源码**，使用新目录；已有 checkout 或安装版不要重新克隆覆盖：
 
 ```sh
-git clone https://github.com/Brilliant666/image-prompt-library.git
+git clone https://github.com/Daiobs/image-prompt-library.git
 cd image-prompt-library
 ```
 

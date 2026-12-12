@@ -125,7 +125,7 @@ The following samples were collected on Windows with Python 3.10.10 on 2026-10-2
 
 ### Same-fixture context comparison
 
-The result-observability baseline ([PR #20](https://github.com/Brilliant666/image-prompt-library/pull/20), stage A) and the task/skill workflow version (stage C) use the same fixture: each image-history round independently uploads one 197,104-byte synthetic PNG. Request JSON adds 548 bytes at 5 rounds and 863 bytes at the later checkpoints. Required image counts and raw pixels are unchanged. Re-uploading identical source bytes in this particular fixture creates independent upload assets; it is separate from copying historical generated results.
+The result-observability baseline (stage A, measured locally for `PR #20` in the former repository) and the task/skill workflow version (stage C) use the same fixture: each image-history round independently uploads one 197,104-byte synthetic PNG. Request JSON adds 548 bytes at 5 rounds and 863 bytes at the later checkpoints. Required image counts and raw pixels are unchanged. Re-uploading identical source bytes in this particular fixture creates independent upload assets; it is separate from copying historical generated results.
 
 | Rounds | Image request JSON bytes, A → C | Raw image bytes / occurrences, unchanged | C context preparation ms | C `build_input` ms | C snapshot ms | C snapshot connections / SELECTs |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -147,7 +147,7 @@ Text-only snapshots use three connections and nine SELECTs at each checkpoint. R
 
 ### Frozen outputs after asset reuse
 
-The immutable frozen-asset reuse change in [PR #19](https://github.com/Brilliant666/image-prompt-library/pull/19) already removed the earlier quadratic physical-copy behavior. With one distinct 12,420-byte generated fixture per round, the current result-snapshot diagnostic finds one frozen original per prior result, **zero duplicate physical copies** and **zero additional files on request-ID replay**. Original Gallery result files remain separate from these frozen references.
+The immutable frozen-asset reuse change in [commit `ca5b407`](https://github.com/Daiobs/image-prompt-library/commit/ca5b407377817f5d82162db8ec510aa9cbb3ab43) (`PR #19` in the former repository) already removed the earlier quadratic physical-copy behavior. With one distinct 12,420-byte generated fixture per round, the current result-snapshot diagnostic finds one frozen original per prior result, **zero duplicate physical copies** and **zero additional files on request-ID replay**. Original Gallery result files remain separate from these frozen references.
 
 | Rounds | Frozen original files / duplicate copies | Frozen bytes | `create_round` ms | `build_input` ms | Snapshot ms | Cumulative frozen history JSON bytes |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

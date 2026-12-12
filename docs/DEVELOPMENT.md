@@ -20,7 +20,7 @@ A checkout and an installed application are separate copies; editing
 source does not update an existing installation.
 
 ```bash
-git clone https://github.com/Brilliant666/image-prompt-library.git
+git clone https://github.com/Daiobs/image-prompt-library.git
 cd image-prompt-library
 ./scripts/setup.sh
 export IMAGE_PROMPT_LIBRARY_PATH="$PWD/.local-work/dev/library"

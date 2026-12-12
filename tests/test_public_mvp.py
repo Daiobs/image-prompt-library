@@ -46,7 +46,7 @@ def test_public_docs_do_not_use_edward_specific_setup_paths():
 def test_public_readme_badges_use_public_status_urls():
     readme = (ROOT / "README.md").read_text()
 
-    assert "https://github.com/Brilliant666/image-prompt-library/workflows/CI/badge.svg" in readme
+    assert "https://github.com/Daiobs/image-prompt-library/workflows/CI/badge.svg" in readme
     assert "workflows/Deploy%20GitHub%20Pages%20demo/badge.svg" not in readme
     assert "actions/workflows/ci.yml/badge.svg" not in readme
     assert "actions/workflows/pages.yml/badge.svg" not in readme

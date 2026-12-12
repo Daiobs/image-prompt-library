@@ -19,7 +19,7 @@ def test_readmes_offer_source_development_and_explicit_static_routes(name):
     text = read(name)
     for required in ('docs/QUICK_START.md', 'docs/DEVELOPMENT.md', 'docs/DEPLOYMENT.md',
                      'docs/API_CONNECTIONS.md', 'docs/NATIVE_IMAGE_PROVIDERS.md',
-                     'git clone https://github.com/Brilliant666/image-prompt-library.git',
+                     'git clone https://github.com/Daiobs/image-prompt-library.git',
                      'Python 3.10+', 'Node.js 24', 'uv==0.12.16', '--locked', 'npm ci',
                      'npm run build', '--workers 1', 'Cloudflare', 'Vercel', 'frontend/dist',
                      'vite build --mode demo --base /', 'Other', 'openai_compatible',

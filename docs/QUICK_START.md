@@ -25,7 +25,7 @@ Release 安装包；不要用上游安装器覆盖当前版本。
 首次安装，在新的源码目录操作：
 
 ```sh
-git clone https://github.com/Brilliant666/image-prompt-library.git
+git clone https://github.com/Daiobs/image-prompt-library.git
 cd image-prompt-library
 git rev-parse --short HEAD
 ```

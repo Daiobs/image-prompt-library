@@ -1,7 +1,7 @@
 # Installation and Runtime Guide
 
 > This independently maintained branch currently uses source maintenance in
-> [Brilliant666/image-prompt-library](https://github.com/Brilliant666/image-prompt-library).
+> [Daiobs/image-prompt-library](https://github.com/Daiobs/image-prompt-library).
 > Remote release installation and the managed updater are paused. Use
 > [Independent maintenance](INDEPENDENT_MAINTENANCE.md) for current instructions.
 > The upstream installation examples below are retained as historical reference;
