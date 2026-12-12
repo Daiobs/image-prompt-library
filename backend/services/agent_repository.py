@@ -26,7 +26,7 @@ from backend.services import agent_execution_timing as timing
 from backend.services import agent_editing_task as editing
 from backend.services import agent_task_state as task_state
 from backend.services import generation_retry_lineage as lineage
-from backend.services.agent_diagnostics import classify_failure, image_job_outcome_unknown
+from backend.services.agent_diagnostics import classify_failure, image_job_outcome_unknown, response_rejected, safe_diagnostics
 from backend.services.api_network import NETWORK_DEFAULTS, network_identity
 
 ACTIVE_STATES = {"queued", "running", "waiting_for_jobs", "stop_requested"}
@@ -35,12 +35,39 @@ ROUND_MENTION = re.compile(r"@(?:第)?(\d+)轮图(\d+)")
 REF_TAG = re.compile(r'<ref\b[^>]*\bid=[\"\'](round-\d+-(?:image|reference)-\d+)[\"\'][^>]*\s*/?>')
 
 
-def _request_outcome(request):
-    """Older failed Responses receipts recorded every HTTP error as known."""
-    diagnostics = (request.get('error') or {}).get('diagnostics')
+def _request_outcome(request, round_data=None):
+    """Read old Native failures conservatively without changing stored history."""
+    error = request.get('error') or {}
+    diagnostics = safe_diagnostics(error.get('diagnostics'))
     if diagnostics and classify_failure(diagnostics)['outcomeUnknown']:
         return 'unknown'
-    return request['upstream_outcome']
+    stored = request['upstream_outcome']
+    if (stored != 'known' or request.get('state') != 'failed' or error.get('code') != 'upstream_error'
+            or error.get('responseTerminal') is True):
+        return stored
+    frozen = request['frozen']
+    if (frozen.get('apiConfigMode') not in ('native', 'off') or frozen.get('_executionKind') == 'prompt_execution'
+            or not request['body'].get('authorization', {}).get('allowImageGeneration')
+            or diagnostics.get('category') == 'local_validation'
+            or diagnostics.get('http_status', 0) >= 400 or response_rejected(diagnostics)):
+        return stored
+
+    # 'sending' and a placeholder responseDetails entry both precede the
+    # network call. Look for actual transport or response evidence, including
+    # zero-duration measurements. Earlier completed steps cannot settle this one.
+    turn = round_data or request['round']
+    step = (request.get('usage') or {}).get('responseStepsStarted')
+    timings = (turn.get('execution') or {}).get('modelSteps', [])
+    last = next((s for s in timings if s['step'] == step), {})
+    if last.get('state') == 'completed':
+        return stored
+    receipts = (turn.get('responseDetails') or {}).get('steps', [])
+    # A stream error may be the only receipt when optional timings failed.
+    if (diagnostics.get('error')
+            or any(last.get(key) is not None for key in ('headersMs', 'firstEventMs', 'responseMs'))
+            or any(s.get('id') == f'model:{step}' and s.get('responseId') for s in receipts)):
+        return 'unknown'
+    return stored
 
 
 def milliseconds():
@@ -66,7 +93,6 @@ def profile_digest(profile):
 class AgentError(ValueError):
     def __init__(self, code, message, status=409, *, diagnostics=None):
         self.code, self.message, self.status = code, message, status
-        from backend.services.agent_diagnostics import safe_diagnostics
         self.diagnostics = safe_diagnostics(diagnostics)
         super().__init__(message)
 
@@ -1646,13 +1672,14 @@ class AgentRepository:
             rounds = self._rounds(conn, cid)
             # Read historical identities from their own request, never today's
             # profile. Older requests do not claim a provider name was recorded.
-            historical_requests = {row['id']: {**dict(row), 'body': json.loads(row['body']), 'error': json.loads(row['error']) if row['error'] else None}
-                                   for row in conn.execute('SELECT id,state,stop_requested,updated_at,upstream_outcome,body,error,frozen FROM agent_requests WHERE conversation_id=?', (cid,))}
+            historical_requests = {row['id']: {**dict(row), 'body': json.loads(row['body']), 'frozen': json.loads(row['frozen']),
+                                                'usage': json.loads(row['usage']), 'error': json.loads(row['error']) if row['error'] else None}
+                                   for row in conn.execute('SELECT id,state,stop_requested,updated_at,upstream_outcome,body,error,frozen,usage FROM agent_requests WHERE conversation_id=?', (cid,))}
             completed_text = {row[0] for row in conn.execute("SELECT DISTINCT s.request_id FROM agent_steps s JOIN agent_requests r ON r.id=s.request_id WHERE r.conversation_id=? AND s.state='completed'", (cid,))}
-            frozen_configs = {rid: json.loads(row['frozen']) for rid, row in historical_requests.items()}
             task = editing.current_task(conversation, rounds, conversation['active_round_id'])
             for round_data in rounds:
-                round_data["modelInfo"] = model_info(frozen_configs.get(round_data["requestId"], {}), round_data)
+                own = historical_requests.get(round_data["requestId"], {})
+                round_data["modelInfo"] = model_info(own.get("frozen", {}), round_data)
             if request is None and rounds:
                 current = next((r for r in rounds if r["id"] == conversation["active_round_id"]), rounds[-1])
                 request = self.request(current["requestId"])
@@ -1687,7 +1714,7 @@ class AgentRepository:
                 assets["output_" + jid] = self.image("output_" + jid)
             own_request = historical_requests.get(r['requestId'])
             if own_request:
-                outcome = _request_outcome(own_request)
+                outcome = _request_outcome(own_request, r)
                 if any(job['status'] == 'cancelled' and image_job_outcome_unknown(
                         job['status'], job['provider'], job['metadata'], started_at=job['started_at'])
                        for jid in r['outputTaskIds'] if (job := jobs.get(jid))):
@@ -1703,6 +1730,8 @@ class AgentRepository:
                         if isinstance(jobs[jid]['metadata'].get('error_diagnostics'), dict) else classify_failure()
                         for jid in r['outputTaskIds'] if jid in jobs and jobs[jid]['status'] == 'failed']
             own_error = own_request.get('error') if own_request else None
+            if own_error and own_request['upstream_outcome'] == 'unknown' and own_error.get('code') == 'upstream_error':
+                own_error = {**own_error, 'code': 'upstream_outcome_unknown'}
             r['failure'] = next((failure for failure in failures if failure.get('outcomeUnknown')), None) or next(
                 (failure for failure in failures if failure.get('kind') != 'unknown'), None) or (
                 classify_failure(own_error.get('diagnostics'), code=own_error.get('code')) if own_error else failures[0] if failures else None)

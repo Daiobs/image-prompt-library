@@ -2,6 +2,7 @@ import type { ConnectionDiscoveryDraft, ConnectionModelDiscovery } from '../type
 import type { TitleSuggestionProvider, OpenAICompatibleConfig, OpenAICompatibleProfiles, AppConfig, AppUpdateRequest, AppUpdateResult, AppUpdateStatus, CleanupApplyRequest, CleanupApplyResult, CleanupPreview, ClusterRecord, CodexNativeAuthPollRequest, CodexNativeAuthPollResponse, CodexNativeAuthStart, GenerationJobAcceptAsNewItemPayload, GenerationJobAcceptResult, GenerationJobCreate, GenerationJobList, GenerationJobRecord, GenerationJobRetryResult, GenerationJobSetCreate, GenerationJobSetRecord, GenerationProviderStatus, GrokOAuthPollRequest, ItemBatchRequest, ItemBatchResult, ItemCreate, ItemDetail, ItemImageEdit, ItemList, ItemSortMode, ItemSummary, ProviderDeviceAuthStart, TagRecord, TitleSuggestionRequest, TitleSuggestionResponse, UploadImageRole } from '../types';
 import type { ImageRecord, ItemUpdate, ModelCatalog, OpenAICompatibleProfileSave } from '../types';
 import { readJson } from './readJson';
+import type { MetadataReadOptions } from './readJson';
 import { submitGenerationAction, readSubmission, releasePending, pendingGeneration, type GenerationComposer, type PendingSubmission } from './generationSubmission';
 import { DEFAULT_ITEM_SORT } from '../utils/searchSort';
 import { captureFormData, type CaptureLanguageResult, type CaptureRequest } from '../utils/quickCapture';
@@ -364,7 +365,7 @@ export const api = isDemoMode ? {
   suggestTitle: suggestTitleRequest,
   generationJobs: (params: Record<string, string | number | boolean | undefined> = {}, options?: { fresh?: boolean }) => { const qs = new URLSearchParams(); Object.entries(params).forEach(([k,v]) => { if (v !== undefined && v !== '') qs.set(k, String(v)); }); return readJson<GenerationJobList>(`/api/generation-jobs?${qs}`, undefined, options); },
   generationJobForImage: (id: string) => json<GenerationJobRecord>(`/api/generation-jobs/for-image/${encodeURIComponent(id)}`),
-  generationJob: (id: string, options?: { fresh?: boolean }) => readJson<GenerationJobRecord>(`/api/generation-jobs/${id}`, undefined, options),
+  generationJob: (id: string, options?: MetadataReadOptions) => readJson<GenerationJobRecord>(`/api/generation-jobs/${id}`, undefined, options),
   generationVersions: (id: string) => readJson<GalleryVersion[]>(`/api/generation-jobs/${encodeURIComponent(id)}/versions`),
   createGenerationJob: (payload: GenerationJobCreate, composer?: GenerationComposer, draftId?: string) => submitGenerationAction<GenerationJobRecord>('/api/generation-jobs', payload, responseError, composer && { composer, draftId }),
   createGenerationSet: (payload: GenerationJobSetCreate, composer?: GenerationComposer, draftId?: string) => submitGenerationAction<GenerationJobSetRecord>('/api/generation-jobs/sets', payload, responseError, { composer, draftId, setCount: payload.count }),

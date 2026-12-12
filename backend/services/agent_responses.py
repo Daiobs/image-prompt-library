@@ -10,7 +10,7 @@ import json
 from contextlib import contextmanager, suppress
 import httpx
 from backend.services.agent_repository import AgentError, encoded
-from backend.services.agent_diagnostics import classify_failure, safe_diagnostics
+from backend.services.agent_diagnostics import response_rejected, safe_diagnostics
 
 MAX_RESPONSE_BYTES = 80 * 1024 * 1024
 
@@ -32,18 +32,18 @@ def response_stream(client, *args, is_complete, text_provider=None, **kwargs):
             raise
 
 
+class TerminalResponseError(AgentError):
+    """Only the Responses parser can attest to a terminal failure or refusal."""
+
+
 def response_failure(source, *, event_type=None, secrets=()):
     """A generic stream error or an acceptance receipt cannot release a paid replay."""
     error = source.get('error') or (source if event_type == 'error' else None)
     diagnostics = safe_diagnostics({'error': error}, secrets=secrets, allow_message=True)
     status = source.get('status')
-    rejected = (classify_failure(diagnostics)['kind'] in {'quota', 'model_unsupported', 'moderation'}
-                or diagnostics.get('error', {}).get('code') in {
-                    'rate_limit_exceeded', 'invalid_api_key', 'authentication_error', 'permission_error',
-                    'invalid_request_error', 'image_generation_user_error'})
     if status in ('failed', 'incomplete', 'cancelled') or (
-            status is None and (event_type in ('response.failed', 'response.incomplete') or rejected)):
-        return AgentError('upstream_error', 'Responses 未成功完成；不会自动重试。', diagnostics=diagnostics)
+            status is None and (event_type in ('response.failed', 'response.incomplete') or response_rejected(diagnostics))):
+        return TerminalResponseError('upstream_error', 'Responses 未成功完成；不会自动重试。', diagnostics=diagnostics)
     return AgentError('upstream_outcome_unknown', '尚未收到 Responses 最终结果；请核对原请求，不会自动重试。',
                       diagnostics={**diagnostics, 'category': 'incomplete_stream'})
 

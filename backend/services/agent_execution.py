@@ -25,7 +25,7 @@ from backend.services.agent_repository import (
 )
 from backend.services.agent_skills import default_skill_sections, read_agent_skill, skill_catalog_instructions, skill_tool, validated_skill_preloads
 from backend.services.agent_responses import (
-    MAX_RESPONSE_BYTES, ResponseOutput, response_stream, validate_response_payload, read_native_response, response_failure,
+    MAX_RESPONSE_BYTES, ResponseOutput, TerminalResponseError, response_stream, validate_response_payload, read_native_response, response_failure,
     redact, safe_output, merge_output, output_text,
 )
 from backend.services.agent_protocol import function_tool, native_image_parameters, tools_for, response_body
@@ -921,7 +921,12 @@ def run_request(library, request_id):
             code = 'local_result_pending' if local_pending else exc.code if isinstance(exc, AgentError) else "network_configuration" if isinstance(exc, ApiNetworkError) else "upstream_outcome_unknown" if request["upstream_outcome"] == "unknown" else "upstream_error"
             message = '图片已取得，本地保存记录待恢复；请检查原结果，不要重新生成。' if local_pending else exc.message if isinstance(exc, (AgentError, ApiNetworkError)) else "Agent 请求未完成；原请求不会自动重试。"
             state = "interrupted" if code == "interrupted" and request["upstream_outcome"] != "unknown" else "unknown" if request["upstream_outcome"] == "unknown" else "failed"
-            repo.update(request_id, state=state, error={"code": code, "message": message, 'diagnostics': exception_diagnostics(exc)})
+            error = {"code": code, "message": message, 'diagnostics': exception_diagnostics(exc)}
+            if isinstance(exc, TerminalResponseError):
+                # Save the decision with the failure, independent of optional
+                # timings and without copying a supplier's raw response.
+                error['responseTerminal'] = True
+            repo.update(request_id, state=state, error=error)
         # Optional diagnostics are last. Even another instrumentation error
         # must leave the request and its claimed jobs in durable terminal states.
         for jid in failed_native:

@@ -1878,6 +1878,40 @@ for (const when of ['reopening','refreshing']) test(`a slow off-page recovery re
   assert.deepEqual(reads,[['A',false],['B',false],['A',false],['A',true]]);
 });
 
+test('reopening an off-page version after recovery shares only reads started after the change', async t => {
+  const { readJson } = await loadTs('../frontend/src/api/readJson.ts');
+  const a = historicalJob({id:'A', status:'failed', result_path:null,
+    metadata:{local_result_recovery:{state:'pending',can_recover:true}}});
+  const b = historicalJob({id:'B'});
+  const done = {...a, metadata:{}, status:'succeeded', result_path:'generation-results/A/file.png'};
+  const delayed = deferred(), reads = [];
+  let current = a;
+  t.mock.method(globalThis, 'fetch', async (id, options) => {
+    assert.equal(options.method ?? 'GET', 'GET');
+    const snapshot = id === b.id ? b : current;
+    reads.push(id);
+    if (reads.length === 3) await delayed.promise;
+    return Response.json(snapshot);
+  });
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({jobs:[b], total:1}),
+    generationJob: (id, options) => readJson(id, undefined, options),
+  });
+  await h.flush();
+  h.node('TaskGrid').onOpen(a); await h.flush();
+  const invalidate = h.node('DetailModal').onChange;
+  h.node('DetailModal').onVersion(b.id); await h.flush();
+  const selectA = () => h.node('DetailModal').onVersion(a.id);
+  selectA(); selectA(); await h.flush();
+  current = done;
+  invalidate(); await h.flush();
+  assert.equal(h.node('DetailModal').job.id, b.id);
+  selectA(); selectA(); await h.flush();
+  delayed.resolve(); await h.flush();
+  assert.deepEqual(h.node('DetailModal').job, done);
+  assert.deepEqual(reads, ['A','B','A','A'], 'one shared GET per mutation revision');
+});
+
 test('selected running versions outside the page refresh until terminal without overwriting another selection', async t => {
   const root = historicalJob({ id: 'root' }), reads = [], late = deferred();
   const pending = historicalJob({id: 'off-page', status: 'running', result_path: null});

@@ -50,6 +50,77 @@ def test_native_unconfirmed_receipt_blocks_paid_regeneration(repo, monkeypatch, 
     assert calls == ['/v1/responses']
 
 
+@pytest.mark.parametrize('mode,images,proof,blocked', [
+    ('native', True, 'headers', True),
+    ('off', True, 'response_id', True),
+    ('native', True, 'stream', True),
+    ('native', True, 'stream_no_timing', True),
+    ('native', True, 'earlier_completed', True),
+    ('native', True, 'preflight', False),
+    ('native', True, 'completed', False),
+    ('native', True, 'rejected', False),
+    ('hybrid', True, 'headers', False),
+    ('native', False, 'headers', False),
+])
+def test_old_native_receipt_uses_original_authorization_and_last_step(repo, monkeypatch, mode, images, proof, blocked):
+    set_mode(repo, mode)
+    repo.create_round('conversation', body(repo, images=images))
+    # Historical releases wrote failed/known, without a response terminal.
+    step = 2 if proof == 'earlier_completed' else 1
+    with connect(repo.library) as conn:
+        conn.execute("UPDATE agent_requests SET usage=json_set(usage,'$.responseStepsStarted',?)", (step,))
+        if step > 1:
+            conn.execute("INSERT INTO agent_steps(request_id,step,state) VALUES ('request',1,'completed')")
+        conn.execute("INSERT INTO agent_steps(request_id,step,state) VALUES ('request',?,'sending')", (step,))
+    if step > 1:
+        repo.record_execution('request', step=1, state='completed', responseMs=1)
+    repo.record_response_details('request', step, {'id': 'resp_test'} if proof == 'response_id' else {})
+    fields = {'stream': {'firstEventMs': 0}, 'preflight': {'preparationMs': 1}, 'response_id': {}}
+    if proof != 'stream_no_timing':
+        repo.record_execution('request', step=step, state='completed' if proof == 'completed' else 'interrupted',
+                              **fields.get(proof, {'headersMs': 0}))
+    diagnostics = {'category': 'unknown'}
+    if proof in ('stream', 'stream_no_timing'):
+        diagnostics['error'] = {'code': 'unrecognized'}
+    if proof == 'rejected':
+        diagnostics['error'] = {'code': 'moderation_blocked'}
+    repo.update('request', state='failed', outcome='known', error={
+        'code': 'upstream_error', 'message': 'Unrelated localized wording', 'diagnostics': diagnostics})
+    before = repo.request('request')
+    set_mode(repo, 'hybrid' if mode != 'hybrid' else 'native')
+    complete = repo.snapshot('conversation')
+    progress = repo.progress_view('request')
+    for view, turn in [(complete, complete['conversation']['rounds'][0]), (progress, progress['round'])]:
+        assert view['request']['upstreamOutcome'] == ('unknown' if blocked else 'known')
+        assert turn['resultSummary']['outcomeUnknown'] is blocked
+        assert turn['failure']['outcomeUnknown'] is blocked
+    regenerate(repo, monkeypatch, 'request', allowed=not blocked)
+    assert repo.request('request') == before
+
+
+@pytest.mark.parametrize('wire', ['failed', 'incomplete', 'cancelled', 'response.failed', 'response.incomplete'])
+def test_explicit_native_terminal_survives_reopen_without_diagnostics(repo, monkeypatch, wire):
+    set_mode(repo, 'native')
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        if wire.startswith('response.'):
+            event = {'type': wire, 'response': {'id': 'resp_test'}}
+            return httpx.Response(200, headers={'content-type': 'text/event-stream'},
+                                  text=f'data: {json.dumps(event)}\n\n')
+        return httpx.Response(200, json={'id': 'resp_test', 'status': wire, 'output': []})
+
+    monkeypatch.setattr(httpx, 'HTTPTransport', lambda **kw: httpx.MockTransport(respond))
+    repo.create_round('conversation', body(repo))
+    execution.run_request(repo.library, 'request')
+    reopened = type(repo)(repo.library)
+    assert reopened.request('request')['state'] == 'failed'
+    assert reopened.snapshot('conversation')['request']['upstreamOutcome'] == 'known'
+    regenerate(reopened, monkeypatch, 'request', allowed=True)
+    assert calls == ['/v1/responses']
+
+
 def interrupted_recipe(repo, monkeypatch, native, count):
     value, _ = prepare(repo, native=native, refs=0, count=count, exact='Synthetic blue square')
     repo.create_prompt_execution('conversation', AgentPromptExecutionCreate.model_validate(value))

@@ -28,7 +28,9 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
   const resultsRef=useRef<HTMLDivElement>(null);
   const draftRevision=useRef(0);
   const activeDetail=useRef<GenerationJobRecord | undefined>(undefined);
-  const detailMutation=useRef(0);
+  // A second selection after registration must not join a GET started before it.
+  // Same-version clicks can still share a read within this revision.
+  const detailMutation=useRef<symbol | undefined>(undefined);
   activeDetail.current=active?detail:undefined;
   const [batchOpenVersion,setBatchOpenVersion]=useState(0),[mutationRevision,setMutationRevision]=useState(0);
   const displayedScope=useRef<{value:string|undefined}|undefined>(undefined),forceFresh=useRef(false);
@@ -55,7 +57,7 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
     if(firstRead||scopeChanged){
       forceFresh.current=scopeChanged;
       setJobs(cached?.jobs||[]);setTotal(cached?.total||0);setLoading(!cached);setFromCache(Boolean(cached));
-      if(scopeChanged){setBatch(undefined);setDetail(undefined);setLightbox(undefined);detailSequence.current++;}
+      if(scopeChanged){setBatch(undefined);setDetail(undefined);setLightbox(undefined);detailSequence.current++;detailMutation.current=Symbol();}
       previous.current=new Map();completionCount.current=undefined;
     }else{
       forceFresh.current=true;
@@ -99,7 +101,7 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
       // A periodic page refresh can overlap the one-off recovery GET.
       // Only a replacement of the selected record should supersede it.
       const selected=()=>alive.current&&selection===detailSequence.current&&activeDetail.current===row&&(reconcile||current());
-      void api.generationJob(id,{fresh:reconcile}).then(job=>{
+      void api.generationJob(id,{fresh:reconcile,revision:detailMutation.current}).then(job=>{
         if(selected()&&job.id===id)setDetail(previous=>previous===row?job:previous);
       }).catch(reason=>{if(selected())setLoadError(String(reason));});
     }
@@ -107,7 +109,7 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
   const refreshAfterChange=()=>{invalidateHistory();return refresh(true);};
   const updateDetail=(updated?:GenerationJobRecord)=>{
     if(!alive.current||displayedScope.current?.value!==libraryScope)return;
-    detailMutation.current++;
+    detailMutation.current=Symbol();
     // A recovered version may be outside both the filtered page and the active batch.
     if(updated)setDetail(current=>current?.id===updated.id?{...updated,parameters:current.parameters}:current);
     // Run the next read with the current filter and batch, even if the
@@ -120,11 +122,11 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
     const sequence=++detailSequence.current, revision=detailMutation.current;
     const selected=()=>alive.current&&sequence===detailSequence.current;
     try {
-      let fresh=await api.generationJob(id);
+      let fresh=await api.generationJob(id,{revision});
       // Returning to a version may already be in flight when registration
       // finishes. Recheck that stale pending snapshot once before showing it.
       if(selected()&&revision!==detailMutation.current&&localResultRecovery(fresh)?.can_recover){
-        fresh=await api.generationJob(id,{fresh:true});
+        fresh=await api.generationJob(id,{fresh:true,revision:detailMutation.current});
       }
       if(selected()&&fresh.id===id)setDetail(fresh);
     }catch(e){if(selected())setError(String(e));}
@@ -148,7 +150,7 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
     const sequence=++detailSequence.current, revision=draftRevision.current;
     const current=()=>alive.current&&sequence===detailSequence.current&&revision===draftRevision.current;
     try{
-    const fresh=await api.generationJob(job.id);if(!current())return;
+    const fresh=await api.generationJob(job.id,{revision:detailMutation.current});if(!current())return;
     if(['agent_native','agent_native_batch'].includes(fresh.provider)){if(sendToAgent){sendToAgent(fresh,editResult?'reference':'conversation');return;}const agent=agentJobSource(fresh);if(agent&&onOpenAgent){closeDetail();onOpenAgent(agent.conversationId);return;}setError('此原生 Responses 结果的 Agent 会话已不可用，请从 Agent 开始新会话并主动选择该图。');return;}
     setLocalCommand({id:Date.now(),job:fresh,editResult});closeDetail();
   }catch(e){if(current())setError(String(e));}};

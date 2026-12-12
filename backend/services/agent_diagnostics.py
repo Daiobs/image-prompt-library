@@ -233,6 +233,14 @@ def classify_failure(raw=None, *, code=None):
             'detail': '；'.join(structured), 'reasonProvided': reason_provided}
 
 
+def response_rejected(diagnostics):
+    """Recognize a structured refusal even when a gateway omitted the status."""
+    return (classify_failure(diagnostics)['kind'] in {'quota', 'model_unsupported', 'moderation'}
+            or diagnostics.get('error', {}).get('code') in {
+                'rate_limit_exceeded', 'invalid_api_key', 'authentication_error', 'permission_error',
+                'invalid_request_error', 'image_generation_user_error'})
+
+
 def legacy_interruption(provider, metadata, *, started_at, error):
     """Pre-diagnostics failures that did not prove upstream rejection."""
     if provider == "manual_upload":
