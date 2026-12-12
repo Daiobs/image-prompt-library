@@ -12,6 +12,7 @@ from backend.services.agent_repository import AgentError, AgentRepository
 from backend.services.generation_jobs import GenerationJobRepository
 from test_agent_execution_correctness import repo, start, transport, terminal, text_result, delta, image_result, new_child
 from test_agent_image_selection import body
+from test_agent_workspaces import image_bytes
 
 
 def make_job(repository, item, status):
@@ -60,14 +61,34 @@ def test_round_summary_preserves_real_job_states(repo, status, outcome):
 
 def test_all_failed_image_call_does_not_claim_partial_success(repo, monkeypatch):
     start(repo)
-    def finish(library, **kwargs):
-        with connect(library) as conn:
-            conn.execute("UPDATE generation_jobs SET status='failed',error='Synthetic rejection'")
+    def finish(library, *, provider):
+        for job in repo.jobs.next_queued_provider_jobs(provider, limit=10):
+            repo.jobs.mark_failed(job.id, 'Synthetic rejection',
+                                  diagnostics={'http_status': 402, 'error': {'code': 'insufficient_quota'}})
     monkeypatch.setattr('backend.services.generation_queue.enqueue_generation_jobs', finish)
     call = {'type': 'function_call', 'name': 'generate_image_batch', 'call_id': 'images',
             'arguments': json.dumps({'images': [{'id': 'one', 'prompt': 'Synthetic square'}]})}
     with pytest.raises(AgentError, match='本次未生成图片'):
         execution.execute_calls(repo, 'request', 1, [call], {})
+
+
+def test_unproven_batch_failure_keeps_unknown_receipt_and_successful_sibling(repo, monkeypatch):
+    start(repo)
+    def finish(library, *, provider):
+        first, second = repo.jobs.next_queued_provider_jobs(provider, limit=10)
+        repo.jobs.stage_result(first.id, image_bytes(), 'synthetic.png')
+        repo.jobs.mark_failed(second.id, 'Unverified rejection')
+    monkeypatch.setattr('backend.services.generation_queue.enqueue_generation_jobs', finish)
+    call = {'type': 'function_call', 'name': 'generate_image_batch', 'call_id': 'images',
+            'arguments': json.dumps({'images': [{'id': item, 'prompt': item} for item in ['one', 'two']]})}
+    with pytest.raises(AgentError) as exc:
+        execution.execute_calls(repo, 'request', 1, [call], {})
+    assert exc.value.code == 'upstream_outcome_unknown'
+    request = repo.request('request')
+    assert request['upstream_outcome'] == 'unknown'
+    results = json.loads(request['round']['responseOutput'][-1]['output'])['images']
+    assert [result['status'] for result in results] == ['done', 'unknown']
+    assert repo.jobs.get_job(request['round']['outputTaskIds'][0]).status == 'succeeded'
 
 
 def test_model_timing_survives_new_repository_and_terminal_stream_close(repo, monkeypatch):

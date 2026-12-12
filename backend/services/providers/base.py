@@ -19,6 +19,12 @@ class ImageResult(NamedTuple):
     metadata: dict[str, Any]
 
 
+class UnexpectedFinalImages:
+    """Retain valid finals without silently choosing an unauthorized winner."""
+    def __init__(self, images):
+        self.images = tuple(images)
+
+
 @dataclass(frozen=True)
 class ModelCapabilities:
     input_modalities: tuple[str, ...] = ()
@@ -33,7 +39,7 @@ class ModelCapabilities:
 class ImageProvider(Protocol):
     def generate(self, prompt: str, parameters: dict[str, Any],
                  input_images: list[ImageInput] | None = None,
-                 on_partial: PartialCallback | None = None) -> ImageResult | tuple[bytes, str, dict[str, Any]]: ...
+                 on_partial: PartialCallback | None = None) -> ImageResult | UnexpectedFinalImages | tuple[bytes, str, dict[str, Any]]: ...
 
 
 class GenerationExecutor(Protocol):

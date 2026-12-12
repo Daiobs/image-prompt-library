@@ -600,6 +600,72 @@ def test_result_image_is_primary_even_when_reference_uploaded_first(tmp_path):
     assert cluster["preview_item_ids"] == [item["id"]]
 
 
+def test_stale_order_cannot_drop_new_upload_or_partially_commit_metadata(tmp_path):
+    c = client(tmp_path)
+    item = c.post("/api/items", json=create_payload()).json()
+    path = f"/api/items/{item['id']}"
+
+    def append(color):
+        image = c.post(path + "/images", files={"file": ("synthetic.png", png_bytes(color=color), "image/png")}).json()
+        return {"id": image["id"], "role": image["role"]}
+
+    initial = [append("red"), append("blue")]
+    append("green")
+    before = c.get(path).json()
+    latest = before["images"][-1]
+    original = tmp_path / "library" / latest["original_path"]
+    original_bytes = original.read_bytes()
+    attempted = {
+        "expected_images": initial, "images": initial[::-1], "removed_ids": [],
+        "item_update": {"title": "Edited on the old page", "tags": ["edited"],
+                        "prompts": [{"language": "en", "text": "Old draft"}]},
+    }
+    for payload in (attempted, {"images": initial[::-1]}):
+        assert c.put(path + "/images", json=payload).status_code == 409
+        assert c.get(path).json() == before
+        assert original.read_bytes() == original_bytes
+
+
+def test_image_changes_require_matching_roles_order_and_explicit_removals(tmp_path):
+    c = client(tmp_path)
+    item = c.post("/api/items", json=create_payload()).json()
+    path = f"/api/items/{item['id']}"
+    before = []
+    for color in ("red", "blue", "green"):
+        image = c.post(path + "/images", files={"file": ("test.png", png_bytes(color=color), "image/png")}).json()
+        before.append({"id": image["id"], "role": image["role"]})
+    # A file shared with another item cannot be reclaimed by this edit.
+    other = c.post("/api/items", json=create_payload(title="Other")).json()
+    shared = c.post(f"/api/items/{other['id']}/images",
+                    files={"file": ("test.png", png_bytes(color="green"), "image/png")}).json()
+    edited = {
+        "expected_images": before, "images": before[:2][::-1], "removed_ids": [before[-1]["id"]],
+        "item_update": {"title": "Approved title", "prompts": [{"language": "en", "text": "Updated"}]},
+    }
+    for mismatch in ({"removed_ids": []}, {"removed_ids": [before[0]["id"]]},
+                     {"expected_images": before[::-1]},
+                     {"expected_images": [*before[:2], dict(before[-1], role="reference_image")]}):
+        assert c.put(path + "/images", json={**edited, **mismatch}).status_code == 409
+        current = c.get(path).json()
+        assert current["title"] == item["title"]
+        assert [image["id"] for image in current["images"]] == [image["id"] for image in before]
+    invalid_prompts = [{"language": "en", "text": "No original", "is_original": False,
+                        "provenance": {"kind": "manual"}}]
+    assert c.put(path + "/images", json={
+        **edited, "item_update": {"title": "Rolled back", "prompts": invalid_prompts},
+    }).status_code == 400
+    rolled_back = c.get(path).json()
+    assert rolled_back["title"] == item["title"]
+    assert [image["id"] for image in rolled_back["images"]] == [image["id"] for image in before]
+    result = c.put(path + "/images", json=edited)
+    assert result.status_code == 200
+    updated = c.get(path).json()
+    assert updated["title"] == "Approved title"
+    assert updated["prompts"][0]["text"] == "Updated"
+    assert [image["id"] for image in updated["images"]] == [before[1]["id"], before[0]["id"]]
+    assert (tmp_path / "library" / shared["original_path"]).read_bytes() == png_bytes(color="green")
+
+
 def test_item_images_can_be_reordered_reclassified_and_removed_atomically(tmp_path):
     c = client(tmp_path)
     library = tmp_path / "library"
@@ -625,7 +691,9 @@ def test_item_images_can_be_reordered_reclassified_and_removed_atomically(tmp_pa
         files={"file": ("reference.png", png_bytes(color=(10, 11, 12)), "image/png")},
     ).json()
 
-    response = c.put(f"/api/items/{item['id']}/images", json={"images": [
+    response = c.put(f"/api/items/{item['id']}/images", json={
+        "expected_images": [{"id": i["id"], "role": i["role"]} for i in (first, removed, primary, reference)],
+        "removed_ids": [removed["id"]], "images": [
         {"id": primary["id"], "role": "result_image"},
         {"id": first["id"], "role": "reference_image"},
         {"id": reference["id"], "role": "reference_image"},

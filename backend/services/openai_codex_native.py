@@ -27,7 +27,8 @@ import httpx
 from PIL import Image, UnidentifiedImageError
 
 from backend.config import resolve_auth_path, resolve_config_path, validate_app_owned_paths
-from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, resolve_generation_input_image_path, sanitize_generation_error
+from backend.services.agent_diagnostics import oauth_image_failure
+from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, frozen_reference_matches, resolve_generation_input_image_path, sanitize_generation_error
 from backend.services.image_store import MAX_IMAGE_PIXELS
 
 PROVIDER_ID = "openai_codex_oauth_native"
@@ -205,7 +206,9 @@ def _prompt_with_aspect_ratio_instruction(prompt: str, aspect_ratio: str, enable
 
 
 class CodexNativeAuthError(RuntimeError):
-    pass
+    def __init__(self, message, *, image_diagnostics=None):
+        super().__init__(message)
+        self.image_diagnostics = image_diagnostics
 
 
 class CodexNativeTemporaryError(CodexNativeAuthError):
@@ -720,7 +723,7 @@ class OpenAICodexNativeProvider:
         self.auth_store = auth_store or CodexNativeAuthStore()
         self.timeout = timeout
 
-    def run_job(self, library_path: Path | str, job_id: str):
+    def run_job(self, library_path: Path | str, job_id: str, *, allow_preflight_retry: bool = False):
         try:
             validate_app_owned_paths(library_path)
         except ValueError as exc:
@@ -758,12 +761,13 @@ class OpenAICodexNativeProvider:
                 return repo.get_job(job_id)
         if job.status == "cancelled":
             raise GenerationJobConflict("Generation job is cancelled")
-        if job.status not in {"queued", "failed"}:
-            raise GenerationJobConflict("Generation job must be queued or failed before run")
+        if job.status != "queued" and not (allow_preflight_retry and job.status == "failed"):
+            raise GenerationJobConflict("Generation job must be queued before run")
         prompt = (job.edited_prompt_text or job.prompt_text or "").strip()
         if not prompt:
             raise GenerationJobConflict("Generation prompt is required")
-        repo.mark_running(job_id)
+        repo.mark_running(job_id, queued_only=True, allow_preflight_retry=allow_preflight_retry)
+        result_category = None
         try:
             parameters = job.parameters or {}
             requested_aspect_ratio = _normalize_requested_aspect_ratio(
@@ -786,10 +790,12 @@ class OpenAICodexNativeProvider:
                 image_model=image_model,
                 input_images=input_images,
             )
+            result_category = "base64_decode"
             try:
                 image_bytes = base64.b64decode(image_b64, validate=True)
             except (binascii.Error, ValueError) as exc:
                 raise CodexNativeAuthError("Codex response contained invalid image data") from exc
+            result_category = "image_decode"
             with Image.open(BytesIO(image_bytes)) as image:
                 pixel_size = f"{image.width}x{image.height}"
             metadata = {
@@ -810,11 +816,12 @@ class OpenAICodexNativeProvider:
                 "mode": "image_edit" if input_images else "text_to_image",
                 "input_image_count": len(input_images),
             }
+            result_category = "internal_error"
             return repo.stage_result(job_id, image_bytes, "openai-codex-native.png", metadata, job_snapshot=job)
         except GenerationJobConflict as exc:
             if isinstance(repo.local_result_recovery(job_id), dict):
                 return repo.get_job(job_id)
-            repo.mark_failed(job_id, str(exc))
+            repo.mark_failed(job_id, str(exc), diagnostics=oauth_image_failure(exc, result_category))
             raise
         except CodexNativeRateLimitError as exc:
             failed = repo.mark_failed(job_id, str(exc), exc.retry_after_seconds)
@@ -826,20 +833,17 @@ class OpenAICodexNativeProvider:
         except Exception as exc:
             if isinstance(repo.local_result_recovery(job_id), dict):
                 return repo.get_job(job_id)
-            failed = repo.mark_failed(job_id, str(exc))
+            failed = repo.mark_failed(job_id, str(exc), diagnostics=oauth_image_failure(exc, result_category))
             raise CodexNativeAuthError(failed.error or "Codex native generation failed") from exc
 
     def _input_image_data_urls(self, job, library_path: Path) -> list[dict[str, Any]]:
-        raw_images = job.parameters.get("input_images") if isinstance(job.parameters, dict) else None
-        if not isinstance(raw_images, list):
-            return []
+        from backend.services.generation_jobs import oauth_dispatch_inputs
+        raw_images = oauth_dispatch_inputs(job, CodexNativeAuthError)
         if len(raw_images) > MAX_INPUT_IMAGES:
             raise CodexNativeAuthError(f"Generation edit supports up to {MAX_INPUT_IMAGES} input images")
         input_images: list[dict[str, Any]] = []
         repo = GenerationJobRepository(library_path)
         for index, raw in enumerate(raw_images):
-            if not isinstance(raw, dict):
-                continue
             name = str(raw.get("name") or f"input-{index + 1}.png")
             source = str(raw.get("source") or "uploaded")
             image_id = raw.get("image_id")
@@ -852,11 +856,14 @@ class OpenAICodexNativeProvider:
                             result_path,
                             allowed_roots={"generation-references"},
                         )
+                        data = image_path.read_bytes()
                     else:
-                        _, image_path, mime_type = repo.resolve_library_reference(image_id)
+                        _, data, mime_type = repo.read_library_reference(image_id)
                 except GenerationJobConflict as exc:
                     raise CodexNativeAuthError(str(exc)) from exc
-                input_images.append({"type": "input_image", "image_url": _data_url_from_bytes(image_path.read_bytes(), mime_type=mime_type), "name": name, "source": source, "image_id": image_id})
+                if not frozen_reference_matches(job, raw, data, library_path=library_path):
+                    raise CodexNativeAuthError("Frozen library reference changed")
+                input_images.append({"type": "input_image", "image_url": _data_url_from_bytes(data, mime_type=mime_type), "name": name, "source": source, "image_id": image_id})
                 continue
             data_url = raw.get("data_url")
             if isinstance(data_url, str) and data_url:
@@ -872,7 +879,12 @@ class OpenAICodexNativeProvider:
                     image_path, mime_type = resolve_generation_input_image_path(library_path, result_path)
                 except GenerationJobConflict as exc:
                     raise CodexNativeAuthError(str(exc)) from exc
-                input_images.append({"type": "input_image", "image_url": _data_url_from_bytes(image_path.read_bytes(), mime_type=mime_type), "name": name, "source": source, "result_path": result_path})
+                data = image_path.read_bytes()
+                if not frozen_reference_matches(job, raw, data, library_path=library_path):
+                    raise CodexNativeAuthError("Frozen reference image changed")
+                input_images.append({"type": "input_image", "image_url": _data_url_from_bytes(data, mime_type=mime_type), "name": name, "source": source, "result_path": result_path})
+        if len(input_images) != len(raw_images):
+            raise CodexNativeAuthError("Missing reference image for editing")
         return input_images
 
     def suggest_title(self, library_path: Path | str, prompt_text: str) -> str:
@@ -974,6 +986,9 @@ class OpenAICodexNativeProvider:
             response = client.post(f"{CODEX_BASE_URL}/{endpoint}", headers=headers, json=payload)
         if response.status_code != 200:
             message = _codex_response_error_message(response, api="Images")
+            if response.status_code in {408, 504} or response.status_code < 400:
+                category = "read_timeout" if response.status_code >= 400 else "missing_image"
+                raise CodexNativeAuthError(message, image_diagnostics={"category": category, "http_status": response.status_code})
             if response.status_code == 429:
                 raise CodexNativeRateLimitError(
                     message,
@@ -983,13 +998,16 @@ class OpenAICodexNativeProvider:
         try:
             body = response.json()
         except ValueError as exc:
-            raise CodexNativeAuthError("Codex Images API returned invalid JSON") from exc
+            raise CodexNativeAuthError("Codex Images API returned invalid JSON",
+                image_diagnostics={"category": "invalid_json_response", "http_status": 200}) from exc
         data = body.get("data") if isinstance(body, dict) else None
         if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
-            raise CodexNativeAuthError("Codex Images API response contained no single image result")
+            raise CodexNativeAuthError("Codex Images API response contained no single image result",
+                image_diagnostics={"category": "missing_image", "http_status": 200})
         result = data[0].get("b64_json")
         if not isinstance(result, str) or not result:
-            raise CodexNativeAuthError("Codex Images API response contained no image data")
+            raise CodexNativeAuthError("Codex Images API response contained no image data",
+                image_diagnostics={"category": "missing_image", "http_status": 200})
         # Keep a small diagnostic allowlist, never the raw response or headers.
         reported: dict[str, Any] = {}
         for source, target in (("quality", "reported_quality"), ("size", "reported_size"), ("model", "reported_model")):

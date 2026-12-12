@@ -92,6 +92,11 @@ def test_persistent_database_failure_retains_image_and_receipt(pending_case,monk
     library,repo,job,_,calls = pending_case
     receipt = library/'generation-results'/job.id/'local-result.json'
     original = receipt.read_bytes()
+    # A manual upload must not add even a second candidate to the paid result.
+    with pytest.raises(GenerationJobConflict):
+        repo.stage_result(job.id, picture('orange'), 'unrelated.png')
+    assert receipt.read_bytes() == original
+    assert [f.read_bytes() for f in receipt.parent.glob("result-*")] == [picture()]
     for _ in range(2):
         with fail_result_database(monkeypatch,'update'), pytest.raises(sqlite3.Error):
             repo.recover_local_result(job.id)

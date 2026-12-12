@@ -36,11 +36,14 @@ _CATEGORIES = frozenset({
     'api_error', 'local_validation', 'internal_error', 'connect_timeout', 'read_timeout',
     'connection_error', 'incomplete_stream', 'invalid_stream', 'non_json_response',
     'invalid_json_response', 'missing_image', 'image_too_large', 'base64_decode', 'image_decode',
-    'preview_storage', 'image_download_http', 'reference_missing', 'unknown',
+    'preview_storage', 'image_download_http', 'reference_missing', 'moderation', 'unknown', 'backend_restart',
 })
 _MODERATION = frozenset({'sexual', 'sexual/minors', 'violence', 'violence/graphic', 'hate',
     'hate/threatening', 'harassment', 'harassment/threatening', 'self-harm', 'self-harm/intent',
     'self-harm/instructions', 'illicit', 'illicit/violent'})
+INTERRUPTED_BY_BACKEND_RESTART_ERROR = (
+    "Generation job was interrupted by backend restart. Retry is blocked because the outcome is unknown."
+)
 _MESSAGES = {
     'quota': '生图供应商余额或额度不足，请检查账户或选择可用配置。',
     'model_unsupported': '当前供应商不支持所选模型或接口，请检查生图配置。',
@@ -54,7 +57,10 @@ _MESSAGES = {
     'request_too_large': '请求内容超过接口或网关允许的大小，请减少本次发送内容后再提交。',
     'unknown': '本次图片请求未完成，原因未明确，请查看诊断信息。',
 }
+UNVERIFIED_QUEUE_TARGET = '无法核实旧任务的原连接。请载入草稿，核对连接后重新提交。'
 _CONFIGURATION_REASONS = {
+    'queued_target_unverified': UNVERIFIED_QUEUE_TARGET,
+    'queued_target_changed': '排队后连接地址、密钥、协议或网络设置已更改，尚未提交请求。请核对当前连接并新建任务。',
     'direct_route_unavailable': '当前无法确认 Windows 直连出口，尚未提交请求。',
     'direct_dns_failed': '无法解析 API 地址，当前无法确认直连出口，尚未提交请求。',
     'direct_fake_ip': 'API 地址解析为代理 Fake-IP，当前无法确认直连出口，尚未提交请求。',
@@ -171,14 +177,18 @@ def classify_failure(raw=None, *, code=None):
     status, category = data.get('http_status'), data.get('category')
     uncertain = category in {'connect_timeout', 'read_timeout', 'connection_error', 'incomplete_stream', 'preview_storage'} or code in {'unknown', 'upstream_unknown', 'upstream_outcome_unknown', 'interrupted'}
     kind = 'unknown'
-    if codes & {'reference_missing', 'frozen_reference_invalid', 'reference_unavailable'} or category == 'reference_missing':
+    # A gateway can time out after forwarding the paid POST. Its body is not
+    # proof of a supplier refusal, even when it looks like a structured error.
+    if status in {408, 504} or category == 'backend_restart':
+        kind, uncertain = 'network', True
+    elif codes & {'reference_missing', 'frozen_reference_invalid', 'reference_unavailable'} or category == 'reference_missing':
         kind = 'reference_missing'
     elif 'network_configuration' in codes or category == 'local_validation':
         kind = 'configuration'
         uncertain = False
     elif status == 413:
         kind = 'request_too_large'
-    elif codes & {'moderation_blocked', 'content_policy_violation', 'safety_violation'}:
+    elif category == 'moderation' or codes & {'moderation_blocked', 'content_policy_violation', 'safety_violation'}:
         kind = 'moderation'
     elif codes & {'insufficient_quota', 'insufficient_balance', 'billing_hard_limit_reached'}:
         kind = 'quota'
@@ -188,12 +198,17 @@ def classify_failure(raw=None, *, code=None):
         kind = 'rate_limit'
     elif category in {'authentication', 'permission_or_group'} or status in (401, 403):
         kind = 'authentication'
+    elif category in {'image_decode', 'base64_decode', 'image_too_large', 'image_download_http', 'invalid_stream',
+                      'non_json_response', 'invalid_json_response', 'missing_image'} and (status is None or status < 400):
+        uncertain = True
     elif uncertain:
         kind = 'network'
     elif category == 'upstream_error' or (status is not None and status >= 500):
         kind = 'service'
     message = (_CONFIGURATION_REASONS.get(data.get('configuration_reason'), '本地连接配置未通过校验，尚未提交请求。')
-               if 'network_configuration' in codes else _MESSAGES[kind])
+               if 'network_configuration' in codes and not uncertain else _MESSAGES[kind])
+    if category == 'backend_restart':
+        message = INTERRUPTED_BY_BACKEND_RESTART_ERROR
     structured = ['HTTP 413：请求内容超过接口或网关允许的大小。'] if kind == 'request_too_large' else []
     for key, label in (('code', '代码'), ('param', '参数')):
         if error.get(key) and error[key] != 'unrecognized':
@@ -213,3 +228,53 @@ def classify_failure(raw=None, *, code=None):
         structured.append('供应商未提供更具体原因。')
     return {'kind': kind, 'message': message, 'outcomeUnknown': uncertain,
             'detail': '；'.join(structured), 'reasonProvided': reason_provided}
+
+
+def legacy_interruption(provider, metadata, *, started_at, error):
+    """Pre-diagnostics failures that did not prove upstream rejection."""
+    if provider == "manual_upload":
+        return None
+    if metadata.get("stale_running_marked_failed") is True:
+        return "incomplete_stream"
+    if started_at and error == "Generation job was interrupted by backend restart. Retry to run it again.":
+        return "backend_restart"
+    return None
+
+
+def image_outcome_unknown(provider, metadata, *, started_at=None, error=None):
+    """Use the same paid replay boundary for Agent, Gallery and restored jobs."""
+    if metadata.get('restored_outcome_unknown') or legacy_interruption(
+            provider, metadata, started_at=started_at, error=error):
+        return True
+    prior = metadata.get('failure')
+    execution = metadata.get('execution')
+    link = metadata.get('agentRetry') or metadata.get('agent')
+    native = provider in {'agent_native', 'agent_native_batch'}
+    terminal = native and isinstance(link, dict) and link.get('nativeTerminalStatus') == 'failed'
+    if ((isinstance(prior, dict) and prior.get('outcomeUnknown') is True and not terminal)
+            or (isinstance(execution, dict) and execution.get('phase') == 'unknown')):
+        return True
+    diagnostics = metadata.get('error_diagnostics')
+    if diagnostics is None and not link and not native:
+        # Historical non-Agent jobs predate structured receipts.
+        return False
+    diagnostics = safe_diagnostics(diagnostics)
+    failure = classify_failure(diagnostics)
+    if failure['outcomeUnknown']:
+        return True
+    return not (
+        diagnostics.get('http_status', 0) >= 400
+        or failure['kind'] in {'quota', 'model_unsupported', 'moderation', 'rate_limit', 'authentication', 'reference_missing'}
+        or diagnostics.get('category') == 'local_validation'
+        or terminal
+    )
+
+
+def oauth_image_failure(exc, result_category=None):
+    """Keep explicit rejections and OAuth preflight errors separate from an unconfirmed image POST."""
+    import httpx
+    if result_category:
+        return {'category': result_category, 'http_status': 200}
+    if isinstance(exc, httpx.HTTPError):
+        return {'category': 'read_timeout' if isinstance(exc, httpx.ReadTimeout) else 'connection_error'}
+    return getattr(exc, 'image_diagnostics', None)

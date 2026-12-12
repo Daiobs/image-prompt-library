@@ -7,7 +7,29 @@ remain separate and continue using the original queue/receipt guards.
 from pathlib import Path
 import time
 from backend.services.generation_jobs import GenerationJobRepository, GenerationJobConflict
-from backend.services.agent_diagnostics import safe_diagnostics
+from backend.services.agent_diagnostics import UNVERIFIED_QUEUE_TARGET, safe_diagnostics
+from .base import UnexpectedFinalImages
+
+
+def missing_queue_binding(job, *, retry=False):
+    """A profile ID alone does not identify the original destination or account."""
+    parameters = job.parameters or {}
+    metadata = getattr(job, 'metadata', {}) or {}
+    if parameters.get('protocol', 'openai_compatible') != 'openai_compatible':
+        return not parameters.get('protocol_profile_fingerprint')
+    if '_queued_target' in metadata:
+        return False  # The adapter compares it with the actual sending configuration.
+    requested = metadata.get('requested')
+    requested = requested if isinstance(requested, dict) else {}
+    if metadata.get('agent') or metadata.get('agentRetry'):
+        return True
+    # A pre-profile task used the single legacy connection. Some old results
+    # had 'legacy' added only on one side of the parameters/requested pair.
+    if any(values.get('compatible_profile_id', 'legacy') != 'legacy' for values in (parameters, requested)):
+        return True
+    if 'compatible_profile_id' not in parameters:
+        return False
+    return not (retry and requested and 'compatible_profile_id' not in requested)
 
 
 def run_image_job(provider, library_path, job_id, *, provider_id, error_type,
@@ -27,6 +49,10 @@ def run_image_job(provider, library_path, job_id, *, provider_id, error_type,
     try:
         repo.record_execution(job_id, 'preparing')
         provider.config.validate_path(library_path)
+        if missing_queue_binding(job) and getattr(provider.config, 'agent_identity_verified', False) is not True:
+            raise error_type(UNVERIFIED_QUEUE_TARGET, {
+                'category': 'local_validation', 'configuration_reason': 'queued_target_unverified',
+                'error': {'code': 'network_configuration'}})
         prompt = job.edited_prompt_text if job.edited_prompt_text is not None else (job.prompt_text or "")
         if not prompt.strip():
             raise error_type("Generation prompt is required")
@@ -34,6 +60,10 @@ def run_image_job(provider, library_path, job_id, *, provider_id, error_type,
         if getattr(job, "mode", "text_to_image") in {"image_edit", "text_reference_to_image"} and not inputs:
             raise error_type("This generation mode requires a reference image")
         parameters = dict(job.parameters or {})
+        # Only the server-side queue receipt may supply this private binding.
+        parameters.pop('_queued_target', None)
+        if '_queued_target' in (getattr(job, 'metadata', {}) or {}):
+            parameters['_queued_target'] = job.metadata['_queued_target']
         # Old jobs belonged to the original single provider, never a later default.
         parameters.setdefault("compatible_profile_id", "legacy")
         # Old queued tasks must keep their original nonstreaming request behavior.
@@ -48,7 +78,6 @@ def run_image_job(provider, library_path, job_id, *, provider_id, error_type,
         repo.record_execution(job_id, 'generating', preparationMs=(time.monotonic() - preparation_started) * 1000)
         result = provider.generate(prompt, parameters, inputs,
             on_partial=lambda data, metadata: repo.stage_stream_preview(job_id, data, metadata))
-        from .adapters.native_images import UnexpectedFinalImages
         if isinstance(result, UnexpectedFinalImages):
             from backend.services.generation_result_recovery import job_directory, _image_details
             from backend.services.image_store import _atomic_write_bytes
@@ -80,8 +109,9 @@ def run_image_job(provider, library_path, job_id, *, provider_id, error_type,
             return repo.get_job(job_id)
         message = str(exc) if isinstance(exc, error_type) else "Compatible image generation failed; no automatic retry was attempted"
         diagnostics = exc.diagnostics if isinstance(exc, error_type) else {"category": "internal_error"}
-        repo.mark_failed(job_id, message, diagnostics=diagnostics)
-        repo.record_execution(job_id, 'failed', providerMs=diagnostics.get('provider_ms'))
+        failed = repo.mark_failed(job_id, message, diagnostics=diagnostics)
+        phase = 'unknown' if (failed.metadata.get('failure') or {}).get('outcomeUnknown') else 'failed'
+        repo.record_execution(job_id, phase, providerMs=diagnostics.get('provider_ms'))
         raise error_type(message, diagnostics) from None
     repo.record_execution(job_id, 'completed', resultWriteMs=(time.monotonic() - write_started) * 1000)
     return repo.get_job(job_id)

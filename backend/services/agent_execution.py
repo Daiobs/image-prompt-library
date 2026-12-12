@@ -35,7 +35,7 @@ from backend.services.agent_context_pipeline import (
 from backend.services.providers.registry import text_provider_for_profile
 from backend.services import agent_execution_timing as timing
 from backend.services import agent_editing_task as editing
-from backend.services.agent_diagnostics import safe_diagnostics, network_configuration_diagnostics
+from backend.services.agent_diagnostics import safe_diagnostics, network_configuration_diagnostics, image_outcome_unknown
 from backend.services.api_network import ApiNetworkError, create_api_client
 from backend.services.agent_image_inputs import encode_verified_image
 
@@ -86,13 +86,41 @@ def key_for(library, request_id):
 
 def check_active(repo, request_id):
     request = repo.request(request_id)
+    _require_active(repo, request)
+    return request
+
+
+def _require_active(repo, request):
+    if request is None:
+        raise AgentError("not_found", "请求不存在。", 404)
     if request["stop_requested"] or request["state"] == "stopped":
         raise AgentError("stopped", "已停止生成。")
     if request["state"] not in ACTIVE_STATES:
         raise AgentError("interrupted", "本轮请求未处于执行状态；不会自动重发。")
     if str(repo.library.resolve()) in _closing:
         raise AgentError("interrupted", "后端已停止，本轮未自动重发。")
-    return request
+
+
+def _wait_for_image_jobs(repo, request_id, job_ids, *, record_phase=False):
+    """Poll only this batch and live request flags, without reloading the transcript."""
+    placeholders = ",".join("?" for _ in job_ids)
+    while True:
+        with connect(repo.library) as conn:
+            request = conn.execute("SELECT state,stop_requested FROM agent_requests WHERE id=?", (request_id,)).fetchone()
+            _require_active(repo, request)
+            rows = {row["id"]: row for row in conn.execute(
+                f"SELECT * FROM generation_jobs WHERE id IN ({placeholders})", job_ids)}
+        # Use the same live recovery projection as get_job even when SQLite
+        # hasn't changed. Preserve call order and fail on a missing child.
+        jobs = [repo.jobs._record_from_row(rows[jid]) for jid in job_ids]
+        if any(job.metadata.get('local_result_recovery') for job in jobs):
+            raise AgentError('local_result_pending', '图片已取得，本地保存记录待恢复；请恢复原结果，不要重新生成。')
+        if record_phase and any(job.status == 'running' for job in jobs):
+            record_phase = False
+            repo.record_execution(request_id, phase='generating_images')
+        if all(job.status not in {"queued", "running"} for job in jobs):
+            return jobs
+        time.sleep(0.05)
 
 
 def context_image_url(repo, asset_id):
@@ -743,28 +771,28 @@ def _execute_calls(repo, request_id, step, output, refs):
             else:
                 enqueue_generation_jobs(repo.library, provider="openai_compatible")
             repo.update(request_id, state="waiting_for_jobs")
-            generating = False
-            while True:
-                check_active(repo, request_id)
-                current = [repo.jobs.get_job(job.id) for _, job in jobs]
-                if any(job.metadata.get('local_result_recovery') for job in current):
-                    raise AgentError('local_result_pending', '图片已取得，本地保存记录待恢复；请恢复原结果，不要重新生成。')
-                if not generating and any(job.status == 'running' for job in current):
-                    generating = True
-                    repo.record_execution(request_id, phase='generating_images')
-                if all(job.status not in {"queued", "running"} for job in current):
-                    break
-                time.sleep(0.05)
-            results = [{"id": image["id"], "status": "done" if job.status in {"succeeded", "accepted"} else "error",
-                        **({} if job.status in {"succeeded", "accepted"} else {"error": job.error or "图像生成失败"})}
-                       for (image, _), job in zip(jobs, current)]
+            current = _wait_for_image_jobs(repo, request_id, [job.id for _, job in jobs], record_phase=True)
+            results = []
+            for (image, _), job in zip(jobs, current):
+                if job.status in {"succeeded", "accepted"}:
+                    results.append({"id": image["id"], "status": "done"})
+                elif job.status == "failed" and image_outcome_unknown(job.provider, job.metadata):
+                    results.append({"id": image["id"], "status": "unknown", "error": "图片结果尚未确认"})
+                else:
+                    results.append({"id": image["id"], "status": "error", "error": job.error or "图像生成失败"})
             result = {"images": results} if name == "generate_image_batch" else results[0]
         else:
             raise AgentError("capability_unsupported", "模型调用了未启用的工具。", 400)
         item = {"type": "function_call_output", "call_id": call_id, "output": encoded(result)}
         function_outputs.append(item)
         request = repo.request(request_id)
-        repo.update(request_id, output=merge_output(request["round"]["responseOutput"], [item]), state="running", outcome="known")
+        # A completed planning response only acknowledges the tool call. Preserve
+        # uncertainty from any image in the same transaction as its tool output.
+        unknown = name in {"generate_image", "generate_image_batch"} and any(r["status"] == "unknown" for r in results)
+        repo.update(request_id, output=merge_output(request["round"]["responseOutput"], [item]),
+                    state="running", outcome="unknown" if unknown else "known")
+        if unknown:
+            raise AgentError("upstream_outcome_unknown", "图片请求的结果尚未确认，请先核对原请求；不会自动重发。")
         if name in {"generate_image", "generate_image_batch"} and any(result["status"] == "error" for result in results):
             raise AgentError("image_job_failed", timing.image_failure_message(current))
     return function_outputs
@@ -902,8 +930,9 @@ def fail_unstarted_agent_job(repo, job_id, message):
     from backend.services.generation_jobs import now
     timestamp = now()
     with connect(repo.library) as conn:
-        conn.execute("UPDATE generation_jobs SET status='failed',error=?,completed_at=?,updated_at=? WHERE id=? AND status='queued'",
-                     (message, timestamp, timestamp, job_id))
+        conn.execute("""UPDATE generation_jobs SET status='failed',error=?,completed_at=?,updated_at=?,
+                     metadata=json_set(metadata,'$.error_diagnostics',json_object('category','local_validation'))
+                     WHERE id=? AND status='queued' AND started_at IS NULL""", (message, timestamp, timestamp, job_id))
 
 
 def run_compatible_agent_job(library, job_id):
@@ -921,6 +950,8 @@ def run_compatible_agent_job(library, job_id):
             from backend.services.agent_recipe_execution import verify_job_recipe
             verify_job_recipe(repo, request, job)
         class FrozenConfig:
+            agent_identity_verified = True  # verified_profile checked the original request digest above.
+
             def validate_path(self, library_path):
                 OpenAICompatibleConfig(library_path=library_path).validate_path(library_path)
 
@@ -975,22 +1006,22 @@ class NativeAgentImageProvider:
             if link.get('executionKind') == 'prompt_execution':
                 from backend.services.agent_recipe_execution import verify_job_recipe
                 verify_job_recipe(repo, request, job)
-            repo.jobs.mark_running(job_id, **({'queued_only': True} if link.get('executionKind') == 'prompt_execution' else {}))
+            repo.jobs.mark_running(job_id, queued_only=True)
             claimed = True
             content = [{"type": "input_text", "text": job.prompt_text}]
             recipe_bytes = [] if link.get('executionKind') == 'prompt_execution' else None
-            from backend.services.generation_jobs import resolve_generation_input_image_path
+            from backend.services.generation_jobs import frozen_reference_matches, resolve_generation_input_image_path
             for spec in job.parameters.get("input_images", []):
                 path, mime = resolve_generation_input_image_path(repo.library, spec["result_path"])
+                data = path.read_bytes()
+                if not frozen_reference_matches(job, spec, data, library_path=repo.library):
+                    raise AgentError("frozen_reference_invalid", "已冻结的参考图片已改变，未调用图片接口。", 400)
                 if recipe_bytes is not None:
                     from backend.services.agent_recipe_execution import native_recipe_binding
                     reference = request['round']['directRecipe']['references'][len(recipe_bytes)]
-                    data = path.read_bytes()
                     recipe_bytes.append(data)
                     content.append(native_recipe_binding(reference))
-                    content.append({"type": "input_image", "image_url": encode_verified_image(data, mime)})
-                else:
-                    content.append({"type": "input_image", "image_url": encode_verified_image(path.read_bytes(), mime)})
+                content.append({"type": "input_image", "image_url": encode_verified_image(data, mime)})
             image_tool = {"type": "image_generation", "action": "auto",
                           **native_image_parameters(request["body"]["params"])}
             if request["frozen"]["imageModel"]:

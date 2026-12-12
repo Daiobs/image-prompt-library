@@ -14,6 +14,10 @@ from .services.text_normalize import to_traditional
 TEMPLATE_TAG_NAME = "template"
 IMAGE_MEDIA_ROOTS = ("originals", "thumbs", "previews")
 _PROMPT_TEMPLATE_RE = re.compile(r"{{([^{}]*)}}")
+# Prompts created together share a timestamp. Keep their insertion order on ties.
+_PROMPT_ORDER = "is_primary DESC, created_at, rowid"
+_IMAGE_ORDER = "CASE role WHEN 'result_image' THEN 0 ELSE 1 END, sort_order, created_at, rowid"
+_SUMMARY_BATCH_SIZE = 500  # Also works with SQLite's older 999-parameter limit.
 
 
 def prompt_has_template_variables(text: str) -> bool:
@@ -58,6 +62,14 @@ class StoredImageInput:
     generation_provider: str | None = None
     generation_model: str | None = None
     role: str = "result_image"
+
+class ItemImagesConflict(ValueError):
+    """The editor cannot account for all images currently owned by the item."""
+
+
+class ItemImageFileMissing(ValueError):
+    """Stored media disappeared before its database reference could be committed."""
+
 
 class ItemRepository:
     def __init__(self, library_path: Path | str):
@@ -240,13 +252,16 @@ class ItemRepository:
         self.rebuild_search(conn, iid)
         return iid
 
-    def update_item(self, item_id: str, payload: ItemUpdate) -> ItemDetail:
+    def update_item(self, item_id: str, payload: ItemUpdate, *,
+                    image_edit: ItemImagesUpdate | None = None) -> ItemDetail:
         data = payload.model_dump(exclude_unset=True)
         scalar = {k:v for k,v in data.items() if k in {"title","model","source_name","source_url","author","rating","notes"}}
         with connect(self.library_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing_item = conn.execute("SELECT cluster_id FROM items WHERE id=? AND deleted_at IS NULL", (item_id,)).fetchone()
             if existing_item is None:
                 raise KeyError(item_id)
+            removed_paths = self._apply_image_edit(conn, item_id, image_edit) if image_edit else set()
             previous_cluster_id = existing_item["cluster_id"]
             if "cluster_name" in data or "cluster_id" in data:
                 scalar["cluster_id"] = self.ensure_cluster(conn, data.get("cluster_name"), data.get("cluster_id"))
@@ -287,6 +302,8 @@ class ItemRepository:
             if "cluster_id" in scalar and scalar["cluster_id"] != previous_cluster_id:
                 self.delete_empty_clusters(conn)
             conn.commit()
+        if removed_paths:
+            self._remove_unreferenced_media_files(removed_paths)
         return self.get_item(item_id)
 
     def batch_items(self, payload: ItemBatchRequest) -> ItemBatchResult:
@@ -446,12 +463,16 @@ class ItemRepository:
             raise KeyError(item_id)
         if image.role not in {"result_image", "reference_image"}:
             raise ValueError("Invalid image role")
-        for path in (image.original_path, image.thumb_path, image.preview_path):
-            if path is not None and self._safe_library_file(path) is None:
+        # The same JPEG can have different original suffixes while sharing
+        # both derivatives. Check each declared file under the writer lock.
+        paths = [image.original_path]
+        paths.extend(path for path in (image.thumb_path, image.preview_path) if path is not None)
+        for path in paths:
+            resolved = self._safe_library_file(path)
+            if resolved is None:
                 raise ValueError("Image path must be inside the library media folders")
-        original = self._safe_library_file(image.original_path)
-        if image.file_sha256 and not original.is_file():
-            raise ValueError("Image file is missing; upload the image again")
+            if image.file_sha256 and not resolved.is_file():
+                raise ItemImageFileMissing("Image file is missing. Retry saving the image.")
         iid = new_id("img")
         ts = now()
         order = conn.execute("SELECT COALESCE(MAX(sort_order),-1)+1 FROM images WHERE item_id=?", (item_id,)).fetchone()[0]
@@ -476,6 +497,9 @@ class ItemRepository:
         return image
 
     def update_images(self, item_id: str, payload: ItemImagesUpdate) -> ItemDetail:
+        return self.update_item(item_id, payload.item_update or ItemUpdate(), image_edit=payload)
+
+    def _apply_image_edit(self, conn, item_id: str, payload: ItemImagesUpdate) -> set[str]:
         image_ids = [image.id for image in payload.images]
         image_id_set = set(image_ids)
         if len(image_ids) != len(image_id_set):
@@ -483,91 +507,125 @@ class ItemRepository:
         if not any(image.role == "result_image" for image in payload.images):
             raise ValueError("An item must keep at least one result image")
 
-        with connect(self.library_path) as conn:
-            if conn.execute("SELECT 1 FROM items WHERE id=? AND deleted_at IS NULL", (item_id,)).fetchone() is None:
-                raise KeyError(item_id)
-            rows = conn.execute("SELECT * FROM images WHERE item_id=?", (item_id,)).fetchall()
-            existing_by_id = {row["id"]: row for row in rows}
-            unknown_ids = image_id_set - set(existing_by_id)
-            if unknown_ids:
-                raise ValueError("Image does not belong to this item")
-
-            removed_rows = [row for image_id, row in existing_by_id.items() if image_id not in image_id_set]
-            for sort_order, image in enumerate(payload.images):
-                conn.execute(
-                    "UPDATE images SET role=?, sort_order=? WHERE id=? AND item_id=?",
-                    (image.role, sort_order, image.id, item_id),
-                )
-            if removed_rows:
-                conn.executemany(
-                    "DELETE FROM images WHERE id=? AND item_id=?",
-                    [(row["id"], item_id) for row in removed_rows],
-                )
-            conn.execute("UPDATE items SET updated_at=? WHERE id=?", (now(), item_id))
-
-            candidate_paths = {
-                path
-                for row in removed_rows
-                for path in (row["original_path"], row["thumb_path"], row["preview_path"])
-                if path
-            }
-            still_used = {
-                path
-                for path in candidate_paths
-                if conn.execute(
-                    """SELECT 1 FROM images
-                       WHERE original_path=? OR thumb_path=? OR preview_path=?
-                       LIMIT 1""",
-                    (path, path, path),
-                ).fetchone() is not None
-            }
-            conn.commit()
-
-        self._remove_unreferenced_media_files(candidate_paths - still_used)
-        return self.get_item(item_id)
+        # Use the same role-first order as GET. An appended image need not
+        # advance items.updated_at, so a timestamp is not an adequate guard.
+        existing = self._images(conn, item_id)
+        current = [(image.id, image.role) for image in existing]
+        existing_ids = {image.id for image in existing}
+        if payload.expected_images is not None:
+            if [(image.id, image.role) for image in payload.expected_images] != current:
+                raise ItemImagesConflict("The item images changed. Reload the list and review your edits.")
+        if image_id_set - existing_ids:
+            raise ValueError("Image does not belong to this item")
+        if payload.expected_images is None:
+            # Old clients cannot express the difference between an explicit
+            # removal and an unseen concurrent addition. Permit only a no-op.
+            if ([(image.id, image.role) for image in payload.images] == current
+                    and not payload.removed_ids and payload.item_update is None):
+                return set()
+            raise ItemImagesConflict("Reload the editor before changing item images.")
+        removed = existing_ids - image_id_set
+        if set(payload.removed_ids) != removed or len(payload.removed_ids) != len(removed):
+            raise ItemImagesConflict("Only explicitly removed images may be omitted.")
+        conn.executemany(
+            "UPDATE images SET role=?, sort_order=? WHERE id=? AND item_id=?",
+            [(image.role, position, image.id, item_id) for position, image in enumerate(payload.images)],
+        )
+        conn.executemany("DELETE FROM images WHERE id=? AND item_id=?",
+                         [(image_id, item_id) for image_id in removed])
+        conn.execute("UPDATE items SET updated_at=? WHERE id=?", (now(), item_id))
+        # File cleanup runs only after commit and rechecks all shared paths
+        # under a new write lock, including uploads since the edit committed.
+        return {path for image in existing if image.id in removed
+                for path in (image.original_path, image.thumb_path, image.preview_path) if path}
 
     def _tags(self, conn, item_id: str) -> list[TagRecord]:
         rows = conn.execute("SELECT t.id,t.name,t.kind,0 as count FROM tags t JOIN item_tags it ON it.tag_id=t.id WHERE it.item_id=? ORDER BY t.name", (item_id,)).fetchall()
         return [TagRecord(**dict(r)) for r in rows]
 
     def _prompts(self, conn, item_id: str) -> list[PromptRecord]:
-        rows = conn.execute("SELECT * FROM prompts WHERE item_id=? ORDER BY is_primary DESC, created_at", (item_id,)).fetchall()
-        prompts: list[PromptRecord] = []
-        for row in rows:
-            data = dict(row)
-            provenance = data.get("provenance")
-            if isinstance(provenance, str) and provenance.strip():
-                try:
-                    data["provenance"] = sanitize_structured_credentials(
-                        json.loads(provenance),
-                        redact_image_data=True,
-                    )
-                except json.JSONDecodeError:
-                    data["provenance"] = {}
-            else:
+        rows = conn.execute(f"SELECT * FROM prompts WHERE item_id=? ORDER BY {_PROMPT_ORDER}", (item_id,))
+        return [self._prompt_from_row(row) for row in rows]
+
+    def _prompt_from_row(self, row) -> PromptRecord:
+        data = dict(row)
+        provenance = data.get("provenance")
+        if isinstance(provenance, str) and provenance.strip():
+            try:
+                data["provenance"] = sanitize_structured_credentials(
+                    json.loads(provenance),
+                    redact_image_data=True,
+                )
+            except json.JSONDecodeError:
                 data["provenance"] = {}
-            data["is_primary"] = bool(data.get("is_primary"))
-            data["is_original"] = bool(data.get("is_original"))
-            prompts.append(PromptRecord(**data))
-        return prompts
+        else:
+            data["provenance"] = {}
+        data["is_primary"] = bool(data.get("is_primary"))
+        data["is_original"] = bool(data.get("is_original"))
+        return PromptRecord(**data)
 
     def _images(self, conn, item_id: str) -> list[ImageRecord]:
-        return [ImageRecord(**dict(r)) for r in conn.execute("""SELECT * FROM images WHERE item_id=?
-            ORDER BY CASE role WHEN 'result_image' THEN 0 ELSE 1 END, sort_order, created_at""", (item_id,)).fetchall()]
+        rows = conn.execute(f"SELECT * FROM images WHERE item_id=? ORDER BY {_IMAGE_ORDER}", (item_id,))
+        return [ImageRecord(**dict(row)) for row in rows]
 
-    def _summary_from_row(self, conn, row) -> ItemSummary:
-        prompts = self._prompts(conn, row["id"])
-        images = self._images(conn, row["id"])
-        return ItemSummary(id=row["id"], title=row["title"], slug=row["slug"], model=row["model"], source_name=row["source_name"], source_url=row["source_url"], cluster=self._cluster_from_row(row), tags=self._tags(conn,row["id"]), prompts=prompts, prompt_snippet=(prompts[0].text[:220] if prompts else None), first_image=(images[0] if images else None), rating=row["rating"], favorite=bool(row["favorite"]), archived=bool(row["archived"]), deleted_at=row["deleted_at"], updated_at=row["updated_at"], created_at=row["created_at"])
+    def _summary_from_row(self, row, *, prompts: list[PromptRecord], tags: list[TagRecord],
+                          first_image: ImageRecord | None) -> ItemSummary:
+        return ItemSummary(
+            id=row["id"], title=row["title"], slug=row["slug"], model=row["model"],
+            source_name=row["source_name"], source_url=row["source_url"], cluster=self._cluster_from_row(row),
+            tags=tags, prompts=prompts, prompt_snippet=prompts[0].text[:220] if prompts else None,
+            first_image=first_image, rating=row["rating"], favorite=bool(row["favorite"]),
+            archived=bool(row["archived"]), deleted_at=row["deleted_at"],
+            updated_at=row["updated_at"], created_at=row["created_at"],
+        )
+
+    def _list_summaries(self, conn, rows) -> list[ItemSummary]:
+        summaries = []
+        for start in range(0, len(rows), _SUMMARY_BATCH_SIZE):
+            batch = rows[start:start + _SUMMARY_BATCH_SIZE]
+            ids = [row["id"] for row in batch]
+            placeholders = ",".join("?" for _ in ids)
+            prompts = {item_id: [] for item_id in ids}
+            tags = {item_id: [] for item_id in ids}
+            for row in conn.execute(f"""SELECT * FROM prompts WHERE item_id IN ({placeholders})
+                    ORDER BY item_id, {_PROMPT_ORDER}""", ids):
+                prompts[row["item_id"]].append(self._prompt_from_row(row))
+            for row in conn.execute(f"""SELECT it.item_id, t.id, t.name, t.kind
+                    FROM item_tags it JOIN tags t ON t.id=it.tag_id
+                    WHERE it.item_id IN ({placeholders}) ORDER BY it.item_id, t.name""", ids):
+                tags[row["item_id"]].append(TagRecord(id=row["id"], name=row["name"], kind=row["kind"], count=0))
+
+            # Rank only this page's image keys, then fetch the full first image for each item.
+            first_images = {}
+            for row in conn.execute(f"""SELECT img.* FROM images img JOIN (
+                        SELECT rowid AS image_rowid,
+                               ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY {_IMAGE_ORDER}) AS position
+                        FROM images WHERE item_id IN ({placeholders})
+                    ) ranked ON ranked.image_rowid=img.rowid WHERE ranked.position=1""", ids):
+                first_images[row["item_id"]] = ImageRecord(**dict(row))
+            for row in batch:
+                item_id = row["id"]
+                summaries.append(self._summary_from_row(
+                    row, prompts=prompts[item_id], tags=tags[item_id], first_image=first_images.get(item_id),
+                ))
+        return summaries
 
     def get_item(self, item_id: str, *, include_trashed: bool = False) -> ItemDetail:
         with connect(self.library_path) as conn:
-            row = conn.execute("""SELECT i.*, c.id cluster_id, c.name cluster_name, c.names cluster_names, c.description cluster_description, c.sort_order cluster_sort_order FROM items i LEFT JOIN clusters c ON c.id=i.cluster_id WHERE i.id=?""", (item_id,)).fetchone()
-            if not row or (row["deleted_at"] is not None and not include_trashed): raise KeyError(item_id)
-            summary = self._summary_from_row(conn, row)
-            return ItemDetail(**summary.model_dump(), images=self._images(conn,item_id), notes=row["notes"], author=row["author"])
+            return self.get_item_in_transaction(conn, item_id, include_trashed=include_trashed)
 
-    def _date_filter_window(self, value: str) -> tuple[str, str | None]:
+    def get_item_in_transaction(self, conn, item_id: str, *, include_trashed: bool = False) -> ItemDetail:
+        row = conn.execute("""SELECT i.*, c.id cluster_id, c.name cluster_name, c.names cluster_names, c.description cluster_description, c.sort_order cluster_sort_order FROM items i LEFT JOIN clusters c ON c.id=i.cluster_id WHERE i.id=?""", (item_id,)).fetchone()
+        if not row or (row["deleted_at"] is not None and not include_trashed): raise KeyError(item_id)
+        images = self._images(conn, item_id)
+        summary = self._summary_from_row(
+            row, prompts=self._prompts(conn, item_id), tags=self._tags(conn, item_id),
+            first_image=images[0] if images else None,
+        )
+        return ItemDetail(**summary.model_dump(), images=images, notes=row["notes"], author=row["author"])
+
+    @staticmethod
+    def _date_filter_window(value: str) -> tuple[str, str | None]:
         current = datetime.now(timezone.utc)
         today = current.replace(hour=0, minute=0, second=0, microsecond=0)
         if value == "today":
@@ -577,7 +635,11 @@ class ItemRepository:
         days = 7 if value == "7d" else 30
         return (current - timedelta(days=days)).isoformat(), None
 
-    def list_items(self, q: str | None=None, cluster: str | None=None, tag: str | None=None, favorite: bool | None=None, archived: bool | None=False, sort: str="updated_desc", limit: int=100, offset: int=0, trashed: bool=False) -> ItemList:
+    @classmethod
+    def item_filter_sql(cls, *, q: str | None = None, cluster: str | None = None, tag: str | None = None,
+                        favorite: bool | None = None, archived: bool | None = False,
+                        trashed: bool = False) -> tuple[str, list[object]]:
+        """Shared WHERE clause for items i joined to clusters c."""
         parsed_query = parse_item_search_query(q or "")
         if parsed_query.archived is not None:
             archived = parsed_query.archived
@@ -589,11 +651,11 @@ class ItemRepository:
         if favorite is not None: where.append("i.favorite=?"); params.append(int(favorite))
         if parsed_query.favorite is not None: where.append("i.favorite=?"); params.append(int(parsed_query.favorite))
         if parsed_query.created:
-            start, end = self._date_filter_window(parsed_query.created)
+            start, end = cls._date_filter_window(parsed_query.created)
             where.append("i.created_at>=?"); params.append(start)
             if end: where.append("i.created_at<?"); params.append(end)
         if parsed_query.updated:
-            start, end = self._date_filter_window(parsed_query.updated)
+            start, end = cls._date_filter_window(parsed_query.updated)
             where.append("i.updated_at>=?"); params.append(start)
             if end: where.append("i.updated_at<?"); params.append(end)
         for tag_filter in parsed_query.tags:
@@ -627,12 +689,17 @@ class ItemRepository:
             else:
                 where.append("i.id IN (SELECT i2.id FROM items i2 LEFT JOIN prompts p2 ON p2.item_id=i2.id LEFT JOIN item_tags it2 ON it2.item_id=i2.id LEFT JOIN tags t2 ON t2.id=it2.tag_id LEFT JOIN clusters c2 ON c2.id=i2.cluster_id WHERE (i2.title LIKE ? OR p2.text LIKE ? OR t2.name LIKE ? OR c2.name LIKE ? OR i2.notes LIKE ?))")
                 params += [like, like, like, like, like]
-        where_sql = "WHERE " + " AND ".join(where) if where else ""
+        return "WHERE " + " AND ".join(where), params
+
+    def list_items(self, q: str | None=None, cluster: str | None=None, tag: str | None=None, favorite: bool | None=None, archived: bool | None=False, sort: str="updated_desc", limit: int=100, offset: int=0, trashed: bool=False) -> ItemList:
+        where_sql, params = self.item_filter_sql(
+            q=q, cluster=cluster, tag=tag, favorite=favorite, archived=archived, trashed=trashed,
+        )
         order = {"created_desc":"i.created_at DESC", "created_asc":"i.created_at ASC", "title_asc":"i.title COLLATE NOCASE ASC", "title_desc":"i.title COLLATE NOCASE DESC", "source_asc":"i.source_name COLLATE NOCASE ASC", "model_asc":"i.model COLLATE NOCASE ASC", "rating_desc":"i.rating DESC, i.updated_at DESC"}.get(sort, "i.updated_at DESC")
         with connect(self.library_path) as conn:
             total = conn.execute(f"SELECT COUNT(DISTINCT i.id) FROM items i LEFT JOIN clusters c ON c.id=i.cluster_id {where_sql}", params).fetchone()[0]
             rows = conn.execute(f"""SELECT i.*, c.id cluster_id, c.name cluster_name, c.names cluster_names, c.description cluster_description, c.sort_order cluster_sort_order FROM items i LEFT JOIN clusters c ON c.id=i.cluster_id {where_sql} GROUP BY i.id ORDER BY {order}, i.id ASC LIMIT ? OFFSET ?""", (*params, limit, offset)).fetchall()
-            return ItemList(items=[self._summary_from_row(conn,r) for r in rows], total=total, limit=limit, offset=offset)
+            return ItemList(items=self._list_summaries(conn, rows), total=total, limit=limit, offset=offset)
 
     def list_clusters(self) -> list[ClusterRecord]:
         with connect(self.library_path) as conn:

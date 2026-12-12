@@ -87,6 +87,12 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", "", to_traditional(text).casefold())
 
 
+def _section_ordinal(provenance: dict) -> int:
+    # Older accepted Markdown drafts have a title but no ordinal.
+    ordinal = provenance.get("section_ordinal")
+    return ordinal if type(ordinal) is int and ordinal > 0 else 1
+
+
 class ImportDraftConflict(ValueError):
     pass
 
@@ -336,18 +342,41 @@ class ImportDraftRepository:
             raise ImportDraftConflict("Import could not be committed; the draft and staged files were retained. Retry the import") from None
         return self._accepted_result(self.get_draft(draft_id))
 
+    def _duplicate_source(self, conn, payload: ImportDraftCreate) -> str | None:
+        # A file URL identifies the source document, not a single prompt. Only
+        # compare sections when an accepted receipt proves the earlier import.
+        # Manual URLs, anchors and unproven origins retain URL-level protection.
+        file_source = (payload.source_type == "repository" and payload.source_path and payload.prompts
+                       and payload.source_url.endswith(f"/blob/{payload.source_ref or 'main'}/{payload.source_path}"))
+        for row in conn.execute(
+            """SELECT i.id, d.title, d.prompts FROM items i
+               LEFT JOIN import_drafts d ON d.accepted_item_id=i.id AND d.status='accepted'
+                 AND d.source_type='repository' AND d.source_url=i.source_url AND d.source_path=?
+               WHERE i.source_url=? AND i.archived=0 AND i.deleted_at IS NULL
+               ORDER BY i.created_at""",
+            (payload.source_path, payload.source_url),
+        ):
+            if not file_source or row["title"] is None:
+                return row["id"]
+            if row["title"] != payload.title:
+                continue
+            prompts = _from_json(row["prompts"], [])
+            if not isinstance(prompts, list) or not prompts or not isinstance(prompts[0], dict):
+                return row["id"]
+            prior = prompts[0].get("provenance", {})
+            if not isinstance(prior, dict) or _section_ordinal(prior) == _section_ordinal(payload.prompts[0].provenance):
+                return row["id"]
+        return None
+
     def _find_duplicate(self, payload: ImportDraftCreate, *, conn=None) -> str | None:
         if conn is None:
             with closing(connect(self.library_path)) as owned:
                 return self._find_duplicate(payload, conn=owned)
         else:
             if payload.source_url:
-                row = conn.execute(
-                    "SELECT id FROM items WHERE source_url=? AND archived=0 AND deleted_at IS NULL ORDER BY created_at LIMIT 1",
-                    (payload.source_url,),
-                ).fetchone()
-                if row:
-                    return row["id"]
+                duplicate = self._duplicate_source(conn, payload)
+                if duplicate:
+                    return duplicate
             draft_texts = {_normalize_text(prompt.text) for prompt in payload.prompts if prompt.text.strip()}
             if draft_texts:
                 rows = conn.execute(

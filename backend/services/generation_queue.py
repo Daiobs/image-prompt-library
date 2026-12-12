@@ -6,6 +6,7 @@ from contextlib import suppress
 from pathlib import Path
 from threading import BoundedSemaphore, RLock, Timer
 
+from backend.services.agent_diagnostics import INTERRUPTED_BY_BACKEND_RESTART_ERROR
 from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository
 from backend.services.openai_codex_native import (
     PROVIDER_ID as CODEX_PROVIDER_ID,
@@ -19,11 +20,8 @@ from backend.services.providers.errors import ProviderError
 
 AUTOMATED_PROVIDER_IDS = automated_provider_ids()
 
-MAX_CONCURRENT_GENERATION_JOBS = 5
+MAX_CONCURRENT_GENERATION_JOBS = 10
 QUEUE_RESUME_RETRY_SECONDS = 5
-INTERRUPTED_BY_BACKEND_RESTART_ERROR = (
-    "Generation job was interrupted by backend restart. Retry to run it again."
-)
 
 _executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_GENERATION_JOBS, thread_name_prefix="generation-job")
 _lock = RLock()
@@ -101,7 +99,7 @@ def enqueue_generation_jobs(library_path: Path | str, *, provider: str = CODEX_P
     """Start queued provider jobs up to the local concurrency cap.
 
     This is intentionally in-process/local-first. Queued jobs persist in SQLite; the
-    active set only protects the current app process from launching more than five
+    active set only protects the current app process from launching more than ten
     provider calls at once.
     """
     library = Path(library_path)
@@ -175,6 +173,9 @@ def run_generation_job_now(library_path: Path | str, job_id: str):
         _direct_futures.setdefault(key, set()).add(future)
     try:
         job = GenerationJobRepository(library).get_job(job_id)
+        if (job.provider == CODEX_PROVIDER_ID and job.status == "failed"
+                and (job.metadata or {}).get("_generation_preflight_failed") is True):
+            return _run_provider_job(library, job_id, job.provider, allow_preflight_retry=True)
         return _run_provider_job(library, job_id, job.provider)
     finally:
         _provider_slots.release()
@@ -185,11 +186,13 @@ def run_generation_job_now(library_path: Path | str, job_id: str):
             future.set_result(None)
 
 
-def _run_provider_job(library, job_id, provider):
+def _run_provider_job(library, job_id, provider, *, allow_preflight_retry=False):
     repo = GenerationJobRepository(library)
     job = repo.get_job(job_id)
     if repo.local_result_recovery(job_id) is not None:
         return repo.recover_local_result(job_id)
+    if provider == CODEX_PROVIDER_ID and allow_preflight_retry:
+        return _provider_for(provider).run_job(library, job_id, allow_preflight_retry=True)
     if provider in {COMPATIBLE_PROVIDER_ID, "agent_native_batch"} and (job.metadata or {}).get("agentRetry"):
         from .agent_image_retry import run_agent_image_retry
         return run_agent_image_retry(library, job_id)

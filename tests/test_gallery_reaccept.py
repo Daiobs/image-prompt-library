@@ -60,7 +60,10 @@ def test_remove_only_accepted_image_allows_reaccept_into_existing_item(tmp_path)
     removed = saved["job"]["accepted_image_id"]
     keep = [{"id": image["id"], "role": image["role"]} for image in saved["item"]["images"]
             if image["id"] != removed]
-    assert client.put(f"/api/items/{item['id']}/images", json={"images": keep}).status_code == 200
+    expected = [{"id": image["id"], "role": image["role"]} for image in saved["item"]["images"]]
+    assert client.put(f"/api/items/{item['id']}/images", json={
+        "images": keep, "expected_images": expected, "removed_ids": [removed],
+    }).status_code == 200
     assert client.get(f"/api/generation-jobs/{second['id']}").json()["status"] == "succeeded"
     assert client.get(f"/api/generation-jobs/{first['id']}").json()["status"] == "accepted"
     assert client.post(f"/api/generation-jobs/{second['id']}/accept-into-item",
@@ -95,6 +98,7 @@ def test_migration_repairs_legacy_deleted_receipt_once(tmp_path):
     # Current application writes must not be run against an obsolete schema.
     legacy_boundary = db.MIGRATIONS.index('015_generation_reaccept.sql')
     with db.connect(library) as conn:
+        conn.execute("DROP TABLE generation_submissions")
         conn.execute("DROP INDEX idx_generation_agent_retry_conversation")
         conn.execute("ALTER TABLE agent_conversations DROP COLUMN editing_tasks")
         conn.execute("DROP TABLE agent_frozen_sources")

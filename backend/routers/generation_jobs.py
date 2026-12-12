@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
@@ -31,6 +32,7 @@ from backend.services.openai_codex_native import (
 from backend.services.xai_grok_oauth import GrokOAuthError, GrokOAuthRateLimitError
 from backend.services.openai_compatible import OpenAICompatibleError
 from backend.services.capture_organizer import enqueue_jobs as enqueue_metadata_jobs
+from backend.services import generation_submissions as submissions
 
 router = APIRouter(prefix="/generation-jobs", tags=["generation-jobs"])
 
@@ -75,7 +77,7 @@ def _sanitize_generation_job_record(job: GenerationJobRecord, repository: Genera
         visible_metadata = {
             key: value
             for key, value in metadata.items()
-            if not key.startswith("_generation_accept_")
+            if not key.startswith("_generation_accept_") and key != "_queued_target"
         }
         payload["metadata"] = sanitize_generation_parameters(visible_metadata, redact_image_data=True)
     if payload.get("error"):
@@ -104,36 +106,68 @@ def repo(request: Request) -> GenerationJobRepository:
     return GenerationJobRepository(request.app.state.library_path)
 
 
+def _action_id(request: Request) -> str | None:
+    keys = request.headers.getlist("Idempotency-Key")
+    if not keys:
+        return None
+    if len(keys) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", keys[0]):
+        raise HTTPException(status_code=422, detail="Invalid submission ID")
+    return keys[0]
+
+
+def _public_receipt(record):
+    if isinstance(record, GenerationJobAcceptResult):
+        return GenerationJobAcceptResult(job=_sanitize_generation_job_record(record.job), item=record.item)
+    if isinstance(record, GenerationJobSetRecord):
+        return record.model_copy(update={"jobs": [_sanitize_generation_job_record(job) for job in record.jobs]})
+    return _sanitize_generation_job_record(record)
+
+
+@router.get("/submissions/{request_id}")
+def generation_submission(request_id: str, request: Request):
+    try:
+        record = submissions.lookup(repo(request), request_id)
+    except GenerationJobConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="No committed receipt yet")
+    return _public_receipt(record)
+
+
 @router.post("", response_model=GenerationJobRecord)
 def create_generation_job(payload: GenerationJobCreate, request: Request):
+    repository = repo(request)
     try:
-        created = repo(request).create_job(payload)
+        created, fresh = submissions.perform(
+            repository, _action_id(request), "job", payload.model_dump(),
+            lambda action: repository.create_job(payload, submission=action))
     except OpenAICompatibleError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Source item not found") from exc
     except GenerationJobConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if created.provider in AUTOMATED_PROVIDER_IDS:
+    if fresh and created.provider in AUTOMATED_PROVIDER_IDS:
         enqueue_generation_jobs(request.app.state.library_path, provider=created.provider)
     return _sanitize_generation_job_record(created)
 
 
 @router.post("/sets", response_model=GenerationJobSetRecord)
 def create_generation_job_set(payload: GenerationJobSetCreate, request: Request):
+    repository = repo(request)
     try:
-        created = repo(request).create_job_set(payload.job, payload.count)
+        created, fresh = submissions.perform(
+            repository, _action_id(request), "set", payload.model_dump(),
+            lambda action: repository.create_job_set(payload.job, payload.count, submission=action))
     except OpenAICompatibleError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Source item not found") from exc
     except GenerationJobConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if created.provider in AUTOMATED_PROVIDER_IDS:
+    if fresh and created.provider in AUTOMATED_PROVIDER_IDS:
         _continue_generation_queue(request.app.state.library_path, created.provider)
-    return GenerationJobSetRecord(
-        **{**created.model_dump(), "jobs": [_sanitize_generation_job_record(job) for job in created.jobs]}
-    )
+    return _public_receipt(created)
 
 
 @router.get("", response_model=GenerationJobList)
@@ -201,6 +235,14 @@ def get_generation_recipe_for_image(image_id: str, request: Request):
         raise HTTPException(status_code=404, detail="No saved generation recipe for this image") from exc
 
 
+@router.get("/{job_id}/versions")
+def generation_versions(job_id: str, request: Request):
+    try:
+        return repo(request).gallery_versions(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404) from exc
+
+
 @router.get("/{job_id}", response_model=GenerationJobRecord)
 def get_generation_job(job_id: str, request: Request):
     try:
@@ -232,6 +274,7 @@ async def upload_generation_result(
                 data,
                 file.filename or "generated.png",
                 parsed_metadata,
+                local_upload=True,
             )
         )
     except KeyError as exc:
@@ -265,8 +308,11 @@ def run_generation_job(job_id: str, request: Request):
 
 @router.post("/{job_id}/accept", response_model=GenerationJobAcceptResult)
 def accept_generation_job(job_id: str, request: Request):
+    repository = repo(request)
     try:
-        result = repo(request).accept_result(job_id)
+        result, _ = submissions.perform(
+            repository, _action_id(request), "accept", [job_id, "source"],
+            lambda action: repository.accept_result(job_id, submission=action))
         return GenerationJobAcceptResult(job=_sanitize_generation_job_record(result.job), item=result.item)
     except KeyError as exc:
         raise HTTPException(status_code=404) from exc
@@ -276,8 +322,11 @@ def accept_generation_job(job_id: str, request: Request):
 
 @router.post("/{job_id}/accept-into-item", response_model=GenerationJobAcceptResult)
 def accept_generation_job_into_item(job_id: str, payload: GenerationJobAcceptIntoItemRequest, request: Request):
+    repository = repo(request)
     try:
-        result = repo(request).accept_result(job_id, target_item_id=payload.item_id)
+        result, _ = submissions.perform(
+            repository, _action_id(request), "accept", [job_id, "into", payload.item_id],
+            lambda action: repository.accept_result(job_id, target_item_id=payload.item_id, submission=action))
         return GenerationJobAcceptResult(job=_sanitize_generation_job_record(result.job), item=result.item)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Item not found") from exc
@@ -287,9 +336,14 @@ def accept_generation_job_into_item(job_id: str, payload: GenerationJobAcceptInt
 
 @router.post("/{job_id}/accept-as-new-item", response_model=GenerationJobAcceptResult)
 def accept_generation_job_as_new_item(job_id: str, request: Request, payload: GenerationJobAcceptAsNewItemRequest | None = None):
+    repository = repo(request)
     try:
-        result = repo(request).accept_result_as_new_item(job_id, payload)
-        enqueue_metadata_jobs(request.app.state.library_path)
+        result, fresh = submissions.perform(
+            repository, _action_id(request), "accept",
+            [job_id, "new", (payload or GenerationJobAcceptAsNewItemRequest()).model_dump()],
+            lambda action: repository.accept_result_as_new_item(job_id, payload, submission=action))
+        if fresh:
+            enqueue_metadata_jobs(request.app.state.library_path)
         return GenerationJobAcceptResult(job=_sanitize_generation_job_record(result.job), item=result.item)
     except KeyError as exc:
         raise HTTPException(status_code=404) from exc

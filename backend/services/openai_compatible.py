@@ -18,7 +18,10 @@ import httpx
 from PIL import Image
 
 from backend.config import resolve_openai_compatible_config_path
-from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, resolve_generation_input_image_path
+from backend.services.generation_jobs import (
+    GenerationJobConflict, GenerationJobRepository, compatible_input_specs, frozen_reference_matches,
+    resolve_generation_input_image_path,
+)
 from backend.services.image_store import MAX_IMAGE_PIXELS
 from backend.services.image_download import download_image, ImageDownloadError, MAX_IMAGE_BYTES
 from backend.services.image_api_stream import ImageStreamError, iter_image_events, read_json_response
@@ -573,11 +576,7 @@ class OpenAICompatibleProvider:
         self.http_client = http_client
 
     def _input_images(self, job, library_path):
-        raw_images = (job.parameters or {}).get("input_images") or []
-        if not raw_images:
-            raw_images = [{"source": "library", "image_id": image_id} for image_id in getattr(job, "reference_image_ids", [])]
-            if not raw_images:
-                raw_images = [{"result_path": copy.get("copied_path")} for copy in (getattr(job, "metadata", {}) or {}).get("reference_image_copies", [])]
+        raw_images = compatible_input_specs(job)
         if not isinstance(raw_images, list) or len(raw_images) > MAX_INPUT_IMAGES:
             raise OpenAICompatibleError("Invalid reference image list")
         images = []
@@ -588,9 +587,13 @@ class OpenAICompatibleProvider:
             if raw.get("source") == "library" and raw.get("image_id"):
                 if raw.get("result_path"):
                     path, mime = resolve_generation_input_image_path(library_path, raw["result_path"], allowed_roots={"generation-references"})
+                    data = path.read_bytes()
                 else:
-                    _, path, mime = repo.resolve_library_reference(raw["image_id"])
-                data = path.read_bytes()
+                    try:
+                        _, data, mime = repo.read_library_reference(raw["image_id"])
+                    except (GenerationJobConflict, OSError):
+                        raise OpenAICompatibleError("Library reference is missing or changed; no request was sent",
+                                                    {"category": "reference_missing"}) from None
             elif raw.get("data_url"):
                 header, _, encoded = raw["data_url"].partition(",")
                 if not header.startswith("data:image/") or ";base64" not in header:
@@ -601,6 +604,10 @@ class OpenAICompatibleProvider:
                 data = path.read_bytes()
             else:
                 raise OpenAICompatibleError("Missing reference image")
+            if not frozen_reference_matches(job, raw, data, library_path=library_path):
+                label = "library reference" if raw.get("source") == "library" else "reference image"
+                raise OpenAICompatibleError(f"The frozen {label} changed; no request was sent",
+                                            {"category": "reference_missing"})
             fmt, _, _ = _inspect_image(data)
             ext = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}[fmt]
             images.append((f"reference-{len(images) + 1}.{ext}", data, Image.MIME[fmt]))
@@ -614,6 +621,12 @@ class OpenAICompatibleProvider:
             raise OpenAICompatibleError('The saved service preset changed; create a new explicit request')
         if settings.get('protocol', 'openai_compatible') != 'openai_compatible' or parameters.get('protocol', 'openai_compatible') != 'openai_compatible':
             raise OpenAICompatibleError('The saved API protocol changed; create a new explicit request')
+        from backend.services.providers.profiles import queued_target_identity
+        if '_queued_target' in parameters and parameters['_queued_target'] != queued_target_identity(settings):
+            raise OpenAICompatibleError('The saved connection changed; create a new explicit request', {
+                'category': 'local_validation', 'configuration_reason': 'queued_target_changed',
+                'error': {'code': 'network_configuration'}})
+        parameters = {k: v for k, v in parameters.items() if k != '_queued_target'}
         if not settings["api_key"]:
             raise OpenAICompatibleError("Image API key is missing")
         from backend.services.providers.params import CanonicalImageRequest, OpenAIImageParamMapper

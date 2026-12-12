@@ -12,6 +12,7 @@ from PIL import Image
 import pytest
 
 from backend.main import create_app
+from backend.db import connect
 from backend.schemas import GenerationJobCreate
 from backend.services.generation_jobs import GenerationJobRepository
 from backend.services.library_archives import LibraryArchiveError, backup_library, restore_library, verify_backup
@@ -45,8 +46,13 @@ def obtained_result(tmp_path, monkeypatch):
     return library,repository,job,data,calls
 
 
-def test_pending_result_round_trip_restores_locally_on_same_job(obtained_result,tmp_path,monkeypatch):
+@pytest.mark.parametrize('in_flight', [False, True])
+def test_pending_result_round_trip_restores_locally_on_same_job(obtained_result,tmp_path,monkeypatch,in_flight):
     library,repository,job,data,calls=obtained_result
+    if in_flight:
+        # The process exited before the provider could mark the failed write.
+        with connect(library) as conn:
+            conn.execute("UPDATE generation_jobs SET status='running',completed_at=NULL WHERE id=?", (job.id,))
     archive=backup_library(library,tmp_path/'recoverable.tar.gz')
     manifest=verify_backup(archive)
     paths={entry['path'] for entry in manifest['files']}
@@ -62,6 +68,8 @@ def test_pending_result_round_trip_restores_locally_on_same_job(obtained_result,
     monkeypatch.setattr(OpenAICompatibleProvider,'run_job',forbidden)
     reopened=GenerationJobRepository(restored)
     before=reopened.get_job(job.id)
+    if in_flight:
+        assert before.metadata['restored_outcome_unknown']
     assert before.metadata['local_result_recovery']['state']=='pending'
     with TestClient(create_app(library_path=restored)) as client:
         # Startup may already have recovered it. Explicit replay remains local.
@@ -71,6 +79,7 @@ def test_pending_result_round_trip_restores_locally_on_same_job(obtained_result,
         again=client.post(f'/api/generation-jobs/{job.id}/recover-result')
         assert again.status_code==200 and again.json()['id']==job.id
     final=reopened.get_job(job.id)
+    assert not final.metadata.get('restored_outcome_unknown')
     assert final.prompt_text==job.prompt_text
     assert final.result_sha256==hashlib.sha256(data).hexdigest()
     assert (restored/final.result_path).read_bytes()==data

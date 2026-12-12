@@ -59,6 +59,7 @@ def test_repository_ingest_stages_markdown_prompt_and_media_then_accepts_to_libr
         "provenance": {
             "kind": "source",
             "source_language": "en",
+            "section_ordinal": 1,
             "derived_from": None,
             "method": None,
         },
@@ -95,6 +96,58 @@ def test_repository_ingest_marks_duplicate_drafts_by_source_url(tmp_path):
     draft = second.json()["drafts"][0]
     assert draft["status"] == "duplicate"
     assert draft["duplicate_of_item_id"] == accepted["item"]["id"]
+
+
+def test_repository_sections_share_a_source_url_but_not_a_duplicate_identity(tmp_path):
+    repo = make_fixture_repo(tmp_path)
+    source = repo / "gallery.md"
+    source.write_text(source.read_text(encoding="utf-8") +
+                      "\n## Afternoon\n\n```text\nSunny mountain\n```\n"
+                      "\n## Afternoon\n\n```text\nShaded river\n```\n", encoding="utf-8")
+    c = TestClient(create_app(library_path=tmp_path / "library"))
+
+    def ingest():
+        return c.post("/api/import-drafts/repository", json={
+            "path": str(repo), "repo_url": "https://github.com/example/prompt-repo",
+        }).json()["drafts"]
+
+    staged = ingest()
+    assert len(staged) == 3
+    assert {draft["source_url"] for draft in staged} == {"https://github.com/example/prompt-repo/blob/main/gallery.md"}
+    ids = []
+    for draft in staged:
+        endpoint = f"/api/import-drafts/{draft['id']}/accept"
+        response = c.post(endpoint)
+        assert response.status_code == 200
+        item = response.json()["item"]
+        assert item["source_url"] == draft["source_url"]
+        assert item["prompts"][0]["text"] == draft["prompts"][0]["text"]
+        assert c.post(endpoint).json()["item"]["id"] == item["id"]
+        ids.append(item["id"])
+    assert len(set(ids)) == 3
+    assert c.get("/api/items").json()["total"] == 3
+    # Renaming an accepted item cannot hide its original source identity.
+    assert c.patch(f"/api/items/{ids[1]}", json={"title": "Locally renamed"}).status_code == 200
+    source.write_text(source.read_text(encoding="utf-8").replace("Sunny mountain", "Different revision") +
+                      "\n## Another title\n\n```text\n  SHADED river\n```\n", encoding="utf-8")
+    repeated = ingest()
+    assert [draft["duplicate_of_item_id"] for draft in repeated] == [*ids, ids[2]]
+    assert all(draft["status"] == "duplicate" for draft in repeated)
+    assert c.get("/api/items").json()["total"] == 3
+
+
+def test_repository_source_without_accepted_section_receipt_keeps_url_protection(tmp_path):
+    repo = make_fixture_repo(tmp_path)
+    c = TestClient(create_app(library_path=tmp_path / "library"))
+    existing = c.post("/api/items", json={
+        "title": "Manual", "source_url": "https://github.com/example/prompt-repo/blob/main/gallery.md",
+        "prompts": [{"language": "en", "text": "Manual text"}],
+    }).json()
+    staged = c.post("/api/import-drafts/repository", json={
+        "path": str(repo), "repo_url": "https://github.com/example/prompt-repo",
+    }).json()["drafts"][0]
+    assert staged["duplicate_of_item_id"] == existing["id"]
+    assert c.post(f"/api/import-drafts/{staged['id']}/accept").status_code == 409
 
 
 def test_repository_ingest_rejects_paths_outside_selected_source_root(tmp_path):

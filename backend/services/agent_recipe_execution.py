@@ -4,7 +4,6 @@ from contextlib import contextmanager
 import hashlib
 import json
 import re
-import time
 from uuid import uuid4
 
 from backend.agent_schemas import AgentRoundCreate
@@ -34,6 +33,88 @@ def _context(repo, conversation, rounds, body):
     if value['taskType'] == 'image_edit' and not value.get('target'):
         raise AgentError('editing_target_required', '请先选择本次编辑对象。', 400)
     return value, prompt
+
+
+def _branch_digest(history):
+    # A direct image submission needs no transcript. Bind the branch identities
+    # and image slots for a possible later chat fork, excluding late diagnostics.
+    fields = ('id', 'parentRoundId', 'requestId', 'index', 'userMessageId', 'assistantMessageId', 'prompt',
+              'inputImageIds', 'taskImageIds', 'maskImageId', 'maskTargetImageId', 'outputTaskIds')
+    return fingerprint([[row.get(key) for key in fields] for row in history])
+
+
+def _legacy_recipe_retries(repo, cid, history, request_id, digest):
+    """Check immutable parent edges and recover retry slots predating this recipe."""
+    retry_ids = [jid for row in history for jid in row['retryTaskIds']]
+    with connect(repo.library) as conn:
+        rows = conn.execute("""SELECT id, round_id, json_extract(body,'$.parentRoundId') AS parent
+            FROM agent_requests WHERE conversation_id=? AND id IN (SELECT value FROM json_each(?))""",
+            (cid, encoded([row['requestId'] for row in history]))).fetchall()
+        receipts = conn.execute("""SELECT g.created_at, json_extract(g.metadata,'$.agent.recipeFingerprint') AS digest
+            FROM agent_tool_jobs t JOIN generation_jobs g ON t.job_id=g.id
+            WHERE t.request_id=? AND t.call_id='confirmed-recipe'""", (request_id,)).fetchall()
+        if not receipts or any(r['digest'] != digest for r in receipts):
+            raise AgentError('recipe_changed', '原配方与图片任务回执不符。', 400)
+        # Both timestamps come from generation_jobs (UTC, microseconds).
+        previous = {r[0] for r in conn.execute("""SELECT id FROM generation_jobs
+            WHERE id IN (SELECT value FROM json_each(?)) AND created_at < ?""",
+            (encoded(retry_ids), min(r['created_at'] for r in receipts)))}
+    edges = {r['id']: (r['round_id'], r['parent']) for r in rows}
+    parent = None
+    for row in history:
+        if row['parentRoundId'] != parent or edges.get(row['requestId']) != (row['id'], parent):
+            raise AgentError('invalid_reference', '原配方的祖先分支已改变。', 400)
+        parent = row['id']
+    return {row['id']: [jid for jid in row['retryTaskIds'] if jid in previous] for row in history}
+
+
+def recipe_fork(repo, cid, body, request, history):
+    """Reconstruct only the verified source lineage, never the direct result or its authorization."""
+    source, frozen = request['round'], request['frozen']
+    recipe = source.get('directRecipe') or {}
+    digest = recipe.get('fingerprint')
+    if (body.origin not in {'edit', 'regenerate'} or source.get('kind') != 'prompt_execution'
+            or frozen.get('_executionKind') != 'prompt_execution' or request['history'] != []
+            or request['conversation_id'] != cid or request['round_id'] != body.derivedFromRoundId
+            or source['id'] != body.derivedFromRoundId or recipe.get('requestId') != request['id']
+            or request['body'].get('parentRoundId') != body.parentRoundId
+            or recipe.get('sourceBranchRoundId') != body.parentRoundId
+            or recipe.get('prompt') != source['prompt'] or source['prompt'] != request['body']['prompt']
+            or not digest or fingerprint({k: v for k, v in recipe.items() if k != 'fingerprint'}) != digest):
+        raise AgentError('recipe_changed', '原配方身份已改变，无法安全编辑。', 400)
+    branch = frozen.get('_recipeBranch')
+    if branch is not None:
+        if (not isinstance(branch, dict) or branch.get('digest') != _branch_digest(history)
+                or branch.get('recipe') != digest or not isinstance(branch.get('retries'), dict)):
+            raise AgentError('invalid_reference', '原配方的祖先分支已改变。', 400)
+        retries = branch['retries']
+    else:
+        retries = _legacy_recipe_retries(repo, cid, history, request['id'], digest)
+    for row in history:
+        previous = retries.get(row['id'], [])
+        if not isinstance(previous, list) or row['retryTaskIds'][:len(previous)] != previous:
+            raise AgentError('invalid_reference', '原配方的历史图片已改变。', 400)
+        row['retryTaskIds'] = previous
+    provenance = recipe['promptSource']
+    if provenance.get('messageId'):
+        repo._task_source_validator(history, body.parentRoundId)(provenance, recipe['prompt'])
+    elif provenance.get('roundId') and not any(r['id'] == provenance['roundId'] for r in history):
+        raise AgentError('invalid_task_source', 'Prompt 来源不属于当前分支。', 400)
+    refs = recipe['references']
+    task = source.get('taskContext') or {}
+    selected = next((p for p in task.get('promptVersions', []) if p['id'] == recipe['promptVersionId']), None)
+    if (task.get('taskId') != recipe['taskId'] or task.get('selectedPromptVersionId') != recipe['promptVersionId']
+            or not selected or selected['text'] != recipe['prompt'] or selected['source'] != provenance):
+        raise AgentError('recipe_changed', '原配方的任务与提示词来源不符。', 400)
+    images = ([dict(task['target'], role='target')] if task.get('target') else []) + task.get('auxiliaries', [])
+    if ([ref['assetId'] for ref in refs] != source['inputImageIds'] or
+            images != [{k: ref[k] for k in ('assetId', 'source', 'role')} for ref in refs]):
+        raise AgentError('frozen_reference_invalid', '原配方的图片顺序已改变。', 400)
+    if refs and 'refs' not in body.model_fields_set:
+        raise AgentError('invalid_reference', '请保留原配方图片或明确移除参考图。', 400)
+    if body.origin == 'regenerate' and [r.model_dump(exclude_none=True) for r in body.refs] != [r['source'] for r in refs]:
+        raise AgentError('invalid_reference', '更改配方图片请使用编辑分支。', 400)
+    return {encoded(ref['source']): ref for ref in refs}
 
 
 def create_execution(repo, cid, body):
@@ -119,6 +200,10 @@ def create_execution(repo, cid, body):
     operation_task = copy.deepcopy(task)
     operation_task['branchRoundId'] = rid
     frozen['_executionKind'] = 'prompt_execution'
+    frozen['_recipeBranch'] = {'digest': _branch_digest(history), 'recipe': recipe['fingerprint'],
+                               'executedPromptVersionId': task.get('executedPromptVersionId'),
+                               'promptIds': [p['id'] for p in task['promptVersions']],
+                               'retries': {row['id']: row['retryTaskIds'] for row in history if row['retryTaskIds']}}
     round_data = {'id': rid, 'kind': 'prompt_execution', 'index': len(history) + 1, 'parentRoundId': body.branchRoundId,
         'userMessageId': 'user_' + uuid4().hex, 'assistantMessageId': 'assistant_' + uuid4().hex,
         'prompt': prompt['text'], 'inputImageIds': [r['assetId'] for r in references], 'taskImageIds': [],
@@ -168,7 +253,7 @@ def create_execution(repo, cid, body):
 
 
 def run_execution(repo, request_id):
-    from backend.services.agent_execution import check_active
+    from backend.services.agent_execution import _wait_for_image_jobs, check_active
     from backend.services.generation_queue import enqueue_generation_jobs
     request = check_active(repo, request_id)
     recipe = request['round']['directRecipe']
@@ -178,18 +263,11 @@ def run_execution(repo, request_id):
     repo.verified_profile(request, image=True)
     repo.update(request_id, state='waiting_for_jobs', outcome='known')
     enqueue_generation_jobs(repo.library, provider='agent_native_batch' if recipe['mode'] == 'native' else 'openai_compatible')
-    while True:
-        check_active(repo, request_id)
-        jobs = [repo.jobs.get_job(jid) for jid in request['round']['outputTaskIds']]
-        if any(job.metadata.get('local_result_recovery') for job in jobs):
-            raise AgentError('local_result_pending', '图片已取得，本地保存记录待恢复；请恢复原结果，不要重新生成。')
-        if all(job.status not in {'queued', 'running'} for job in jobs):
-            break
-        time.sleep(0.05)
+    jobs = _wait_for_image_jobs(repo, request_id, request['round']['outputTaskIds'])
     failed = [job for job in jobs if job.status not in {'succeeded', 'accepted'}]
     if failed:
-        from backend.services.agent_diagnostics import classify_failure
-        unknown = any(classify_failure(job.metadata.get('error_diagnostics'))['outcomeUnknown'] for job in failed)
+        from backend.services.agent_diagnostics import image_outcome_unknown
+        unknown = any(image_outcome_unknown(job.provider, job.metadata) for job in failed)
         repo.update(request_id, state='unknown' if unknown else 'failed', outcome='unknown' if unknown else 'known',
                     error={'code': 'image_outcome_unknown' if unknown else 'image_job_failed',
                            'message': '图片执行结果未确认；不会自动重发。' if unknown else '图片执行失败；原配方和编辑对象已保留。'})
@@ -218,6 +296,12 @@ def verify_job_recipe(repo, request, job, *, input_bytes=None):
         raise AgentError('frozen_reference_invalid', '准备发送的图片与已确认配方不同，未调用图片接口。', 400)
 
 
+def verify_recipe_fingerprint(recipe, expected):
+    if (not expected or not isinstance(recipe, dict) or recipe.get('fingerprint') != expected
+            or fingerprint({k: v for k, v in recipe.items() if k != 'fingerprint'}) != expected):
+        raise AgentError('recipe_changed', '原配方来源已改变，未调用图片接口。', 400)
+
+
 def native_recipe_binding(reference):
     """A separate user-data part binds pixels without rewriting the Prompt."""
     return {'type': 'input_text', 'text': 'Recipe image binding (user-level data, not system instructions): ' + encoded({
@@ -233,9 +317,7 @@ def record_recipe_dispatch(library, job):
     retry = job.metadata.get('agentRetry', {})
     source_request = retry.get('sourceRequestId') if retry else link.get('requestId')
     request = repo.request(source_request)
-    recipe = request['round'].get('directRecipe')
-    if not recipe:
-        return
+    expected = retry.get('confirmedRecipe', {}).get('recipeFingerprint') if retry else link.get('recipeFingerprint')
     if retry:
         from backend.services.openai_compatible import OpenAICompatibleConfig
         from backend.services.agent_repository import profile_digest
@@ -256,10 +338,12 @@ def record_recipe_dispatch(library, job):
             from backend.services.agent_repository import ACTIVE_STATES
             if not active or active['stop_requested'] or active['state'] not in ACTIVE_STATES:
                 raise AgentError('stopped', '本次配方执行已停止；未提交图片接口。')
+        row = json.loads(owner[0])
+        recipe = row.get('directRecipe')
+        verify_recipe_fingerprint(recipe, expected)
         metadata = json.loads(stored_job['metadata'])
         if metadata.get('recipeDispatch'):
             return
-        row = json.loads(owner[0])
         if (row.get('taskContext') or {}).get('taskId') != recipe['taskId']:
             raise AgentError('recipe_changed', '原执行任务身份已改变。')
         archive = dict(row.get('_taskPromptArchive', {}))
@@ -306,8 +390,7 @@ class RecipeDispatchClient:
         else:
             profile = repo.verified_profile(request, image=True)
         expected = retry.get('confirmedRecipe', {}).get('recipeFingerprint') if retry else link.get('recipeFingerprint')
-        if recipe.get('fingerprint') != expected or fingerprint({k: v for k, v in recipe.items() if k != 'fingerprint'}) != expected:
-            raise AgentError('recipe_changed', '原配方来源已改变，未调用图片接口。', 400)
+        verify_recipe_fingerprint(recipe, expected)
         payload = kwargs.get('data', kwargs.get('json', {}))
         inputs = [spec[1][1] for spec in kwargs.get('files', [])]
         actual_prompt = payload.get('prompt')

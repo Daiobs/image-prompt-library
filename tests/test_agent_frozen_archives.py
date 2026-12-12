@@ -143,7 +143,8 @@ def test_legacy_backup_upgrades_only_restored_database_and_reuses_old_frozen_byt
             conn.execute("DROP INDEX idx_agent_assets_source_kind")
             conn.execute("DROP INDEX idx_generation_agent_retry_conversation")
             conn.execute("ALTER TABLE agent_conversations DROP COLUMN editing_tasks")
-            conn.execute("DELETE FROM schema_migrations WHERE version IN ('018_agent_frozen_sources.sql','019_agent_editing_tasks.sql')")
+            conn.execute("DROP TABLE generation_submissions")
+            conn.execute("DELETE FROM schema_migrations WHERE version IN ('018_agent_frozen_sources.sql','019_agent_editing_tasks.sql','020_generation_submissions.sql')")
         conn.close()
         archive = backup_library(repo.library, tmp_path / "legacy.tar.gz")
         legacy_migrations = db.MIGRATIONS[:db.MIGRATIONS.index('018_agent_frozen_sources.sql')]

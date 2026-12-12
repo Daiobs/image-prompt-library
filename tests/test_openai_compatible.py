@@ -357,10 +357,17 @@ def test_reference_specs_support_clones_and_legacy_ids(config, tmp_path):
         assert len(provider._input_images(job, tmp_path)) == 1
     job.metadata = {}
     job.reference_image_ids = ["id-1"]
-    with patch("backend.services.openai_compatible.GenerationJobRepository") as repository:
-        repository.return_value.resolve_library_reference.return_value = (None, image, "image/png")
-        assert len(provider._input_images(job, tmp_path)) == 1
-        repository.return_value.resolve_library_reference.assert_called_once_with("id-1")
+    import hashlib
+    from types import SimpleNamespace
+    registered = SimpleNamespace(file_sha256=hashlib.sha256(image.read_bytes()).hexdigest())
+    with patch("backend.services.openai_compatible.GenerationJobRepository.resolve_library_reference",
+               return_value=(registered, image, "image/png")) as resolve:
+        images = provider._input_images(job, tmp_path)
+        assert len(images) == 1 and images[0][1] == image.read_bytes()
+        resolve.assert_called_once_with("id-1", include_trashed=False)
+        registered.file_sha256 = "0" * 64
+        with pytest.raises(OpenAICompatibleError, match="missing or changed"):
+            provider._input_images(job, tmp_path)
 
 @pytest.mark.parametrize('model', ['gpt-image-2.5-flare', 'gpt-image-2.5-sunburst', 'gpt-image-2.5-flare-2026-09-08', 'gpt-image-2.5-sunburst-2026-09-08', 'gpt-image-2', 'custom-mapping'])
 @pytest.mark.parametrize('quality', ['auto', 'low', 'medium', 'high', 'xhigh', 'max'])

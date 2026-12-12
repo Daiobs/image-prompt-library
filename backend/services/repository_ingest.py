@@ -136,6 +136,7 @@ def ingest_repository_to_drafts(request: RepositoryIngestRequest, library_path: 
             continue
         relative = markdown_path.relative_to(source_root).as_posix()
         markdown = markdown_path.read_text(encoding="utf-8")
+        section_counts: dict[str, int] = {}
         for section in _sections(markdown):
             body = str(section["body"])
             prompt_match = FENCE_RE.search(body)
@@ -151,13 +152,15 @@ def ingest_repository_to_drafts(request: RepositoryIngestRequest, library_path: 
                 if (media_item := _stage_image(library, source_root, image_value, batch_id, warnings)) is not None
             ]
             language = _language_for_prompt(prompt_text)
+            title = str(section["title"])
+            section_counts[title] = section_counts.get(title, 0) + 1
             draft = repo.create_draft(ImportDraftCreate(
                 source_type="repository",
                 source_name=source_name,
                 source_url=_source_url(request.repo_url, request.source_ref, relative),
                 source_ref=request.source_ref,
                 source_path=relative,
-                title=str(section["title"]),
+                title=title,
                 suggested_cluster_name=_clean_text(section.get("cluster")) or source_name,
                 prompts=[PromptIn(
                     language=language,
@@ -167,6 +170,7 @@ def ingest_repository_to_drafts(request: RepositoryIngestRequest, library_path: 
                     provenance={
                         "kind": "source",
                         "source_language": language,
+                        "section_ordinal": section_counts[title],
                         "derived_from": None,
                         "method": None,
                     },

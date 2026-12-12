@@ -52,13 +52,17 @@ def job_directory(library, job_id):
     library = Path(library).resolve()
     root = library/'generation-results'
     directory = root/job_id
+    # Resolve only existing components. On Windows a sibling worker creating
+    # the parent during non-strict resolution of a missing child can change
+    # WinError 3 to 2, leaving a spurious long-path prefix on the result.
     for path in (root, directory):
-        if os.path.lexists(path):
+        try:
             info = path.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info,'st_file_attributes',0) & 0x400 or not stat.S_ISDIR(info.st_mode):
-                raise RecoveryConflict(BLOCKED_MESSAGE)
-    if directory.resolve() != directory:
-        raise RecoveryConflict(BLOCKED_MESSAGE)
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400
+                or not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path):
+            raise RecoveryConflict(BLOCKED_MESSAGE)
     return directory
 
 

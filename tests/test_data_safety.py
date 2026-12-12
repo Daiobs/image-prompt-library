@@ -11,8 +11,8 @@ from PIL import Image
 
 from backend.db import connect
 from backend.main import create_app
-from backend.repositories import ItemRepository, StoredImageInput
-from backend.schemas import GenerationJobCreate, ItemCreate
+from backend.repositories import ItemImageFileMissing, ItemRepository, StoredImageInput
+from backend.schemas import GenerationJobCreate, ItemCreate, ItemImagesUpdate
 from backend.services.generation_jobs import GenerationJobRepository
 from backend.services.image_store import store_image
 from backend.services.library_cleanup import LibraryCleanupService
@@ -74,6 +74,65 @@ def test_cleanup_apply_keeps_broken_record_repaired_after_preview(tmp_path):
 
     assert result.removed_broken_image_records == 0
     assert len(repo.get_item(item.id).images) == 1
+
+
+def test_concurrent_removal_of_shared_jpeg_derivatives_requires_upload_retry(tmp_path, monkeypatch):
+    from backend.routers import images
+
+    library = tmp_path / "library"
+    repo = ItemRepository(library)
+    first, kept = add_stored_image(repo, library, png("green"))
+    destination = repo.create_item(ItemCreate(title="Other card"))
+    data = BytesIO()
+    Image.new("RGB", (24, 16), "red").save(data, "JPEG")
+    original = store_image(library, data.getvalue(), "photo.jpg")
+    removed = repo.add_image(first.id, StoredImageInput(**vars(original)))
+    before = [{"id": image.id, "role": image.role} for image in repo.get_item(first.id).images]
+    edit = ItemImagesUpdate(expected_images=before, images=before[:1], removed_ids=[removed.id])
+
+    def store_then_edit(*args):
+        pending = store_image(*args)
+        # A different JPEG suffix keeps a separate original, but the thumbnail
+        # and preview share their content paths across both uploads.
+        assert pending.original_path != removed.original_path
+        assert pending.thumb_path == removed.thumb_path and pending.preview_path == removed.preview_path
+        repo.update_images(first.id, edit)
+        assert (library / pending.original_path).is_file()
+        assert not (library / pending.thumb_path).exists()
+        assert not (library / pending.preview_path).exists()
+        return pending
+
+    client = TestClient(create_app(library_path=library))
+    url = f"/api/items/{destination.id}/images"
+    files = {"file": ("photo.jpeg", data.getvalue(), "image/jpeg")}
+    with monkeypatch.context() as patch:
+        patch.setattr(images, "store_image", store_then_edit)
+        response = client.post(url, files=files)
+    assert response.status_code == 409
+    assert "retry" in response.json()["detail"].lower()
+    assert repo.get_item(destination.id).images == []
+    assert (library / kept.original_path).read_bytes() == png("green")
+
+    retried = client.post(url, files=files)
+    assert retried.status_code == 200
+    saved, = repo.get_item(destination.id).images
+    assert (library / saved.original_path).read_bytes() == data.getvalue()
+    assert all((library / path).is_file() for path in (saved.thumb_path, saved.preview_path))
+    assert LibraryCleanupService(library).preview().broken_image_records == []
+
+
+@pytest.mark.parametrize("lost", ["original_path", "thumb_path", "preview_path"])
+def test_missing_media_rolls_back_new_card_and_image_in_borrowed_transaction(tmp_path, lost):
+    library = tmp_path / "library"
+    repo = ItemRepository(library)
+    stored = store_image(library, png(), "photo.png")
+    (library / getattr(stored, lost)).unlink()
+    with pytest.raises(ItemImageFileMissing, match="Retry"):
+        with connect(library) as conn:
+            item_id = repo.create_item_in_transaction(conn, ItemCreate(title="Unfinished"))
+            repo.add_image_in_transaction(conn, item_id, StoredImageInput(**vars(stored)))
+    assert repo.list_items().total == 0
+    assert not LibraryCleanupService(library).preview().broken_image_records
 
 
 def import_client(tmp_path):
