@@ -45,6 +45,11 @@ const { makeTranslator } = await importTypescript('../frontend/src/utils/i18n.ts
 test('saved history remains reusable without repeating acceptance or discarding library images', () => {
   const pending = { id: 'job-1', status: 'succeeded', result_path: 'generation-results/job-1/result.png' };
   assert.deepEqual(generationResultActions(pending), { reusable: true, save: true, discardAndRetry: true, discard: true, restoreDraft: false });
+  for (const metadata of [{agent:{}}, {agentRetry:{}}, {latestRetryJobId:'retry-1'}]) {
+    const actions = generationResultActions({...pending, provider:'openai_compatible', metadata});
+    assert.equal(actions.discardAndRetry, false);
+    assert.equal(actions.save, true);
+  }
   for (const saved of [
     { ...pending, status: 'accepted', accepted_image_id: 'image-1' },
     { ...pending, status: 'accepted', result_path: 'items/item-1/image.png' },

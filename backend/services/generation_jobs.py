@@ -507,6 +507,8 @@ class GenerationJobRepository:
         self.items = ItemRepository(self.library_path)
 
     def _freeze_compatible_request(self, payload: GenerationJobCreate, *, queue_metadata=None) -> GenerationJobCreate:
+        if "input_images" in payload.parameters and not isinstance(payload.parameters["input_images"], list):
+            raise GenerationJobConflict("Generation input_images must be a list")
         if payload.provider in OAUTH_IMAGE_PROVIDERS and not payload.parameters.get("input_images"):
             specs = oauth_input_specs(payload)
             if specs:
@@ -642,22 +644,52 @@ class GenerationJobRepository:
         if isinstance(input_images, list) and len(input_images) > input_limit:
             raise GenerationJobConflict(f"Generation edit supports up to {input_limit} input images")
         job_id = job_id or new_id("gen")
+        self._verify_recipe_uploads(parameters)
         metadata.update(self._gallery_edit(payload.mode, parameters))
-        new_reference_root = submission is not None and not (self.library_path / GENERATION_REFERENCE_ROOT / job_id).exists()
-        prepared_parameters, library_reference_ids = self._prepare_library_reference_inputs(job_id, parameters)
-        prepared_parameters, reference_image_copies = self._prepare_reference_input_clones(job_id, prepared_parameters, **({"persist_inline": True} if payload.provider == "openai_compatible" else {}))
+        # Agent-owned transactions manage their own lifetime. A standalone job
+        # can compensate only a fresh, unregistered directory that it owns.
+        root = self.library_path / GENERATION_REFERENCE_ROOT / job_id
+        created_files = {} if connection is None and not os.path.lexists(root) else None
+        try:
+            return self._insert_job(payload, job_id, parameters, metadata, connection, submission, created_files)
+        except Exception:
+            if created_files:
+                self._cleanup_uncommitted_job(job_id, created_files)
+            raise
+
+    def _cleanup_uncommitted_job(self, job_id: str, created_files: dict[Path, str]) -> None:
+        # Commit can succeed even if the following read fails. If ownership
+        # cannot be proved, leave the originals in place for inspection.
+        try:
+            root = resolve_library_storage_path(self.library_path, Path(GENERATION_REFERENCE_ROOT) / job_id)
+            if (root != self.library_path.resolve() / GENERATION_REFERENCE_ROOT / job_id
+                    or not root.is_dir() or not re.fullmatch(r'gen_[a-f0-9]{16}', job_id)):
+                return
+            with connect(self.library_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("SELECT 1 FROM generation_jobs WHERE id=?", (job_id,)).fetchone():
+                    return
+                for path, digest in created_files.items():
+                    if (path.parent == root and not path.is_symlink() and path.is_file()
+                            and _file_sha256(path) == digest):
+                        path.unlink()
+                with suppress(OSError):
+                    root.rmdir()
+        except (OSError, sqlite3.Error, ValueError):
+            logger.warning("Unconfirmed reference cleanup deferred for %s", job_id)
+
+    def _insert_job(self, payload, job_id, parameters, metadata, connection, submission, created_files):
+        prepared_parameters, library_reference_ids = self._prepare_library_reference_inputs(
+            job_id, parameters, created_files=created_files)
+        prepared_parameters, reference_image_copies = self._prepare_reference_input_clones(
+            job_id, prepared_parameters, persist_inline=payload.provider == "openai_compatible",
+            created_files=created_files)
         prepared_parameters = sanitize_generation_parameters(prepared_parameters)
         metadata = {**(metadata or {}), **({"reference_image_copies": reference_image_copies} if reference_image_copies else {})}
         timestamp = now()
         with (nullcontext(connection) if connection is not None else connect(self.library_path)) as conn:
             if submission is not None:
-                from .generation_submissions import ReceiptExists
-                try:
-                    submission.record(conn, job_id)
-                except ReceiptExists:
-                    if new_reference_root and not conn.execute("SELECT 1 FROM generation_jobs WHERE id=?", (job_id,)).fetchone():
-                        self._cleanup_generation_reference_clones(job_id)
-                    raise
+                submission.record(conn, job_id)
             created = conn.execute(
                 """
                 INSERT INTO generation_jobs(
@@ -693,7 +725,8 @@ class GenerationJobRepository:
         _remember_queue_start(self.library_path, job_id)
         return self.get_job(job_id)
 
-    def _prepare_library_reference_inputs(self, job_id: str, parameters: dict) -> tuple[dict, list[str]]:
+    def _prepare_library_reference_inputs(self, job_id: str, parameters: dict, *,
+                                          created_files: dict[Path, str] | None = None) -> tuple[dict, list[str]]:
         prepared = dict(parameters or {})
         raw_images = prepared.get("input_images")
         if not isinstance(raw_images, list):
@@ -749,6 +782,8 @@ class GenerationJobRepository:
                     raise GenerationJobConflict("Reference clone path collision")
                 if not copied_path.exists():
                     _atomic_write_bytes(copied_path, data)
+                    if created_files is not None:
+                        created_files[copied_path] = sha
                 spec.update({
                     "source": "library",
                     "image_id": image.id,
@@ -799,6 +834,7 @@ class GenerationJobRepository:
         self, *, job_id: str, result_path: str, name: str | None = None,
         discarded_source: GenerationJobRecord | None = None,
         retry_of: str | None = None,
+        created_files: dict[Path, str] | None = None,
     ) -> tuple[str, dict] | None:
         if not self._is_generation_result_path(result_path):
             return None
@@ -857,8 +893,13 @@ class GenerationJobRepository:
             allowed_root=GENERATION_REFERENCE_ROOT,
         )
         dest_abs.parent.mkdir(parents=True, exist_ok=True)
-        if not dest_abs.exists() or hashlib.sha256(dest_abs.read_bytes()).hexdigest() != sha:
+        existed = dest_abs.exists()
+        if not existed or hashlib.sha256(dest_abs.read_bytes()).hexdigest() != sha:
+            # Repair a partial deterministic copy, but never claim an existing
+            # path as a new file for compensation.
             _atomic_write_bytes(dest_abs, data)
+            if not existed and created_files is not None:
+                created_files[dest_abs] = sha
         copy_meta = {
             "source_generation_job_id": source_job_id,
             "source_result_path": source_rel.as_posix(),
@@ -895,6 +936,7 @@ class GenerationJobRepository:
         return digest
 
     def _prepare_reference_input_clones(self, job_id: str, parameters: dict, *, persist_inline: bool = False,
+                                        created_files: dict[Path, str] | None = None,
                                         retry_of: str | None = None) -> tuple[dict, list[dict]]:
         prepared = dict(parameters or {})
         raw_images = prepared.get("input_images")
@@ -908,13 +950,14 @@ class GenerationJobRepository:
                 continue
             spec = dict(raw)
             if persist_inline and spec.get("source") != "library" and isinstance(spec.get("data_url"), str):
-                spec["result_path"] = self._persist_inline_reference(job_id, index, spec["data_url"])
+                spec["result_path"] = self._persist_inline_reference(job_id, index, spec["data_url"], created_files)
                 spec["preview_path"] = spec["result_path"]
                 del spec["data_url"]
             result_path = spec.get("result_path")
             if isinstance(result_path, str) and result_path:
                 clone = self._clone_generation_result_input(job_id=job_id, result_path=result_path,
-                                                            name=str(spec.get("name") or ""), retry_of=retry_of)
+                                                            name=str(spec.get("name") or ""), retry_of=retry_of,
+                                                            created_files=created_files)
                 if clone is not None:
                     copied_path, meta = clone
                     spec["result_path"] = copied_path
@@ -954,7 +997,8 @@ class GenerationJobRepository:
         except (binascii.Error, ValueError) as exc:
             raise GenerationJobConflict("Generation edit input image contains invalid image data") from exc
 
-    def _persist_inline_reference(self, job_id: str, index: int, data_url: str) -> str:
+    def _persist_inline_reference(self, job_id: str, index: int, data_url: str,
+                                  created_files: dict[Path, str] | None = None) -> str:
         data = self._inline_bytes(data_url)
         _validate_storeable_image_bytes(data)
         with Image.open(BytesIO(data)) as image:
@@ -968,16 +1012,14 @@ class GenerationJobRepository:
                 raise GenerationJobConflict("Reference snapshot path collision")
         else:
             _atomic_write_bytes(target, data)
+            if created_files is not None:
+                created_files[target] = digest
         return relative
 
-    def prepare_recipe_references(self, job: GenerationJobRecord) -> GenerationJobRecord:
-        """Expose durable originals for legacy inline inputs without revealing data URLs.
-
-        Only API recipe presentation uses this lazy repair; ordinary repository reads
-        remain read-only. Missing/broken slots are retained so clients block replay.
-        """
-        parameters = dict(job.parameters or {})
-        inputs = parameters.get("input_images")
+    @staticmethod
+    def _recipe_slots(job: GenerationJobRecord) -> list:
+        """Use the same slot order for presentation and replay, including legacy copy receipts."""
+        inputs = job.parameters.get("input_images")
         if not isinstance(inputs, list) or not inputs:
             copies = (job.metadata or {}).get("reference_image_copies")
             copies = copies if isinstance(copies, list) else []
@@ -993,8 +1035,67 @@ class GenerationJobRepository:
                     inputs.append({"name": f"Reference {index + 1}", "source": "library", "image_id": reference_ids[index]})
                 else:
                     inputs.append({"name": f"Reference {index + 1}"})
-            if not inputs:
-                return job
+        return inputs
+
+    def _verify_recipe_uploads(self, parameters: dict) -> None:
+        """Browser-decoded recipe images still belong to their original task and slot."""
+        originals = {}
+        for spec in parameters.get("input_images") or []:
+            if not isinstance(spec, dict) or not ("recipe_job_id" in spec or "recipe_input_index" in spec):
+                continue
+            job_id = spec.pop("recipe_job_id", None)
+            index = spec.pop("recipe_input_index", None)
+            if (not isinstance(job_id, str) or not job_id or type(index) is not int or index < 0
+                    or spec.get("source") != "uploaded" or not isinstance(spec.get("data_url"), str)
+                    or spec.get("image_id") or spec.get("result_path") or "edit_parent_id" in spec):
+                raise GenerationJobConflict("配方参考图来源不完整，请重新选择。")
+            try:
+                if job_id not in originals:
+                    job = self.get_job(job_id)
+                    originals[job_id] = (job, self._recipe_slots(job))
+                job, slots = originals[job_id]
+                if index >= len(slots) or not isinstance(slots[index], dict):
+                    raise GenerationJobConflict("配方参考图位置无效，请重新选择。")
+                original = slots[index]
+                data = self._inline_bytes(spec["data_url"])
+                path = original.get("result_path")
+                if original.get("source") != "library" and isinstance(original.get("data_url"), str):
+                    # These legacy requests used inline bytes even with a stale path.
+                    valid = data == self._inline_bytes(original["data_url"])
+                elif isinstance(path, str) and path:
+                    local = resolve_generation_input_image_file(self.library_path, path)
+                    digest = hashlib.sha256(data).hexdigest()
+                    if self._is_generation_result_path(path):
+                        owner = self.get_job(Path(path).parts[1])
+                        valid = owner.result_path == path and owner.result_sha256 == digest and _file_sha256(local) == digest
+                    else:
+                        valid = frozen_reference_matches(job, original, data, library_path=self.library_path)
+                        # A legacy slot can point into a different job's snapshots.
+                        # Its owner may have the only surviving full digest.
+                        if Path(path).parts[1] not in (job_id, "agent"):
+                            valid = valid and self._authenticate_preserved_copy(original, local) == digest
+                        else:
+                            valid = valid and _file_sha256(local) == digest
+                elif original.get("source") == "library" and original.get("image_id"):
+                    _, pixels, _ = self.read_library_reference(original["image_id"])
+                    valid = pixels == data
+                else:
+                    valid = False
+            except (KeyError, OSError, ValueError):
+                valid = False
+            if not valid:
+                raise GenerationJobConflict("配方参考图缺失或已改变，请重新选择图片。")
+
+    def prepare_recipe_references(self, job: GenerationJobRecord) -> GenerationJobRecord:
+        """Expose durable originals for legacy inline inputs without revealing data URLs.
+
+        Only API recipe presentation uses this lazy repair; ordinary repository reads
+        remain read-only. Missing/broken slots are retained so clients block replay.
+        """
+        parameters = dict(job.parameters or {})
+        inputs = self._recipe_slots(job)
+        if not inputs:
+            return job
         repaired = []
         for index, raw in enumerate(inputs):
             spec = dict(raw) if isinstance(raw, dict) else raw
@@ -2759,11 +2860,26 @@ class GenerationJobRepository:
         return self.get_job(job_id)
 
     @staticmethod
-    def _check_failed_retry(provider, metadata, *, started_at, error):
-        if metadata.get('latestRetryJobId') or metadata.get('agentRetry') or metadata.get('agent'):
+    def _check_gallery_retry(conn, row):
+        """Only the Agent retry path can validate its whole chain and frozen authorization."""
+        metadata = _from_json(row['metadata'], {})
+        if (row['provider'] in {'agent_native', 'agent_native_batch'}
+                or not isinstance(metadata, dict)
+                or any(key in metadata for key in ('agent', 'agentRetry', 'latestRetryJobId'))
+                or re.fullmatch(r'gen_retry_[a-f0-9]{64}', row['id'])
+                or conn.execute('SELECT 1 FROM agent_tool_jobs WHERE job_id=?', (row['id'],)).fetchone()):
             raise GenerationJobConflict('请在 Agent 中核对原请求并确认当前生图配置，不能从旧入口重复提交。')
-        if image_outcome_unknown(provider, metadata, started_at=started_at, error=error):
+        if row['status'] == 'failed' and image_outcome_unknown(
+                row['provider'], metadata, started_at=row['started_at'], error=row['error']):
             raise GenerationJobConflict('原图片请求的结果尚未确认，请先核对原请求，不能重复提交。')
+
+    def _gallery_retry_source(self, job_id):
+        with connect(self.library_path) as conn:
+            row = conn.execute("SELECT * FROM generation_jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None:
+                raise KeyError(job_id)
+            self._check_gallery_retry(conn, row)
+        return self._record_from_row(row)
 
     def _prepare_retry_inputs(self, job, retry_id: str, reason: str) -> tuple[dict, dict]:
         parameters = sanitize_generation_parameters(job.parameters)
@@ -2806,16 +2922,9 @@ class GenerationJobRepository:
         timestamp = now()
         inserted = False
         try:
-            with connect(self.library_path) as conn:
-                row = conn.execute("SELECT * FROM generation_jobs WHERE id=?", (job_id,)).fetchone()
-            if row is None:
-                raise KeyError(job_id)
-            job = self._record_from_row(row)
-            if job.provider in {"agent_native", "agent_native_batch"}:
-                raise GenerationJobConflict("请在 Agent 对话中重新生成此原生图片，并确认本轮授权。")
+            job = self._gallery_retry_source(job_id)
             if job.status != "failed":
                 raise GenerationJobConflict(f"Only failed generation jobs can be retried; current status is {job.status}")
-            self._check_failed_retry(job.provider, job.metadata, started_at=job.started_at, error=job.error)
             job = self._restore_compatible_request(job)
             prepared_parameters, retry_metadata = self._prepare_retry_inputs(job, retry_id, "failed_retry")
             with connect(self.library_path) as conn:
@@ -2829,8 +2938,7 @@ class GenerationJobRepository:
                 if not isinstance(original_metadata, dict):
                     original_metadata = {}
                 original_metadata = sanitize_generation_parameters(original_metadata, redact_image_data=True)
-                self._check_failed_retry(current['provider'], original_metadata,
-                                         started_at=current['started_at'], error=current['error'])
+                self._check_gallery_retry(conn, current)
                 self.assert_no_local_result_pending(job_id)
                 if original_metadata.get("retried_by_generation_job_id"):
                     raise GenerationJobConflict("Failed generation job has already been retried")
@@ -2893,8 +3001,7 @@ class GenerationJobRepository:
             return self._discard_and_retry_job(job_id)
 
     def _discard_and_retry_job(self, job_id: str) -> GenerationJobRetryResult:
-        if self.get_job(job_id).provider in {"agent_native", "agent_native_batch"}:
-            raise GenerationJobConflict("请在 Agent 对话中重新生成此原生图片，并确认本轮授权。")
+        self._gallery_retry_source(job_id)
         pending = self._resume_pending_discard_repair(job_id)
         if pending is not None:
             retry_id = pending.metadata.get("retried_by_generation_job_id")
@@ -2925,6 +3032,8 @@ class GenerationJobRepository:
             current_metadata = _from_json(current["metadata"], {})
             if not isinstance(current_metadata, dict):
                 current_metadata = {}
+            self._check_gallery_retry(conn, current)
+            self.assert_no_local_result_pending(job_id)
             if (
                 current["status"] != "succeeded"
                 or current["result_path"] != job.result_path
@@ -3024,6 +3133,7 @@ class GenerationJobRepository:
         if isinstance(input_images, list) and len(input_images) > input_limit:
             raise GenerationJobConflict(f"Generation edit supports up to {input_limit} input images")
         generation_group_id = new_id("gen-group")
+        self._verify_recipe_uploads(parameters)
         queue_metadata.update(self._gallery_edit(payload.mode, parameters))
         prepared_rows = []
         job_ids: list[str] = []

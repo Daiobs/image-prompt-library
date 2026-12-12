@@ -17,7 +17,7 @@ interface Props {
   job: GenerationJobRecord;
   t: Translator;
   onClose: () => void;
-  onChange: () => void;
+  onChange: (updated?: GenerationJobRecord) => void;
   onAccepted: (itemId: string, autoTitle?: boolean) => void;
   onReuse: (job: GenerationJobRecord, edit?: boolean) => void;
   onSendToAgent?: (job: GenerationJobRecord, intent: 'reference' | 'conversation') => void;
@@ -190,7 +190,7 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
                 {parameterRows.map(([label, value]) => <div key={String(label)}><dt>{label}</dt><dd>{parameter(value)}</dd></div>)}
               </dl>
             </section>
-            {recovery ? <LocalResultRecovery job={job} onRecovered={() => onChange()}/> : job.error && <p className="pg-error" role="alert">{job.error}</p>}
+            {recovery ? <LocalResultRecovery job={job} onRecovered={onChange}/> : job.error && <p className="pg-error" role="alert">{job.error}</p>}
             {!recovery && <GenerationResultSummary job={job} t={t}/>}
             {inputs.length > 0 && <section className="pg-detail-section" aria-label="原始参考"><h3>原始参考</h3><div className="pg-input-images">{inputs.map((input, index) => <div key={input.id}>{input.previewUrl ? <img src={input.previewUrl} alt={`原始参考 ${index + 1}`}/> : <span>参考图缺失</span>}<span title={input.name}>{index + 1}. {input.name}</span></div>)}</div></section>}
             <details className="pg-detail-provenance"><summary>请求配方与来源</summary><dl><dt>供应商</dt><dd>{parameter(job.parameters?.compatible_profile_name || job.provider)}</dd><dt>请求模型</dt><dd>{parameter(job.model)}</dd><dt>任务 ID</dt><dd>{job.id}</dd></dl><pre>{JSON.stringify(job.parameters, null, 2)}</pre></details>

@@ -96,13 +96,22 @@ def recover_interrupted_generation_jobs(library_path: Path | str, *, provider: s
 
 
 def enqueue_generation_jobs(library_path: Path | str, *, provider: str = CODEX_PROVIDER_ID) -> None:
+    """Wake committed jobs. A transient local outage must not orphan a fresh receipt."""
+    library = Path(library_path)
+    try:
+        _start_queued_jobs(library, provider)
+    except (OSError, sqlite3.Error):
+        # Retry only the local queue scan. Active/claimed jobs cannot be sent again.
+        _schedule_pause_wake(library, provider, QUEUE_RESUME_RETRY_SECONDS)
+
+
+def _start_queued_jobs(library: Path, provider: str) -> None:
     """Start queued provider jobs up to the local concurrency cap.
 
     This is intentionally in-process/local-first. Queued jobs persist in SQLite; the
     active set only protects the current app process from launching more than ten
     provider calls at once.
     """
-    library = Path(library_path)
     key = str(library.resolve())
     with _lock:
         if key in _closing:

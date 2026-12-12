@@ -37,7 +37,7 @@ function demoUrl(path: string) {
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
   const r = await fetch(API + url, { headers: init?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' }, ...init });
-  if (!r.ok) throw new Error(await responseError(r));
+  if (!r.ok) throw Object.assign(new Error(await responseError(r)), {status:r.status});
   return r.json();
 }
 
@@ -294,11 +294,11 @@ export const api = isDemoMode ? {
   generationJobForImage: (_id: string) => demoReadOnly(),
   generationJob: (_id: string) => demoReadOnly(),
   generationVersions: (_id: string) => demoReadOnly(),
-  createGenerationJob: (_payload: GenerationJobCreate, _composer?: GenerationComposer) => demoReadOnly(),
-  pendingGeneration: (_composer: GenerationComposer) => undefined,
+  createGenerationJob: (_payload: GenerationJobCreate, _composer?: GenerationComposer, _draftId?: string) => demoReadOnly(),
+  pendingGeneration: (_composer: GenerationComposer, _draftId?: string) => undefined,
   checkSubmission: (_action: PendingSubmission) => demoReadOnly(),
   releaseSubmission: (_action: PendingSubmission) => {},
-  createGenerationSet: (_payload: GenerationJobSetCreate, _composer?: GenerationComposer) => demoReadOnly(),
+  createGenerationSet: (_payload: GenerationJobSetCreate, _composer?: GenerationComposer, _draftId?: string) => demoReadOnly(),
   generationSet: (_id: string) => demoReadOnly(),
   cancelRemainingGenerationSet: (_id: string) => demoReadOnly(),
   runGenerationJob: (_id: string) => demoReadOnly(),
@@ -366,8 +366,8 @@ export const api = isDemoMode ? {
   generationJobForImage: (id: string) => json<GenerationJobRecord>(`/api/generation-jobs/for-image/${encodeURIComponent(id)}`),
   generationJob: (id: string) => readJson<GenerationJobRecord>(`/api/generation-jobs/${id}`),
   generationVersions: (id: string) => readJson<GalleryVersion[]>(`/api/generation-jobs/${encodeURIComponent(id)}/versions`),
-  createGenerationJob: (payload: GenerationJobCreate, composer?: GenerationComposer) => submitGenerationAction<GenerationJobRecord>('/api/generation-jobs', payload, responseError, composer && { composer }),
-  createGenerationSet: (payload: GenerationJobSetCreate, composer?: GenerationComposer) => submitGenerationAction<GenerationJobSetRecord>('/api/generation-jobs/sets', payload, responseError, { composer, setCount: payload.count }),
+  createGenerationJob: (payload: GenerationJobCreate, composer?: GenerationComposer, draftId?: string) => submitGenerationAction<GenerationJobRecord>('/api/generation-jobs', payload, responseError, composer && { composer, draftId }),
+  createGenerationSet: (payload: GenerationJobSetCreate, composer?: GenerationComposer, draftId?: string) => submitGenerationAction<GenerationJobSetRecord>('/api/generation-jobs/sets', payload, responseError, { composer, draftId, setCount: payload.count }),
   pendingGeneration,
   checkSubmission: (action: PendingSubmission) => readSubmission<GenerationJobRecord | GenerationJobSetRecord>(action),
   releaseSubmission: (action: PendingSubmission) => releasePending(action),

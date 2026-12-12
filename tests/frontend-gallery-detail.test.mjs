@@ -19,8 +19,8 @@ function evaluate(js, dependencies, clock = {}) {
 }
 const component = await compile('../frontend/src/components/gallery/DetailModal.tsx');
 const agentGalleryBridge = evaluate(await compile('../frontend/src/utils/agentGalleryBridge.ts'), {});
-const recipe = evaluate(await compile('../frontend/src/utils/galleryRecipe.ts'), { './compatibleRecipe': {}, './compatibleProfiles': {}, './promptTemplateVariables': {} });
 const inputUtils = evaluate(await compile('../frontend/src/utils/recipeInputs.ts'), {});
+const recipe = evaluate(await compile('../frontend/src/utils/galleryRecipe.ts'), { './compatibleRecipe': {}, './compatibleProfiles': {}, './promptTemplateVariables': {}, './recipeInputs': inputUtils });
 function descendants(node) {
   if (!node || typeof node !== 'object') return [];
   return [node, ...(Array.isArray(node.props?.children) ? node.props.children.flat(Infinity) : [node.props?.children]).flatMap(descendants)];
@@ -52,7 +52,7 @@ function harness(t, job, overrides = {}) {
   }, { localStorage: overrides.storage ?? { getItem: () => null, setItem() {} }, setTimeout(callback) { timers.push(callback); return timers.length; }, clearTimeout(id) { timers[id - 1] = undefined; } });
   function render() {
     cursor = 0; dirty = false;
-    tree = DetailModal({ job, t: key => key, onClose() {}, onLightbox() {}, onChange: () => events.changed++, onAccepted: (id, autoTitle) => { events.accepted.push(id); events.naming.push(autoTitle); }, onReuse: (...args) => events.reused.push(args), onVersion: overrides.onVersion });
+    tree = DetailModal({ job, t: key => key, onClose() {}, onLightbox() {}, onChange: updated => { events.changed++; events.updated = updated; }, onAccepted: (id, autoTitle) => { events.accepted.push(id); events.naming.push(autoTitle); }, onReuse: (...args) => events.reused.push(args), onVersion: overrides.onVersion });
     effects.splice(0).forEach(effect => effect());
   }
   async function flush() { for (let i = 0; i < 20; i++) { if (dirty) render(); await Promise.resolve(); } if (dirty) render(); }
@@ -79,6 +79,8 @@ test('actual Gallery detail gives retained results a local action without suppli
   assert.equal(h.find('p', props => props.children === pending.error), undefined);
   control.onRecovered({ ...pending, id: pending.id, status: 'succeeded', result_path: job.result_path }); await h.flush();
   assert.equal(h.events.changed, 1); assert.deepEqual(h.events.writes, []);
+  assert.equal(h.events.updated.id, pending.id);
+  assert.equal(h.events.updated.result_path, job.result_path);
 });
 
 test('detail copy preserves exact text and changes only local copy feedback with an original-file download', async t => {

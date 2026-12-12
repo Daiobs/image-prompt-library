@@ -93,6 +93,7 @@ jobs:
           tests/test_api_network.py
           tests/test_api_network_integration.py
           tests/test_import_archive_media.py
+          tests/test_archive_compatibility.py
           tests/test_archive_safety_followup.py
           tests/test_generation_acceptance_integrity.py
           tests/test_reference_acceptance_safety.py
@@ -130,6 +131,7 @@ jobs:
           tests/test_recovery_discovery_batches.py
           tests/test_historical_result_recovery.py
           tests/test_import_archive_media.py
+          tests/test_archive_compatibility.py
           tests/test_archive_safety_followup.py
           tests/test_generation_acceptance_integrity.py
           tests/test_reference_acceptance_safety.py

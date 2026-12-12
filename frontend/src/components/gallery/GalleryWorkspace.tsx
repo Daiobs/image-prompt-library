@@ -97,6 +97,11 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
     }
   }catch(e){if(current())setLoadError(String(e));}finally{if(current()){readLock.current=undefined;setLoading(false);setRefreshing(false);}}},[preferences.notifyOnCompletion,batch?.id,status,libraryScope]);
   const refreshAfterChange=()=>{invalidateHistory();return refresh(true);};
+  const updateDetail=(updated?:GenerationJobRecord)=>{
+    // A recovered version may be outside both the filtered page and the active batch.
+    if(updated)setDetail(current=>current?.id===updated.id?{...updated,parameters:current.parameters}:current);
+    void refreshAfterChange();
+  };
   useEffect(()=>{if(!active)return;void refresh();const timer=setInterval(()=>{if(document.visibilityState==='visible')void refresh();},4000);return()=>clearInterval(timer);},[active,refresh,refreshKey,mutationRevision]);
   useEffect(()=>{if(!focusJobId)return;const sequence=++detailSequence.current;void api.generationJob(focusJobId).then(job=>alive.current&&sequence===detailSequence.current&&setDetail(job)).catch(e=>alive.current&&sequence===detailSequence.current&&setError(String(e)));return()=>{detailSequence.current++;};},[focusJobId]);
   useEffect(()=>{if(command)setLocalCommand(command);},[command?.id]);
@@ -149,7 +154,7 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
       }
       setBatch(undefined);setSelected(new Set());setMessage('');resultsRef.current?.scrollTo({top:0});setMutationRevision(value=>value+1);onQueueChanged();
     }} onOpenSettings={onOpenSettings} configurationRevision={configurationRevision} promptVariablesEnabled={promptVariablesEnabled} promptLanguage={promptLanguage} preferredProvider={preferredProvider} onOpenAgent={onOpenAgent} onImageSettingsChange={onImageSettingsChange} onSendToAgent={sendToAgent}/>
-    {detail&&active&&!largeJob&&<DetailModal key={detail.id} job={detail} onVersion={id=>void openJob({id})} t={t} onClose={closeDetail} onChange={()=>void refreshAfterChange()} onAccepted={(id,autoTitle)=>{invalidateHistory();closeDetail();onAccepted(id,autoTitle);}} onReuse={reuse} onSendToAgent={sendToAgent} onLightbox={()=>setLightbox(detail.id)}/ >}
+    {detail&&active&&!largeJob&&<DetailModal key={detail.id} job={detail} onVersion={id=>void openJob({id})} t={t} onClose={closeDetail} onChange={updateDetail} onAccepted={(id,autoTitle)=>{invalidateHistory();closeDetail();onAccepted(id,autoTitle);}} onReuse={reuse} onSendToAgent={sendToAgent} onLightbox={()=>setLightbox(detail.id)}/ >}
     {largeJob&&active&&<Lightbox src={mediaUrl(largeJob.result_path!)} currentIndex={largeIndex} total={resultJobs.length} onClose={()=>setLightbox(undefined)} onPrev={()=>setLightbox(resultJobs[(largeIndex-1+resultJobs.length)%resultJobs.length].id)} onNext={()=>setLightbox(resultJobs[(largeIndex+1)%resultJobs.length].id)}/>}
   </section>;
 }

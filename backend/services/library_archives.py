@@ -31,7 +31,7 @@ from types import SimpleNamespace
 from backend import config, db
 from backend.services.generation_jobs import sanitize_generation_error, sanitize_generation_parameters
 from backend.services.import_drafts import (
-    IMPORT_STAGING_ROOT, MAX_IMPORT_IMAGE_BYTES, ImportDraftConflict, _image_extension, resolve_import_staging_path,
+    IMPORT_STAGING_ROOT, MAX_IMPORT_IMAGE_BYTES, ImportDraftConflict, inspect_import_image, resolve_import_staging_path,
 )
 
 ARCHIVE_FORMAT = "image-prompt-library"
@@ -250,7 +250,8 @@ def _import_image_path(value: Any) -> str:
     if not isinstance(value, str) or not value.startswith(IMPORT_STAGING_ROOT + "/"):
         raise _error("Invalid staged import image path")
     path = _canonical_relative(value, require_file_root=False)
-    if PurePosixPath(path).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+    # Older repository drafts preserved the original JPEG suffix.
+    if PurePosixPath(path).suffix.lower() not in {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif"}:
         raise _error("Unsupported staged import image extension")
     return path
 
@@ -329,7 +330,7 @@ def _validate_import_images(library: Path, pending: dict[str, str | None],
                 data = stream.read(MAX_IMPORT_IMAGE_BYTES + 1)
             if len(data) > MAX_IMPORT_IMAGE_BYTES or hashlib.sha256(data).hexdigest() != hashes[rel]:
                 raise _error("Staged import image changed during verification")
-            _image_extension(data)
+            inspect_import_image(data)
         except (ImportDraftConflict, OSError) as exc:
             raise _error("Could not validate staged import image content") from exc
     if unavailable:
@@ -695,43 +696,50 @@ def _validate_referenced_paths(conn: sqlite3.Connection, library: Path, hashes: 
         if rel == "db.sqlite":
             raise _error(f"Database {label} points at db.sqlite instead of library media")
         target = library / Path(*PurePosixPath(rel).parts)
-        if not _within(target, library) or not target.is_file() or _is_reparse_or_link(target):
+        if ((hashes is not None and rel not in hashes) or not _within(target, library)
+                or not target.is_file() or _is_reparse_or_link(target)):
             raise _error(f"Database {label} references a missing or unsafe library file: {value}")
         if digest is not None and digest != "":
             actual = hashes.get(rel) if hashes is not None else _file_hash(target)[1]
             if not isinstance(digest, str) or actual != digest.lower():
                 raise _error(f"Database {label} SHA-256 does not match the archived file: {value}")
 
+    def frozen_reference(path: Any, digest: Any) -> None:
+        if (not isinstance(path, str) or not path.startswith("generation-references/")
+                or len(PurePosixPath(path).parts) < 3):
+            raise _error("Invalid frozen generation reference path")
+        # Inline copies carry a full digest. A short suffix on an older clone
+        # cannot establish identity, but the copy still has to be present.
+        match = re.fullmatch(r"input-\d+-([0-9a-f]{64})\.\w+", PurePosixPath(path).name)
+        if match:
+            if digest is not None and digest != match[1]:
+                raise _error("Conflicting SHA-256 records for a frozen input image")
+            digest = match[1]
+        validate(path, "generation_jobs.frozen_reference", required=True, digest=digest)
+
+    def records(value: Any) -> Iterator[dict]:
+        # Older manual uploads also used these fields for labels or counts.
+        if isinstance(value, list):
+            yield from (entry for entry in value if isinstance(entry, dict))
+
     def frozen_inputs(parameters: dict, metadata: dict) -> None:
         # Do not validate source_result_path / source_original_path. They record
         # lineage, not a dependency on keeping a discarded original around.
-        for spec in parameters.get("input_images") or []:
-            if not isinstance(spec, dict):
-                continue
+        for spec in records(parameters.get("input_images")):
             path = spec.get("result_path")
-            if isinstance(path, str) and path.startswith("generation-references/"):
-                # Persisted inline references include their full digest. The
-                # truncated suffix on older clones is not an integrity record.
-                match = re.fullmatch(r"input-\d+-([0-9a-f]{64})\.\w+", PurePosixPath(path).name)
-                digest = spec.get("frozen_sha256")
-                if match:
-                    if "frozen_sha256" in spec and digest != match[1]:
-                        raise _error("Conflicting SHA-256 records for a frozen input image")
-                    digest = match[1]
-                validate(path, "generation_jobs.input_images", required=True, digest=digest)
-        # Manual uploads historically allowed plain labels under these keys.
-        # Only structured records carry references that must be verified.
-        copies = metadata.get("reference_image_copies") or []
+            if "frozen_sha256" in spec or (isinstance(path, str) and path.startswith("generation-references/")):
+                frozen_reference(path, spec.get("frozen_sha256"))
+        copies = metadata.get("reference_image_copies")
         retry = metadata.get("agentRetry")
         retry = retry if isinstance(retry, dict) else {}
         agent = metadata.get("agent")
         native = agent.get("nativeReferenceSnapshot") if isinstance(agent, dict) else None
         native = native if isinstance(native, dict) else {}
-        for entries, key in ((copies, "copied_path"), (retry.get("referenceHashes") or [], "path"),
-                             (native.get("references") or [], "path"), ([retry.get("maskReference")], "path")):
-            for entry in entries:
-                if isinstance(entry, dict) and entry.get("sha256") is not None:
-                    validate(entry.get(key), "generation_jobs.frozen_reference", required=True, digest=entry["sha256"])
+        for entries, key in ((copies, "copied_path"), (retry.get("referenceHashes"), "path"),
+                             (native.get("references"), "path"), ([retry.get("maskReference")], "path")):
+            for entry in records(entries):
+                if key in entry or "sha256" in entry:
+                    frozen_reference(entry.get(key), entry.get("sha256"))
 
     try:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(images)")}

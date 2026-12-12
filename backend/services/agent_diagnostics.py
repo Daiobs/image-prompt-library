@@ -24,6 +24,9 @@ def record_measurement(write, *args, **kwargs):
         return False
     return True
 
+# A gateway timeout can follow a paid POST that already reached the supplier.
+HTTP_TIMEOUT_STATUSES = frozenset({408, 504, 524})
+
 _CODES = frozenset({
     'insufficient_quota', 'insufficient_balance', 'billing_hard_limit_reached',
     'model_not_found', 'unsupported_model', 'unsupported_endpoint', 'moderation_blocked',
@@ -179,7 +182,7 @@ def classify_failure(raw=None, *, code=None):
     kind = 'unknown'
     # A gateway can time out after forwarding the paid POST. Its body is not
     # proof of a supplier refusal, even when it looks like a structured error.
-    if status in {408, 504} or category == 'backend_restart':
+    if status in HTTP_TIMEOUT_STATUSES or category == 'backend_restart':
         kind, uncertain = 'network', True
     elif codes & {'reference_missing', 'frozen_reference_invalid', 'reference_unavailable'} or category == 'reference_missing':
         kind = 'reference_missing'
@@ -268,6 +271,23 @@ def image_outcome_unknown(provider, metadata, *, started_at=None, error=None):
         or diagnostics.get('category') == 'local_validation'
         or terminal
     )
+
+
+def image_job_outcome_unknown(status, provider, metadata, *, started_at=None, error=None):
+    """A worker claim alone does not mean a confirmed recipe reached dispatch."""
+    if status == 'failed':
+        return image_outcome_unknown(provider, metadata, started_at=started_at, error=error)
+    if status not in {'running', 'cancelled'}:
+        return False
+    if metadata.get('recipeDispatch'):
+        return True
+    if ((metadata.get('agent') or {}).get('executionKind') == 'prompt_execution'
+            or (metadata.get('agentRetry') or {}).get('confirmedRecipe')):
+        # The dispatch gate runs under the same writer lock as stop. A stopped
+        # recipe without this marker cannot subsequently send its POST.
+        return False
+    # Older/non-recipe jobs have no separate dispatch receipt.
+    return started_at is not None
 
 
 def oauth_image_failure(exc, result_category=None):

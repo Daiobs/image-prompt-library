@@ -27,7 +27,7 @@ import httpx
 from PIL import Image, UnidentifiedImageError
 
 from backend.config import resolve_auth_path, resolve_config_path, validate_app_owned_paths
-from backend.services.agent_diagnostics import oauth_image_failure
+from backend.services.agent_diagnostics import HTTP_TIMEOUT_STATUSES, oauth_image_failure
 from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, frozen_reference_matches, resolve_generation_input_image_path, sanitize_generation_error
 from backend.services.image_store import MAX_IMAGE_PIXELS
 
@@ -986,7 +986,7 @@ class OpenAICodexNativeProvider:
             response = client.post(f"{CODEX_BASE_URL}/{endpoint}", headers=headers, json=payload)
         if response.status_code != 200:
             message = _codex_response_error_message(response, api="Images")
-            if response.status_code in {408, 504} or response.status_code < 400:
+            if response.status_code in HTTP_TIMEOUT_STATUSES or response.status_code < 400:
                 category = "read_timeout" if response.status_code >= 400 else "missing_image"
                 raise CodexNativeAuthError(message, image_diagnostics={"category": category, "http_status": response.status_code})
             if response.status_code == 429:

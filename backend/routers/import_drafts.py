@@ -51,6 +51,18 @@ def get_import_draft(draft_id: str, request: Request):
         raise HTTPException(status_code=404) from exc
 
 
+@router.post("/{draft_id}/discard", response_model=ImportDraftRecord)
+def discard_import_draft(draft_id: str, request: Request, confirmed: bool = False):
+    if not confirmed:
+        raise HTTPException(status_code=409, detail="Confirm the draft ID before discarding this pending import")
+    try:
+        return repo(request).discard_draft(draft_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404) from exc
+    except ImportDraftConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.post("/{draft_id}/accept", response_model=ImportDraftAcceptResult)
 def accept_import_draft(draft_id: str, request: Request):
     try:

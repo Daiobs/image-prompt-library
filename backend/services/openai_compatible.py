@@ -576,6 +576,19 @@ class OpenAICompatibleProvider:
         self.http_client = http_client
 
     def _input_images(self, job, library_path):
+        # Only errors from this local preparation phase can establish that
+        # missing pixels prevented dispatch. Never recategorize a provider error.
+        try:
+            return self._read_inputs(job, library_path)
+        except OpenAICompatibleError as exc:
+            if exc.diagnostics.get("category") == "reference_missing":
+                raise
+            raise OpenAICompatibleError(str(exc), {"category": "reference_missing"}) from None
+        except (GenerationJobConflict, OSError, ValueError, Image.DecompressionBombError):
+            raise OpenAICompatibleError("Reference image is missing or invalid; no request was sent",
+                                        {"category": "reference_missing"}) from None
+
+    def _read_inputs(self, job, library_path):
         raw_images = compatible_input_specs(job)
         if not isinstance(raw_images, list) or len(raw_images) > MAX_INPUT_IMAGES:
             raise OpenAICompatibleError("Invalid reference image list")

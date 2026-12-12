@@ -1,4 +1,4 @@
-import { recipeInputs, restoreRecipeInputs, fillRecipeInputs, type RecipeInput } from '../utils/recipeInputs';
+import { recipeInputs, recipeInputPayload, restoreRecipeInputs, fillRecipeInputs, type RecipeInput } from '../utils/recipeInputs';
 import { GenerationResultSummary } from './GenerationResultSummary';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
@@ -129,10 +129,6 @@ function libraryAttachment(image: ImageRecord, title: string): EditAttachment {
 
 function jobAttachments(job?: GenerationJobRecord): EditAttachment[] {
   return job ? recipeInputs(job, mediaUrl) : [];
-}
-
-function restorableJobAttachments(job?: GenerationJobRecord): EditAttachment[] {
-  return jobAttachments(job).filter(attachment => Boolean(attachment.dataUrl || attachment.resultPath || attachment.imageId));
 }
 
 function buildInitialMetadata(job: GenerationJobRecord, item?: ItemDetail): GenerationJobAcceptAsNewItemPayload {
@@ -1438,16 +1434,7 @@ export default function GenerationPanel({
     }
   };
 
-  const imageAttachmentPayload = () => editAttachments.map(attachment => ({
-    id: attachment.id,
-    name: attachment.name,
-    source: attachment.source,
-    data_url: attachment.dataUrl,
-    result_path: attachment.resultPath,
-    image_id: attachment.imageId,
-    source_item_id: attachment.sourceItemId,
-    role: attachment.role,
-  }));
+  const imageAttachmentPayload = () => editAttachments.map(recipeInputPayload);
 
   const addUploadedAttachments = async (files: FileList | null) => {
     invalidateRecipeRestore();
@@ -1712,21 +1699,7 @@ export default function GenerationPanel({
           .map(candidate => candidate.id === result.discarded_job.id ? result.discarded_job : candidate)
           .filter(candidate => candidate.id !== retryJob.id),
       ]);
-      setPromptText(jobPrompt(retryJob));
-      setAspectRatio(jobAspectRatio(retryJob));
-      if (retryJob.provider === 'openai_compatible') {
-        invalidateRecipeRestore();
-        setCompatibleProfileId(recipeProfileId(retryJob));
-        setCompatibleRecipe(restoreCompatibleRecipe(retryJob));
-        setCompatibleModelSelected(true);
-      } else if (retryJob.provider === 'xai_grok_oauth') {
-        setGrokQuality(jobQuality(retryJob) === 'low' ? 'low' : 'medium');
-        setGrokResolution(jobResolution(retryJob));
-      } else {
-        setQuality(jobQuality(retryJob));
-      }
-      setProvider(retryJob.provider || provider);
-      setEditAttachments(restorableJobAttachments(retryJob));
+      void restoreJobDraft(retryJob, ++recipeRequestRef.current);
       setFocusedJobHighlightId(retryJob.id);
       onQueueChangedRef.current?.();
       if (reviewSession) {
@@ -1802,21 +1775,7 @@ export default function GenerationPanel({
       } : retry;
       invalidateGenerationRefreshRequests();
       const nextJobs = updateGenerationJobs(current => [retryJob, ...current.filter(candidate => candidate.id !== retryJob.id)]);
-      setPromptText(jobPrompt(retry));
-      setAspectRatio(jobAspectRatio(retry));
-      if (retryJob.provider === 'openai_compatible') {
-        invalidateRecipeRestore();
-        setCompatibleProfileId(recipeProfileId(retryJob));
-        setCompatibleRecipe(restoreCompatibleRecipe(retryJob));
-        setCompatibleModelSelected(true);
-      } else if (retryJob.provider === 'xai_grok_oauth') {
-        setGrokQuality(jobQuality(retryJob) === 'low' ? 'low' : 'medium');
-        setGrokResolution(jobResolution(retryJob));
-      } else {
-        setQuality(jobQuality(retryJob));
-      }
-      setProvider(retryJob.provider || provider);
-      setEditAttachments(restorableJobAttachments(retryJob));
+      void restoreJobDraft(retryJob, ++recipeRequestRef.current);
       setFocusedJobHighlightId(retryJob.id);
       onQueueChangedRef.current?.();
       if (reviewSession) {
@@ -1896,7 +1855,7 @@ export default function GenerationPanel({
         if (original) url = mediaUrl(original.original_path);
       }
       if (url) {
-        const response = await fetch(url);
+        const response = await fetch(url, {cache: 'no-store'});
         if (!response.ok) throw new Error('Reference unavailable');
         const blob = await response.blob();
         dataUrl = await new Promise<string>((resolve, reject) => {
@@ -1938,9 +1897,13 @@ export default function GenerationPanel({
     api.generationJobForImage(sourceImage.id).then(job => {
       if (cancelled || requestId !== recipeRequestRef.current) return;
       return restoreJobDraft(job, requestId);
-    }).catch(() => {
+    }).catch((error: unknown) => {
       if (cancelled || requestId !== recipeRequestRef.current) return;
       setRecipeLoading(false);
+      if (sourceImage.role === 'reference_image' && (error as {status?:number})?.status === 404) {
+        setEditAttachments([libraryAttachment(sourceImage, item.title)]);
+        return;
+      }
       setEditAttachments([{ id: 'unknown-recipe-input', name: t('imageMissingRecipe'), source: 'uploaded', previewUrl: '', missing: true }]);
       const generatedImages = item.images.filter(image => image.generation_provider === 'openai_compatible');
       const prompt = generatedImages.length === 1 ? item.prompts.find(prompt => prompt.provenance?.provider === 'openai_compatible') : undefined;

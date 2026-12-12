@@ -261,13 +261,14 @@ def run_execution(repo, request_id):
     for image in recipe['references']:
         repo._check_frozen_asset(repo.asset(image['assetId']), encoded(image['source']))
     repo.verified_profile(request, image=True)
-    repo.update(request_id, state='waiting_for_jobs', outcome='known')
+    repo.update(request_id, state='waiting_for_jobs')
     enqueue_generation_jobs(repo.library, provider='agent_native_batch' if recipe['mode'] == 'native' else 'openai_compatible')
     jobs = _wait_for_image_jobs(repo, request_id, request['round']['outputTaskIds'])
     failed = [job for job in jobs if job.status not in {'succeeded', 'accepted'}]
     if failed:
-        from backend.services.agent_diagnostics import image_outcome_unknown
-        unknown = any(image_outcome_unknown(job.provider, job.metadata) for job in failed)
+        from backend.services.agent_diagnostics import image_job_outcome_unknown
+        unknown = any(image_job_outcome_unknown(job.status, job.provider, job.metadata,
+                                                started_at=job.started_at, error=job.error) for job in failed)
         repo.update(request_id, state='unknown' if unknown else 'failed', outcome='unknown' if unknown else 'known',
                     error={'code': 'image_outcome_unknown' if unknown else 'image_job_failed',
                            'message': '图片执行结果未确认；不会自动重发。' if unknown else '图片执行失败；原配方和编辑对象已保留。'})
@@ -361,6 +362,9 @@ def record_recipe_dispatch(library, job):
             'attemptedAt': milliseconds()}
         repo._save_round(conn, row)
         conn.execute('UPDATE generation_jobs SET metadata=? WHERE id=?', (encoded(metadata), job.id))
+        if not retry:
+            # Commit uncertainty with the dispatch marker, before leaving for the provider.
+            conn.execute("UPDATE agent_requests SET upstream_outcome='unknown' WHERE id=?", (source_request,))
         repo._touch(conn, request['conversation_id'])
 
 

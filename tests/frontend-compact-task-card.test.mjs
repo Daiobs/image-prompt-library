@@ -19,7 +19,7 @@ function evaluate(js, dependencies, timers = globalThis) {
 const component = await compile('../frontend/src/components/gallery/TaskGrid.tsx');
 const agentGalleryBridge = evaluate(await compile('../frontend/src/utils/agentGalleryBridge.ts'), {});
 const recipe = evaluate(await compile('../frontend/src/utils/galleryRecipe.ts'), {
-  './compatibleRecipe': {}, './compatibleProfiles': {}, './promptTemplateVariables': {},
+  './compatibleRecipe': {}, './compatibleProfiles': {}, './promptTemplateVariables': {}, './recipeInputs': {},
 });
 const gridMath = evaluate(await compile('../frontend/src/utils/playground/virtualGrid.ts'), {});
 const cardMeta = evaluate(await compile('../frontend/src/utils/galleryCardMeta.ts'), {});

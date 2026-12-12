@@ -35,7 +35,9 @@ from backend.services.agent_context_pipeline import (
 from backend.services.providers.registry import text_provider_for_profile
 from backend.services import agent_execution_timing as timing
 from backend.services import agent_editing_task as editing
-from backend.services.agent_diagnostics import safe_diagnostics, network_configuration_diagnostics, image_outcome_unknown
+from backend.services.agent_diagnostics import (
+    classify_failure, image_job_outcome_unknown, network_configuration_diagnostics, safe_diagnostics,
+)
 from backend.services.api_network import ApiNetworkError, create_api_client
 from backend.services.agent_image_inputs import encode_verified_image
 
@@ -478,8 +480,9 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
             measured.headers()
             if not response.is_success:
                 # Never interpolate arbitrary upstream bodies/headers into errors.
-                repo.update(request_id, outcome="known")
-                raise AgentError("upstream_error", f"Responses 返回 HTTP {response.status_code}；请求不会自动重试。", diagnostics=safe_http_failure(response, secrets=error_secrets))
+                diagnostics = safe_http_failure(response, secrets=error_secrets)
+                repo.update(request_id, outcome='unknown' if classify_failure(diagnostics)['outcomeUnknown'] else 'known')
+                raise AgentError("upstream_error", f"Responses 返回 HTTP {response.status_code}；请求不会自动重试。", diagnostics=diagnostics)
             if "text/event-stream" not in response.headers.get("content-type", ""):
                 chunks = []
                 for chunk in response.iter_bytes():
@@ -776,7 +779,8 @@ def _execute_calls(repo, request_id, step, output, refs):
             for (image, _), job in zip(jobs, current):
                 if job.status in {"succeeded", "accepted"}:
                     results.append({"id": image["id"], "status": "done"})
-                elif job.status == "failed" and image_outcome_unknown(job.provider, job.metadata):
+                elif image_job_outcome_unknown(job.status, job.provider, job.metadata,
+                                               started_at=job.started_at, error=job.error):
                     results.append({"id": image["id"], "status": "unknown", "error": "图片结果尚未确认"})
                 else:
                     results.append({"id": image["id"], "status": "error", "error": job.error or "图像生成失败"})
@@ -918,7 +922,6 @@ def run_request(library, request_id):
             repo.update(request_id, state=state, error={"code": code, "message": message, 'diagnostics': exception_diagnostics(exc)})
         # Optional diagnostics are last. Even another instrumentation error
         # must leave the request and its claimed jobs in durable terminal states.
-        from backend.services.agent_diagnostics import classify_failure
         for jid in failed_native:
             repo.jobs.record_execution(jid, phase='unknown' if classify_failure(exception_diagnostics(exc))['outcomeUnknown'] else 'failed')
     finally:
@@ -1084,7 +1087,6 @@ class NativeAgentImageProvider:
             if repo.jobs.local_result_recovery(job_id) is not None:
                 return repo.jobs.get_job(job_id)
             if claimed and repo.jobs.get_job(job_id).status == "running":
-                from backend.services.agent_diagnostics import classify_failure
                 diagnostics = exception_diagnostics(exc)
                 measurements = {'providerMs': provider_ms if provider_ms is not None else timing.elapsed(provider_started)} if provider_started is not None else {
                     'preparationMs': timing.elapsed(preparation_started)}

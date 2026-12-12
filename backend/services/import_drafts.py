@@ -45,7 +45,8 @@ def _file_identity(info):
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _image_extension(data: bytes) -> str:
+def inspect_import_image(data: bytes) -> tuple[str, int, int]:
+    """Decode once under the same format and pixel limits for staging, acceptance and backups."""
     try:
         with Image.open(BytesIO(data)) as image:
             extension = _IMAGE_EXTENSIONS.get(image.format or "")
@@ -56,7 +57,7 @@ def _image_extension(data: bytes) -> str:
             image.verify()
         with Image.open(BytesIO(data)) as image:
             image.load()
-        return extension
+            return extension, image.width, image.height
     except ImportDraftConflict:
         raise
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError, EOFError,
@@ -246,7 +247,7 @@ class ImportDraftRepository:
             if media.role not in {"result_image", "reference_image"}:
                 raise ImportDraftConflict("Import image role is invalid")
             data, identity = self._read_staged_image(media)
-            extension = _image_extension(data)
+            extension, _, _ = inspect_import_image(data)
             try:
                 stored = store_image(directory, data, "image" + extension)
             except (OSError, ValueError):
@@ -275,6 +276,20 @@ class ImportDraftRepository:
         except KeyError:
             raise ImportDraftConflict("The item saved by this import was deleted; it will not be recreated") from None
         return ImportDraftAcceptResult(draft=draft, item=item)
+
+    def discard_draft(self, draft_id: str) -> ImportDraftRecord:
+        """Release a pending import without unlinking a potentially shared file."""
+        with connect(self.library_path) as conn:
+            conn.execute("""
+                UPDATE import_drafts SET status='discarded', updated_at=?
+                WHERE id=? AND status='staged' AND accepted_item_id IS NULL AND duplicate_of_item_id IS NULL
+            """, (now(), draft_id))
+            row = conn.execute("SELECT * FROM import_drafts WHERE id=?", (draft_id,)).fetchone()
+            if row is None:
+                raise KeyError(draft_id)
+            if row["status"] != "discarded":
+                raise ImportDraftConflict("Only a pending import draft can be discarded")
+            return self._record_from_row(row)
 
     def accept_draft(self, draft_id: str) -> ImportDraftAcceptResult:
         draft = self.get_draft(draft_id)

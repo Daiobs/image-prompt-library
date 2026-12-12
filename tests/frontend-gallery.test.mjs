@@ -797,6 +797,140 @@ const persistedLibraryDraft = (inputs = [1, 2].map(index => ({ id: `library-slot
 });
 const localImageItem = index => ({ id: `local-item-${index}`, images: [{ id: `local-image-${index}`, original_path: `originals/synthetic-${index}.png` }] });
 
+for (const count of [1,3]) test(`a restored saved draft in another tab checks its ${count}-image receipt before any new POST`, async t => {
+  const draftId = crypto.randomUUID(), shared = new Map(), calls = [], received = [];
+  const draft = { ...persistedLibraryDraft(), draftId };
+  draft.inputs[1] = {id:'gallery', name:'other', source:'generated_result', resultPath:'generation-results/job/image.png'};
+  const receipt = count === 1 ? historicalJob() : setReceipt(count);
+  let offline = true;
+  const send = async (url, init) => {
+    calls.push({url, method:init.method, id:init.headers?.['Idempotency-Key'], body:init.body});
+    if (offline) throw Error('response lost');
+    return Response.json(receipt);
+  };
+  const first = submissionClient(send, shared), second = submissionClient(send, shared);
+  const submit = (api, job) => count === 1
+    ? api.createGenerationJob(job, 'gallery', draftId)
+    : api.createGenerationSet({job, count}, 'gallery', draftId);
+  const payload = recipe.galleryPayload(draft, 4);
+  await assert.rejects(submit(first, payload), e => !!e.pendingSubmission);
+  const action = first.pendingGeneration('gallery');
+  assert.equal(second.pendingGeneration('gallery', crypto.randomUUID()), undefined);
+  assert.deepEqual(second.pendingGeneration('gallery', draftId), action);
+  assert.equal(action.setCount ?? 1, count);
+  assert.ok(!JSON.stringify([...shared]).includes('Library reference'));
+  // A changed count or language must not bypass the original receipt.
+  await assert.rejects(second.createGenerationJob({...payload,prompt_language:'zh_hans'}, 'gallery', draftId),
+    e => e.pendingSubmission?.id === action.id);
+  assert.deepEqual(calls.map(c => c.method), ['POST','GET']);
+  offline = false;
+  t.mock.method(globalThis, 'fetch', async () => ({ok:true, blob:async()=>({dataUrl:'data:image/png;base64,QUJD'})}));
+  const h = inputHarness(t, {preferences:{persistInputOnRestart:true}, onCreated:rows=>received.push(rows)}, {
+    item:async()=>localImageItem(1), pendingGeneration:second.pendingGeneration, checkSubmission:second.checkSubmission,
+    createGenerationJob:second.createGenerationJob, createGenerationSet:second.createGenerationSet,
+  }, {readGalleryDraft:async()=>drafts.validateGalleryDraft(structuredClone(draft)), readFile:file=>file.dataUrl});
+  await h.flush(); await h.flush();
+  assert.equal(h.find('button','生成图片').disabled, true);
+  h.find('button','生成图片').onClick(); await h.flush();
+  h.find('button','检查原回执').onClick(); await h.flush();
+  assert.deepEqual(calls.map(c => c.method), ['POST','GET','GET']);
+  assert.equal(calls.at(-1).url,'/api/generation-jobs/submissions/' + action.id);
+  assert.deepEqual(received, [receipt.jobs ?? [receipt]]);
+  assert.equal(h.find('button','生成图片').disabled, false);
+  assert.deepEqual(first.pendingGeneration('gallery'), action, 'the original tab still owns its receipt');
+  const inputs = await references.restoreRecipeInputs(draft.inputs, async()=> 'data:image/png;base64,QUJD');
+  await submit(second, recipe.galleryPayload({...draft,inputs}, 4));
+  assert.equal(calls.at(-1).method, 'POST');
+  assert.notEqual(calls.at(-1).id, action.id, 'an explicitly submitted new job has a new operation ID');
+  assert.equal(calls.at(-1).body, calls[0].body, 'hydration preserves the request bytes for both pickers');
+  const body = JSON.parse(calls.at(-1).body);
+  const images = (body.job ?? body).parameters.input_images;
+  assert.equal(images[0].image_id, 'local-image-1');
+  assert.equal(images[1].result_path, 'generation-results/job/image.png');
+  assert.ok(images.every(image => !('data_url' in image)));
+});
+
+test('the same persisted draft cannot be submitted concurrently with a different image count', async () => {
+  const draftId = crypto.randomUUID(), shared = new Map(), posts = [];
+  const started = deferred(), complete = deferred();
+  const fetch = async (_url, init) => {
+    if (init.method === 'GET') return new Response(null, {status:404});
+    posts.push(init.headers['Idempotency-Key']); started.resolve();
+    return complete.promise;
+  };
+  const first = submissionClient(fetch,shared), second = submissionClient(fetch,shared);
+  const job = recipe.galleryPayload(persistedLibraryDraft(),4);
+  const active = first.createGenerationSet({job,count:3}, 'gallery', draftId);
+  await started.promise;
+  assert.equal(second.pendingGeneration('gallery', draftId).setCount,3);
+  await assert.rejects(second.createGenerationJob(job, 'gallery', draftId),
+    e => !!e.rejectedSubmission || e.pendingSubmission?.id === posts[0]);
+  assert.equal(posts.length, 1);
+  complete.resolve(Response.json(setReceipt(3)));
+  await active;
+  assert.equal(shared.size, 0);
+});
+
+test('a failed durable draft journal write refuses the POST without leaving a phantom submission', async () => {
+  const tab = new Map(), shared = new Map();
+  let sent = false;
+  shared.set = function(key,value) {
+    if (key.startsWith('ipl.generation.draft.')) throw Error('storage quota');
+    return Map.prototype.set.call(this,key,value);
+  };
+  const client = submissionClient(async () => { sent = true; },shared,tab);
+  await assert.rejects(client.createGenerationJob(recipe.galleryPayload(persistedLibraryDraft(),4), 'gallery', crypto.randomUUID()),
+    e => e.rejectedSubmission === true);
+  assert.equal(sent, false);
+  assert.equal(shared.size + tab.size, 0);
+});
+
+test('frozen recipe slots validate bytes and retain original indices through removal and draft restore', async () => {
+  const sha256 = 'b5d4045c3f466fa91fe2cc6abe79232a1a57cdf104f7a26e716e0a1e2789df78'; // ABC
+  const job = historicalJob({parameters:{...historicalJob().parameters, input_images:[0,1].map(index=>({
+    id:'original-' + index, source:'library', image_id:'img-' + index,
+    result_path:'generation-references/historical/ref-' + index + '.png', frozen_sha256:sha256,
+  }))}});
+  const originals = references.recipeInputs(job, path => '/media/' + path);
+  const restored = await references.restoreRecipeInputs(originals, async input =>
+    input.id === 'original-0' ? 'data:image/png;base64,REVG' : 'data:image/png;base64,QUJD');
+  assert.deepEqual(restored.map(ref=>ref.missing), [true,false]);
+  assert.throws(()=>recipe.galleryPayload(recipe.draftFromJob(job,restored),4), /参考图缺失/);
+  const draft = drafts.validateGalleryDraft(recipe.draftFromJob(job,restored.slice(1)));
+  const [payload] = recipe.galleryPayload(draft,4).parameters.input_images;
+  assert.equal(payload.recipe_job_id, 'historical');
+  assert.equal(payload.recipe_input_index, 1);
+  assert.equal(payload.source,'uploaded');
+  assert.equal(payload.data_url, 'data:image/png;base64,QUJD');
+  assert.equal(payload.image_id, undefined);
+  assert.equal(payload.result_path, undefined);
+  const replaced = references.fillRecipeInputs(restored,[input('QUJD')],2);
+  assert.equal(recipe.galleryPayload(recipe.draftFromJob(job,replaced),4).parameters.input_images[0].recipe_job_id, undefined);
+});
+
+for (const [role,status,allowed] of [['reference_image',404,true],['result_image',404,false],['reference_image',503,false]]) {
+  test(`Library ${role} with provider provenance and for-image ${status} preserves the correct attachment boundary`, async t => {
+    const item = {...localImageItem(1), title:'parent', prompts:[{text:originalPrompt,is_original:true}]};
+    const image = item.images[0];
+    Object.assign(image,{role,generation_provider:'openai_compatible'});
+    const lookup = t.mock.method(globalThis,'fetch', async()=>Response.json({detail:'recipe unavailable'},{status}));
+    const client = submissionClient(undefined,new Map());
+    const h = inputHarness(t,{command:{id:111,item,imageId:image.id}},{generationJobForImage:client.generationJobForImage});
+    await h.flush(); await h.flush();
+    assert.equal(lookup.mock.calls[0].arguments[0],'/api/generation-jobs/for-image/'+image.id);
+    assert.equal(h.find('button','生成图片').disabled, !allowed);
+    h.find('button','生成图片').onClick(); await h.flush();
+    assert.equal(h.state.posts.length,Number(allowed));
+    if (allowed) {
+      const [selected] = h.state.posts[0].parameters.input_images;
+      assert.equal(selected.image_id,image.id);
+      assert.equal(selected.role,role);
+      assert.equal(selected.source,'library');
+      assert.equal(selected.recipe_job_id, undefined);
+    }
+  });
+}
+
 test('persisted Library references hydrate verified original previews in order before submission', async t => {
   const first = deferred(), second = deferred(), requests = [], lookups = [];
   t.mock.method(globalThis, 'fetch', async url => { requests.push(url); return { ok: true, blob: async () => ({ dataUrl: `data:image/png;base64,original-${url.endsWith('1.png') ? 'one' : 'two'}` }) }; });
@@ -822,7 +956,12 @@ test('persisted Library references hydrate verified original previews in order b
   assert.equal(payload.prompt_text, originalPrompt);
   assert.equal(payload.model, stored.recipe.model);
   assert.equal(payload.parameters.quality, stored.recipe.quality);
-  assert.deepEqual(payload.parameters.input_images.map(value => [value.id, value.data_url, value.source_item_id]), [['library-slot-1', 'data:image/png;base64,original-one', 'local-item-1'], ['library-slot-2', 'data:image/png;base64,original-two', 'local-item-2']]);
+  // The exact decoded bytes above belong to the previews. Keep Library identity
+  // at the API boundary so reloading the same draft leaves its paid action intact.
+  assert.deepEqual(payload.parameters.input_images.map(value => [value.id, value.source, value.image_id, value.source_item_id, value.data_url, value.result_path]), [
+    ['library-slot-1', 'library', 'local-image-1', 'local-item-1', undefined, undefined],
+    ['library-slot-2', 'library', 'local-image-2', 'local-item-2', undefined, undefined],
+  ]);
   assert.deepEqual(Object.fromEntries(['stream', 'partial_images', 'response_format', 'base_url_mode'].map(key => [key, payload.parameters[key]])), { stream: false, partial_images: 0, response_format: 'auto', base_url_mode: 'custom' });
 });
 
@@ -1571,6 +1710,26 @@ test('leaving Gallery cancels a late Native restore even after returning to Gall
   lookup.resolve(native); await restoring; await h.flush();
   assert.deepEqual(handoffs, []);
   assert.equal(h.node('InputBar').command, undefined);
+});
+
+test('a locally recovered off-page version refreshes in place and never replaces a newer selection', async t => {
+  const root = historicalJob({id:'root'});
+  const pending = historicalJob({id:'retained',status:'failed',result_path:null,
+    metadata:{local_result_recovery:{state:'pending',can_recover:true}}});
+  const done = {...pending,metadata:{},status:'succeeded',result_path:'generation-results/retained/file.png'};
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({jobs:[root],total:1}),
+    generationJob: async id => id === root.id ? root : pending,
+  });
+  await h.flush();
+  h.node('TaskGrid').onOpen(root); await h.flush();
+  h.node('DetailModal').onVersion(pending.id); await h.flush();
+  const apply = h.node('DetailModal').onChange;
+  apply(done); await h.flush();
+  assert.deepEqual(h.node('DetailModal').job,done);
+  h.node('DetailModal').onVersion(root.id); await h.flush();
+  apply(done); await h.flush();
+  assert.equal(h.node('DetailModal').job.id, root.id);
 });
 
 test('selected running versions outside the page refresh until terminal without overwriting another selection', async t => {

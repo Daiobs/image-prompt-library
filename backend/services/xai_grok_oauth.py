@@ -15,7 +15,7 @@ import httpx
 from PIL import Image, UnidentifiedImageError
 
 from backend.config import APP_VERSION, resolve_config_path, resolve_grok_auth_path, validate_app_owned_paths
-from backend.services.agent_diagnostics import oauth_image_failure
+from backend.services.agent_diagnostics import HTTP_TIMEOUT_STATUSES, oauth_image_failure
 from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, frozen_reference_matches, resolve_generation_input_image_path
 from backend.services.image_store import MAX_IMAGE_PIXELS
 from backend.services.openai_codex_native import CodexNativeTemporaryError, normalize_title_suggestion, parse_retry_after_seconds
@@ -691,7 +691,7 @@ class XaiGrokOAuthProvider:
             )
         if response.status_code in {401, 403}:
             raise GrokOAuthError("Grok image access is unavailable for this account. Reconnect or check the account plan.")
-        if response.status_code in {408, 504} or (response.status_code < 400 and response.status_code != 200):
+        if response.status_code in HTTP_TIMEOUT_STATUSES or (response.status_code < 400 and response.status_code != 200):
             category = "read_timeout" if response.status_code >= 400 else "missing_image"
             raise GrokOAuthTemporaryError("Grok image generation is temporarily unavailable",
                 image_diagnostics={"category": category, "http_status": response.status_code})

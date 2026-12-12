@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
-
-from PIL import Image
 
 from backend.repositories import new_id
 from backend.schemas import (
@@ -15,13 +14,16 @@ from backend.schemas import (
     RepositoryIngestRequest,
     RepositoryIngestResult,
 )
-from backend.services.import_drafts import ImportDraftRepository, MAX_IMPORT_IMAGE_BYTES, resolve_import_staging_path
+from backend.services.import_drafts import (
+    IMPORT_STAGING_ROOT, MAX_IMPORT_IMAGE_BYTES, ImportDraftConflict, ImportDraftRepository,
+    inspect_import_image, resolve_import_staging_path,
+)
 from backend.services.image_store import _atomic_write_bytes
 
 HEADING_RE = re.compile(r"^(?P<marks>#{1,6})\s+(?P<title>.+?)\s*$", re.MULTILINE)
 IMAGE_RE = re.compile(r"!\[[^\]]*\]\((?P<path>[^)\s]+)(?:\s+\"[^\"]*\")?\)")
 FENCE_RE = re.compile(r"```(?:text|prompt|markdown)?\s*\n(?P<text>.*?)\n```", re.DOTALL | re.IGNORECASE)
-BACKTICK_IMAGE_RE = re.compile(r"`(?P<path>[^`]+\.(?:png|jpe?g|webp|gif))`", re.IGNORECASE)
+BACKTICK_IMAGE_RE = re.compile(r"`(?P<path>[^`]+\.(?:png|jpe?g|jfif|webp|gif))`", re.IGNORECASE)
 
 
 def _clean_text(value: object) -> str | None:
@@ -80,7 +82,7 @@ def _image_paths(body: str) -> list[str]:
     return list(dict.fromkeys(value for value in values if value))
 
 
-def _stage_image(library_path: Path, source_root: Path, image_value: str, batch_id: str, warnings: list[str]) -> ImportDraftMedia | None:
+def _stage_image(temporary: Path, source_root: Path, image_value: str, batch_id: str, warnings: list[str]) -> ImportDraftMedia | None:
     source_path = (source_root / image_value).resolve()
     try:
         source_path.relative_to(source_root)
@@ -93,22 +95,15 @@ def _stage_image(library_path: Path, source_root: Path, image_value: str, batch_
     with source_path.open("rb") as source:
         data = source.read(MAX_IMPORT_IMAGE_BYTES + 1)
     if len(data) > MAX_IMPORT_IMAGE_BYTES:
-        warnings.append("Repository image exceeds the 30 MB file limit")
-        return None
+        raise ImportDraftConflict("Repository image exceeds the 30 MB file limit")
+    extension, width, height = inspect_import_image(data)
     sha = hashlib.sha256(data).hexdigest()
-    staged_rel = Path("import-staging") / batch_id / f"{source_path.stem}-{sha[:12]}{source_path.suffix.lower()}"
-    staged_abs = resolve_import_staging_path(library_path, staged_rel.as_posix(), require_file=False)
+    # Keep the source name only in metadata. Archive members need portable
+    # names even when a repository uses unusual suffixes or a reserved stem.
+    staged_rel = Path(IMPORT_STAGING_ROOT) / batch_id / f"{sha}{extension}"
+    staged_abs = resolve_import_staging_path(temporary, staged_rel.as_posix(), require_file=False)
     staged_abs.parent.mkdir(parents=True, exist_ok=True)
-    staged_abs = resolve_import_staging_path(library_path, staged_rel.as_posix(), require_file=False)
-    _atomic_write_bytes(staged_abs, data)
-    width = None
-    height = None
-    try:
-        from io import BytesIO
-        with Image.open(BytesIO(data)) as image:
-            width, height = image.size
-    except Exception:
-        warnings.append(f"Could not read image dimensions: {image_value}")
+    _atomic_write_bytes(resolve_import_staging_path(temporary, staged_rel.as_posix(), require_file=False), data)
     return ImportDraftMedia(
         original_path=image_value,
         staged_path=staged_rel.as_posix(),
@@ -127,8 +122,28 @@ def ingest_repository_to_drafts(request: RepositoryIngestRequest, library_path: 
     library = Path(library_path)
     repo = ImportDraftRepository(library)
     batch_id = new_id("rimp")
-    drafts = []
-    log: list[str] = []
+    # A later section may contain an invalid image. Prepare the entire batch
+    # privately so a rejected import leaves no earlier drafts or staged files.
+    with tempfile.TemporaryDirectory(dir=library, prefix=".repository-") as folder:
+        temporary = Path(folder)
+        pending = _prepare_drafts(request, source_root, temporary, batch_id)
+        first = next((image.staged_path for draft in pending for image in draft.media if image.staged_path), None)
+        if first:
+            source = resolve_import_staging_path(temporary, first)
+            target = resolve_import_staging_path(library, first, require_file=False)
+            target.parent.parent.mkdir(exist_ok=True)
+            target = resolve_import_staging_path(library, first, require_file=False)
+            if target.parent.exists():
+                raise ImportDraftConflict("Repository import batch already exists")
+            source.parent.rename(target.parent)
+    drafts = [repo.create_draft(payload) for payload in pending]
+    log = "" if drafts else "No markdown prompt sections found"
+    return RepositoryIngestResult(id=batch_id, draft_count=len(drafts), status="completed", drafts=drafts, log=log)
+
+
+def _prepare_drafts(request: RepositoryIngestRequest, source_root: Path, temporary: Path,
+                    batch_id: str) -> list[ImportDraftCreate]:
+    pending = []
     source_name = _repo_name(source_root, request.repo_url)
 
     for markdown_path in sorted(source_root.rglob("*.md")):
@@ -149,12 +164,12 @@ def ingest_repository_to_drafts(request: RepositoryIngestRequest, library_path: 
             media = [
                 media_item
                 for image_value in _image_paths(body)
-                if (media_item := _stage_image(library, source_root, image_value, batch_id, warnings)) is not None
+                if (media_item := _stage_image(temporary, source_root, image_value, batch_id, warnings)) is not None
             ]
             language = _language_for_prompt(prompt_text)
             title = str(section["title"])
             section_counts[title] = section_counts.get(title, 0) + 1
-            draft = repo.create_draft(ImportDraftCreate(
+            pending.append(ImportDraftCreate(
                 source_type="repository",
                 source_name=source_name,
                 source_url=_source_url(request.repo_url, request.source_ref, relative),
@@ -179,7 +194,4 @@ def ingest_repository_to_drafts(request: RepositoryIngestRequest, library_path: 
                 warnings=warnings,
                 confidence=0.85 if media else 0.65,
             ))
-            drafts.append(draft)
-    if not drafts:
-        log.append("No markdown prompt sections found")
-    return RepositoryIngestResult(id=batch_id, draft_count=len(drafts), status="completed", drafts=drafts, log="\n".join(log))
+    return pending

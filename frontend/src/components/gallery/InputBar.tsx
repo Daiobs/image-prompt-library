@@ -25,12 +25,13 @@ interface Props {draftRevision?:{current:number};command?:GalleryCommand;imageSe
 export function imageDataUrl(blob: Blob): Promise<string> {return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result));reader.onerror=()=>reject(new Error('图片读取失败'));reader.readAsDataURL(blob);});}
 async function verifiedInput(input:RecipeInput) {
   let data=input.dataUrl;
-  if(!data){let url=input.resultPath?mediaUrl(input.resultPath):'';if(!url&&input.sourceItemId&&input.imageId){const image=(await api.item(input.sourceItemId)).images.find(candidate=>candidate.id===input.imageId);if(image)url=mediaUrl(image.original_path);}if(!url)throw new Error('参考图缺失');const result=await fetch(url);if(!result.ok)throw new Error('参考图无法读取');data=await imageDataUrl(await result.blob());}
+  if(!data){let url=input.resultPath?mediaUrl(input.resultPath):'';if(!url&&input.sourceItemId&&input.imageId){const image=(await api.item(input.sourceItemId)).images.find(candidate=>candidate.id===input.imageId);if(image)url=mediaUrl(image.original_path);}if(!url)throw new Error('参考图缺失');const result=await fetch(url,{cache:'no-store'});if(!result.ok)throw new Error('参考图无法读取');data=await imageDataUrl(await result.blob());}
   const image=new Image();image.src=data;await image.decode();return data;
 }
 export default function InputBar({draftRevision,command,imageSettingsCommand,preferences,t,active,onCreated,onOpenSettings,configurationRevision,promptVariablesEnabled=false,promptLanguage,preferredProvider,onOpenAgent,onImageSettingsChange,onSendToAgent}:Props) {
   const [draft,setDraft]=useState<GalleryDraft>(emptyGalleryDraft),[providers,setProviders]=useState<GenerationProviderStatus[]>([]),[profiles,setProfiles]=useState<OpenAICompatibleProfile[]>([]);
   const [pendingReceipt,setPendingReceipt]=useState<PendingSubmission | undefined>(()=>api.pendingGeneration('gallery'));
+  const [draftId,setDraftId]=useState<string|undefined>(()=>globalThis.crypto?.randomUUID?.());
   const [loading,setLoading]=useState(true),[refreshing,setRefreshing]=useState(false),[reading,setReading]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[uncertain,setUncertain]=useState(!!pendingReceipt),[count,setCount]=useState<GenerationSetCount>(pendingReceipt?.setCount??1);
   const [referenceSize,setReferenceSize]=useState<{width:number;height:number}>();
   const [referenceStatus,setReferenceStatus]=useState<'loading'|'ready'|'error'>('loading');
@@ -81,6 +82,11 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
         }catch{if(alive&&editRevision.current===0)setError('无法恢复本地草稿；已保存的任务不受影响');}
       }
       if(!alive)return;initialized.current=true;if(editRevision.current!==0)return;
+      if(restored?.draftId){
+        setDraftId(restored.draftId);
+        const pending=api.pendingGeneration('gallery',restored.draftId);
+        if(pending){setPendingReceipt(pending);setUncertain(true);setCount(pending.setCount??1);}
+      }
       if(restored?.inputs.some(input=>input.missing))setError('部分参考图无法恢复，请重新添加或明确移除缺失图片后再生成');
       const selected=store.profiles.find(p=>p.id===lastGenerationProfile(localStorage))||store.profiles.find(p=>p.id===store.default_profile_id);
       const preferred=available.find(p=>p.provider===preferredProvider&&p.can_generate);
@@ -106,7 +112,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
     window.addEventListener('ipl:model-catalog-changed',changed);
     return()=>{alive=false;window.removeEventListener('ipl:model-catalog-changed',changed);};
   },[configurationRevision]);
-  useEffect(()=>{if(loading||!initialized.current)return;const timer=setTimeout(()=>{persistSequence.current=persistSequence.current.then(()=>saveGalleryDraft(preferences.persistInputOnRestart?draft:undefined)).catch(()=>setError('草稿未能写入浏览器存储；请保持此页打开'));},300);return()=>clearTimeout(timer);},[draft,preferences.persistInputOnRestart,loading]);
+  useEffect(()=>{if(loading||!initialized.current)return;const timer=setTimeout(()=>{persistSequence.current=persistSequence.current.then(()=>saveGalleryDraft(preferences.persistInputOnRestart?{...draft,draftId}:undefined)).catch(()=>setError('草稿未能写入浏览器存储；请保持此页打开'));},300);return()=>clearTimeout(timer);},[draft,draftId,preferences.persistInputOnRestart,loading]);
   useEffect(()=>{if(!loading&&draft.provider==='openai_compatible'&&draft.profileId)writeGenerationPreference(localStorage,draft.profileId,draft.recipe);},[draft.profileId,draft.recipe,loading]);
   useEffect(()=>{
     // Only an explicit default-model save changes the active model. Ordinary
@@ -128,12 +134,27 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
     void (async()=>{
       let job=command.job;
       const selected=command.item?libraryRecipeImage(command.item,command.imageId):undefined;
-      if(!job&&selected?.generation_provider){try{job=await api.generationJobForImage(selected.id);}catch{if(current()){setDraft({...emptyGalleryDraft(),prompt:command.item?.prompts.find(p=>p.is_original)?.text||command.item?.prompts[0]?.text||'',sourceItemId:command.item?.id,inputs:[{id:'missing-recipe',name:'原始参考图不可用',source:'uploaded',previewUrl:'',missing:true}]});throw new Error('历史生成配方缺失；请明确补齐参考图和参数');}return;}}
+      if(!job&&selected?.generation_provider){
+        try{job=await api.generationJobForImage(selected.id);}
+        catch(reason){
+          if(!current())return;
+          // Saved references can carry their provider's provenance without
+          // being accepted results. Only an authoritative 404 permits a pick.
+          if(selected.role!=='reference_image'||(reason as {status?:number})?.status!==404){
+            setDraft({...emptyGalleryDraft(),prompt:command.item?.prompts.find(p=>p.is_original)?.text||command.item?.prompts[0]?.text||'',sourceItemId:command.item?.id,inputs:[{id:'missing-recipe',name:'原始参考图不可用',source:'uploaded',previewUrl:'',missing:true}]});
+            throw new Error('历史生成配方缺失；请明确补齐参考图和参数');
+          }
+        }
+      }
       if(!current())return;
       if(job&&['agent_native','agent_native_batch'].includes(job.provider)){if(onSendToAgent){onSendToAgent(job,command.editResult?'reference':'conversation');return;}const agent=agentJobSource(job);if(agent&&onOpenAgent){onOpenAgent(agent.conversationId);return;}throw new Error('此结果由 Agent Responses 生成，请在 Agent 会话中继续创作，或明确选择图片 API 开始新任务。');}
       if(job){let inputs=recipeInputs(job,mediaUrl);if(command.editResult){if(!job.result_path)throw new Error('结果图片不可用');inputs=[{id:`result-${job.id}`,name:job.id,source:'generated_result',editParentId:job.id,resultPath:job.result_path,previewUrl:mediaUrl(job.result_path)}];}
-        const frozen=await restoreRecipeInputs(inputs,verifiedInput);if(current())setDraft(draftFromJob(job,frozen));
-      }else if(command.item){const item=command.item;const inputs=selected?[{id:`library-${selected.id}`,name:item.title,source:'library' as const,previewUrl:mediaUrl(selected.original_path),imageId:selected.id,sourceItemId:item.id}]:[];if(current())setDraft(previous=>({...previous,prompt:item.prompts.find(p=>p.is_original)?.text||item.prompts.find(p=>p.is_primary)?.text||item.prompts[0]?.text||'',sourceItemId:item.id,promptLanguage:item.prompts.find(p=>p.is_original)?.language,templateValues:undefined,inputs}));}
+        const frozen=await restoreRecipeInputs(inputs,verifiedInput);
+        if(current()){
+          setDraft(draftFromJob(job,frozen));
+          if(frozen.some(input=>input.missing))setError('参考图缺失或与原记录不符，请重新添加或明确移除后再生成');
+        }
+      }else if(command.item){const item=command.item;const inputs=selected?[{id:`library-${selected.id}`,name:item.title,source:'library' as const,previewUrl:mediaUrl(selected.original_path),imageId:selected.id,sourceItemId:item.id,role:selected.role}]:[];if(current())setDraft(previous=>({...previous,prompt:item.prompts.find(p=>p.is_original)?.text||item.prompts.find(p=>p.is_primary)?.text||item.prompts[0]?.text||'',sourceItemId:item.id,promptLanguage:item.prompts.find(p=>p.is_original)?.language,templateValues:undefined,inputs}));}
       if(current())textRef.current?.focus();
     })().catch(e=>current()&&setError(String(e))).finally(()=>current()&&setReading(false));
     return()=>{if(sequence===readSequence.current){readSequence.current++;setReading(false);}};
@@ -159,7 +180,8 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
     if(submitLock.current||busy||reading||loading||refreshing||uncertain||!ready)return;submitLock.current=true;const submittedRevision=editRevision.current;setBusy(true);setError('');let posted=false;
     try{if(presetChanged)throw new Error('服务适配已改变，请重新选择该连接；原草稿保留。');if(draft.provider==='openai_compatible'&&(draft.recipe.protocol||'openai_compatible')!==protocol)throw new Error('连接协议已改变；请重新选择该连接以使用对应参数。原草稿保留。');let dimensions: {width:number;height:number}|undefined;if(draft.provider==='openai_compatible'&&!museApi&&draft.recipe.size_mode==='auto4k'&&draft.inputs[0]){const data=await verifiedInput(draft.inputs[0]);const image=new Image();image.src=data;await image.decode();dimensions={width:image.naturalWidth,height:image.naturalHeight};}
       const payload=galleryPayload({...draft,recipe:{...draft.recipe,...(museApi?{service_preset:'muse' as const}:{})},promptLanguage:draft.promptLanguage||promptLanguage},limit,dimensions,promptVariablesEnabled);posted=true;
-      const created=count===1?[await api.createGenerationJob(payload,'gallery')]:(await api.createGenerationSet({job:payload,count},'gallery')).jobs;
+      const persistedId=preferences.persistInputOnRestart?draftId:undefined;
+      const created=count===1?[await api.createGenerationJob(payload,'gallery',persistedId)]:(await api.createGenerationSet({job:payload,count},'gallery',persistedId)).jobs;
       onCreated(created);
       // A newer edit or accepted restore (even while its images are loading)
       // owns the composer. This receipt only clears the draft it submitted.

@@ -1,10 +1,11 @@
 import type { GenerationJobCreate, GenerationJobRecord, ItemDetail } from '../types';
 import { clearCompatibleTransportOverrides, compatibleParameters, resolveAuto4k, restoreCompatibleRecipe, type CompatibleRecipe } from './compatibleRecipe';
 import { recipeProfileId } from './compatibleProfiles';
-import type { RecipeInput } from './recipeInputs';
+import { recipeInputPayload, type RecipeInput } from './recipeInputs';
 import { extractPromptTemplateVariableRecords, resolvePromptTemplate } from './promptTemplateVariables';
 
 export interface GalleryDraft {
+  draftId?: string;
   prompt: string; provider: string; profileId: string; recipe: CompatibleRecipe;
   inputs: RecipeInput[]; sourceItemId?: string; aspectRatio: string; aspectInjection?: boolean; resolution: string; promptLanguage?: string; templateValues?: Record<string,string>;
 }
@@ -37,7 +38,7 @@ export function galleryPayload(draft: GalleryDraft, maxInputs: number, reference
     mode:draft.inputs.length?'image_edit':'text_to_image',prompt_text:draft.prompt,prompt_language:draft.promptLanguage,edited_prompt_text:resolved===draft.prompt?undefined:resolved,reference_image_ids:[],
     parameters:{
       ...(draft.provider === 'openai_compatible' ? {...compatibleParameters(recipe),compatible_profile_id:draft.profileId,...(recipe.size_mode&&recipe.service_preset!=='muse' ? {size_mode:recipe.size_mode}: {}),...(draft.aspectRatio!=='auto'&&recipe.service_preset!=='muse'?{requested_aspect_ratio:draft.aspectRatio,aspect_ratio_prompt_injection:draft.aspectInjection??(recipe.size==='auto'&&recipe.size_mode!=='auto4k')}:{})} : {quality:recipe.quality,requested_aspect_ratio:draft.aspectRatio,aspect_ratio_prompt_injection:draft.aspectInjection??(draft.provider==='openai_codex_oauth_native'&&draft.aspectRatio!=='auto'),...(draft.provider==='xai_grok_oauth'?{resolution:draft.resolution}:{})}),
-      input_images:draft.inputs.map(input=>({id:input.id,...(input.editParentId?{edit_parent_id:input.editParentId}:{}),name:input.name,source:input.source,data_url:input.dataUrl,result_path:input.resultPath,image_id:input.imageId,source_item_id:input.sourceItemId,role:input.role})),
+      input_images:draft.inputs.map(recipeInputPayload),
       ...(variables.length?{prompt_template:draft.prompt,prompt_template_values:Object.fromEntries(variables.map(variable=>[variable.key,draft.templateValues?.[variable.key]||''])),prompt_template_resolved_text:resolved}:{}),
     },
   };

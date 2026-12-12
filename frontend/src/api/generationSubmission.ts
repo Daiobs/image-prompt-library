@@ -1,10 +1,11 @@
 import type { GenerationSetCount } from '../types';
 
-// localStorage coordinates identical requests across tabs. A tab-local pointer
-// also survives refresh when draft hydration changes the serialized recipe.
-// Neither journal contains prompts, pixels, file paths or credentials.
+// localStorage coordinates identical requests and the current saved draft
+// across tabs. A session pointer stays valid even if another tab checks it.
+// No journal contains prompts, pixels, file paths or credentials.
 const prefix = 'ipl.generation.pending.v1.';
 const composerPrefix = 'ipl.generation.composer.v1.';
+const draftPrefix = 'ipl.generation.draft.v1.';
 const inflight = new Map<string, Promise<unknown>>();
 const memory = new Map<string, string>();
 
@@ -18,26 +19,39 @@ function remember(key: string, id: string) {
 }
 
 export type GenerationComposer = 'gallery' | 'panel';
-type GenerationTarget = { composer: GenerationComposer | undefined; setCount?: GenerationSetCount };
+type GenerationTarget = { composer: GenerationComposer | undefined; setCount?: GenerationSetCount; draftId?: string };
 type AcceptanceTarget = { jobId: string; itemId?: string };
 export type PendingSubmission = { key: string; id: string; acceptance?: AcceptanceTarget } & Partial<GenerationTarget>;
 
-export function pendingGeneration(composer: GenerationComposer): PendingSubmission | undefined {
+function parseGeneration(raw: string | null, composer: GenerationComposer): PendingSubmission | undefined {
+  if (!raw) return;
+  const action: PendingSubmission = JSON.parse(raw);
+  if (action.composer !== composer || action.acceptance !== undefined || !action.key.startsWith(prefix)
+    || !/^[0-9a-f]{64}$/.test(action.key.slice(prefix.length))
+    || !/^[a-zA-Z0-9_-]{1,100}$/.test(action.id)
+    || (action.draftId !== undefined && !/^[a-f0-9-]{36}$/.test(action.draftId))
+    || (action.setCount !== undefined && ![1, 3, 5, 10].includes(action.setCount))) return;
+  return action;
+}
+
+function savedGeneration(composer: GenerationComposer, draftId?: string) {
+  if (!draftId || typeof window === 'undefined') return;
+  const raw = window.localStorage.getItem(draftPrefix + draftId);
+  if (!raw) return;
+  const action = parseGeneration(raw, composer);
+  if (!action || action.draftId !== draftId) throw new Error('Invalid draft receipt');
+  return action;
+}
+
+export function pendingGeneration(composer: GenerationComposer, draftId?: string): PendingSubmission | undefined {
   if (typeof window === 'undefined') return;
   try {
-    const raw = window.sessionStorage.getItem(composerPrefix + composer);
-    if (!raw) return;
-    const action: PendingSubmission = JSON.parse(raw);
-    if (action.composer !== composer || action.acceptance !== undefined || !action.key.startsWith(prefix)
-      || !/^[0-9a-f]{64}$/.test(action.key.slice(prefix.length))
-      || !/^[a-zA-Z0-9_-]{1,100}$/.test(action.id)
-      || (action.setCount !== undefined && ![1, 3, 5, 10].includes(action.setCount))) return;
-    // Another tab can acknowledge or replace the shared ID before this tab refreshes.
-    return action;
+    return parseGeneration(window.sessionStorage.getItem(composerPrefix + composer), composer)
+      ?? savedGeneration(composer, draftId);
   } catch { /* A disabled storage area must not prevent the composer from opening. */ }
 }
 
-export function releasePending({key, id, composer}: PendingSubmission) {
+export function releasePending({key, id, composer, draftId}: PendingSubmission) {
   if (!key.startsWith(prefix)) return;
   if (pending(key) === id) {
     if (typeof window === 'undefined') memory.delete(key);
@@ -46,6 +60,7 @@ export function releasePending({key, id, composer}: PendingSubmission) {
   if (composer && typeof window !== 'undefined') {
     const current = pendingGeneration(composer);
     if (current?.key === key && current.id === id) window.sessionStorage.removeItem(composerPrefix + composer);
+    if (draftId && savedGeneration(composer, draftId)?.id === id) window.localStorage.removeItem(draftPrefix + draftId);
   }
 }
 
@@ -92,19 +107,24 @@ export async function readSubmission<T>(action: PendingSubmission): Promise<T> {
 async function send<T>(key: string, url: string, body: string | undefined, errorText: (r:Response)=>Promise<string>, destination?: GenerationTarget | AcceptanceTarget): Promise<T> {
   const target = destination && 'composer' in destination ? destination : undefined;
   const acceptance = destination && 'jobId' in destination ? destination : undefined;
-  const outstanding = target?.composer && pendingGeneration(target.composer);
-  if (outstanding && outstanding.key !== key) {
-    throw Object.assign(new Error('上次提交的结果尚未确认，请先检查原回执。'), {pendingSubmission: outstanding});
-  }
   const storageUnavailable = () => Object.assign(
     new Error('无法保存本次提交标识，请允许浏览器存储并确认空间充足。'), {rejectedSubmission:true},
   );
-  let previous;
-  try { previous = outstanding?.id ?? pending(key); }
+  let outstanding, previous;
+  try {
+    if (target?.composer && typeof window !== 'undefined') {
+      outstanding = parseGeneration(window.sessionStorage.getItem(composerPrefix + target.composer), target.composer)
+        ?? savedGeneration(target.composer, target.draftId);
+    }
+    previous = outstanding?.id ?? pending(key);
+  }
   catch { throw storageUnavailable(); }
+  if (outstanding && outstanding.key !== key) {
+    throw Object.assign(new Error('上次提交的结果尚未确认，请先检查原回执。'), {pendingSubmission: outstanding});
+  }
   const action = outstanding ?? {key, id: previous || crypto.randomUUID(), ...target, acceptance};
   const uncertain = () => Object.assign(new Error('提交结果暂未确认，请先检查原回执。'), {pendingSubmission: action});
-  if (target?.composer && !outstanding && typeof window !== 'undefined') {
+  if (target?.composer && typeof window !== 'undefined') {
     try {
       window.sessionStorage.setItem(composerPrefix + target.composer, JSON.stringify(action));
     } catch {
@@ -120,12 +140,15 @@ async function send<T>(key: string, url: string, body: string | undefined, error
       if (!acceptance || (error as {status?:number}).status !== 404) throw uncertain();
     }
   }
-  try { remember(key, action.id); }
-  catch {
-    if (target?.composer && typeof window !== 'undefined') {
-      try { window.sessionStorage.removeItem(composerPrefix + target.composer); }
-      catch { /* Storage is unavailable. No request was sent. */ }
+  try {
+    remember(key, action.id);
+    if (action.draftId && typeof window !== 'undefined') {
+      window.localStorage.setItem(draftPrefix + action.draftId, JSON.stringify(action));
     }
+  }
+  catch {
+    try { releasePending(action); }
+    catch { /* Storage is unavailable. No request was sent. */ }
     throw storageUnavailable();
   }
   let failure: string | undefined;
@@ -158,9 +181,12 @@ export async function submitGenerationAction<T>(url: string, payload: unknown, e
   if (!globalThis.crypto?.subtle || !globalThis.crypto.randomUUID) {
     throw Object.assign(new Error('请使用 localhost 或 HTTPS 打开应用以安全记录提交。'), {rejectedSubmission:true});
   }
-  // Keep image/array order, tolerate reordered object fields after draft restore.
-  const body = JSON.stringify(payload, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
-    ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value);
+  const generation = target && 'composer' in target ? target : undefined;
+  // Preserve array order, tolerate reordered properties after draft restore.
+  const body = JSON.stringify(payload, (_field, value) => {
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value;
+  });
   const bytes = new TextEncoder().encode(url + '\n' + (body ?? ''));
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
   const key = prefix + Array.from(digest, b=>b.toString(16).padStart(2,'0')).join('');
@@ -168,10 +194,11 @@ export async function submitGenerationAction<T>(url: string, payload: unknown, e
   if (current) return current as Promise<T>;
   const run = () => send<T>(key, url, body, errorText, target);
   const locks = globalThis.navigator?.locks;
-  const action = locks ? locks.request(key, {ifAvailable:true}, lock => {
+  const guarded = (name: string, submit: () => Promise<T>) => locks ? locks.request(name, {ifAvailable:true}, lock => {
     if (!lock) throw Object.assign(new Error('另一页面正在提交相同内容，请查看原任务。'), {rejectedSubmission:true});
-    return run();
-  }) : run();
+    return submit();
+  }) : submit();
+  const action = guarded(key, () => generation?.draftId ? guarded(draftPrefix + generation.draftId, run) : run());
   inflight.set(key, action);
   try { return await action; }
   finally { inflight.delete(key); }
