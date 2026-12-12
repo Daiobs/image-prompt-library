@@ -334,9 +334,9 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
     try:
         measured = timing.ModelTiming(repo, request_id, step)
     except Exception:
-        # No HTTP submission has begun; instrumentation failure is local.
+        # No HTTP submission has begun; retain that fact even without timings.
         repo.update(request_id, outcome='known')
-        raise
+        raise AgentError('local_validation', '请求准备失败，尚未提交。', diagnostics={'category': 'local_validation'}) from None
     config = request["frozen"]
     secret = profile["api_key"]
     foundations = default_skill_sections() if config.get('professionalPromptWorkflows', True) else []
@@ -475,7 +475,7 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
             measured.start_http()
         except Exception:
             repo.update(request_id, outcome='known')
-            raise
+            raise AgentError('local_validation', '请求准备失败，尚未提交。', diagnostics={'category': 'local_validation'}) from None
         with response_stream(client, "POST", profile["base_url"].rstrip("/") + "/responses", is_complete=lambda: completed is not None, text_provider=text_provider_for_profile(profile),
                            headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"}, json=body,
                            extensions={"trace": measured.transport.trace}) as response:

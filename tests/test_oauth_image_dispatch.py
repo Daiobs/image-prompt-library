@@ -75,7 +75,12 @@ def test_oauth_preflight_or_explicit_rejection_allows_manual_retry(oauth_job, st
         worker.reply = httpx.Response(status, json={"error": {"message": "Rejected"}})
     with pytest.raises(error):
         worker.run_job(repo.library_path, jid)
-    assert not repo.get_job(jid).metadata.get("failure", {}).get("outcomeUnknown")
+    metadata = repo.get_job(jid).metadata
+    assert metadata["failure"]["outcomeUnknown"] is False
+    if status is None:
+        assert metadata["error_diagnostics"] == {"category": "local_validation"}
+    else:
+        assert metadata["error_diagnostics"]["http_status"] == status
     assert repo.retry_failed_job(jid).status == "queued"
     assert len(calls) == int(status is not None)
 

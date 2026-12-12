@@ -553,9 +553,10 @@ class XaiGrokOAuthProvider:
         if resolution not in SUPPORTED_RESOLUTIONS:
             resolution = DEFAULT_RESOLUTION
         repo.mark_running(job_id, queued_only=True)
-        result_category = None
+        result_category = "local_validation"
         try:
             input_images = self._input_image_data_urls(job, Path(library_path))
+            result_category = None
             image_bytes = self._generate_image(
                 prompt,
                 aspect_ratio,
@@ -579,7 +580,7 @@ class XaiGrokOAuthProvider:
                 "input_image_count": len(input_images),
             }, job_snapshot=job)
         except GrokOAuthRateLimitError as exc:
-            failed = repo.mark_failed(job_id, str(exc), exc.retry_after_seconds)
+            failed = repo.mark_failed(job_id, str(exc), exc.retry_after_seconds, diagnostics={"http_status": 429})
             repo.record_provider_rate_limit(PROVIDER_ID, exc.retry_after_seconds)
             raise GrokOAuthRateLimitError(
                 failed.error or "Grok image generation is temporarily limited",
@@ -649,7 +650,11 @@ class XaiGrokOAuthProvider:
         resolution: str,
         input_images: list[dict[str, str]],
     ) -> bytes:
-        tokens = self.auth_store.read_tokens(http_client=self.http_client)
+        try:
+            tokens = self.auth_store.read_tokens(http_client=self.http_client)
+        except GrokOAuthError as exc:
+            exc.image_diagnostics = {"category": "local_validation"}
+            raise
         payload = {
             "model": IMAGE_MODEL,
             "prompt": prompt,
@@ -690,15 +695,18 @@ class XaiGrokOAuthProvider:
                 retry_after_seconds=parse_retry_after_seconds(response.headers.get("Retry-After")),
             )
         if response.status_code in {401, 403}:
-            raise GrokOAuthError("Grok image access is unavailable for this account. Reconnect or check the account plan.")
+            raise GrokOAuthError("Grok image access is unavailable for this account. Reconnect or check the account plan.",
+                                 image_diagnostics={"http_status": response.status_code})
         if response.status_code in HTTP_TIMEOUT_STATUSES or (response.status_code < 400 and response.status_code != 200):
             category = "read_timeout" if response.status_code >= 400 else "missing_image"
             raise GrokOAuthTemporaryError("Grok image generation is temporarily unavailable",
                 image_diagnostics={"category": category, "http_status": response.status_code})
         if response.status_code >= 500:
-            raise GrokOAuthTemporaryError("Grok image generation is temporarily unavailable")
+            raise GrokOAuthTemporaryError("Grok image generation is temporarily unavailable",
+                                          image_diagnostics={"http_status": response.status_code})
         if response.status_code != 200:
-            raise GrokOAuthRequestError(f"Grok image generation returned status {response.status_code}")
+            raise GrokOAuthRequestError(f"Grok image generation returned status {response.status_code}",
+                                        image_diagnostics={"http_status": response.status_code})
         try:
             payload = _response_json(response, "Grok image generation")
         except GrokOAuthError as exc:

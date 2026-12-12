@@ -150,6 +150,21 @@ test('detail keeps unknown values unknown, reports copy failure and does not off
   assert.equal(h.find('button', props => props['aria-label'] === '已复制提示词'), undefined);
 });
 
+test('a missing paid receipt takes precedence over historical error text and never replays a job', async t => {
+  const message = '任务缺少最终回执，请核对供应商记录。';
+  const old = {...job, status: 'failed', result_path: null, error: 'Retry to run it again.',
+    metadata: {failure: {outcomeUnknown: true, message}}};
+  const h = harness(t, old);
+  assert.equal(h.find('span', p => p.className === 'pg-detail-status failed').children, '结果待核对');
+  assert.equal(h.find('p', p => p.role === 'alert').children, message);
+  assert.ok(h.find('p', p => p.children === 'generationVerifyReceipt'));
+  assert.equal(h.find('p', p => p.children === old.error), undefined);
+  h.find('button', p => p.children?.includes?.('恢复配方')).onClick();
+  await h.flush();
+  assert.deepEqual(h.events.reused, [[old]]);
+  assert.deepEqual(h.events.writes, []);
+});
+
 for (const existing of [false, true]) test(`detail saves ${existing ? 'into an existing reference' : 'a new reference with optional title left blank'} through existing endpoints`, async t => {
   const h = harness(t, job);
   h.find('button', props => props.children === '保存到 Library').onClick(); await h.flush();

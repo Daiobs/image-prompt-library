@@ -252,6 +252,15 @@ def legacy_interruption(provider, metadata, *, started_at, error):
     return None
 
 
+def image_dispatch_possible(metadata, started_at):
+    execution = metadata.get('execution')
+    execution = execution if isinstance(execution, dict) else {}
+    timings = execution.get('timings')
+    return (started_at is not None or execution.get('phase') in {'generating', 'processing_results'}
+            or (isinstance(timings, dict) and timings.get('providerMs') is not None)
+            or bool(metadata.get('request_diagnostics') or metadata.get('recipeDispatch')))
+
+
 def image_outcome_unknown(provider, metadata, *, started_at=None, error=None):
     """Use the same paid replay boundary for Agent, Gallery and restored jobs."""
     if metadata.get('restored_outcome_unknown') or legacy_interruption(
@@ -267,8 +276,12 @@ def image_outcome_unknown(provider, metadata, *, started_at=None, error=None):
         return True
     diagnostics = metadata.get('error_diagnostics')
     if diagnostics is None and not link and not native:
-        # Historical non-Agent jobs predate structured receipts.
-        return False
+        # Old Gallery jobs sometimes retained only free-form text. A worker
+        # claim is not proof of a POST, but without a refusal or preflight
+        # receipt we cannot safely repeat one. A queue-only failure never ran.
+        if provider == 'manual_upload' or metadata.get('_generation_preflight_failed') is True:
+            return False
+        return image_dispatch_possible(metadata, started_at)
     diagnostics = safe_diagnostics(diagnostics)
     failure = classify_failure(diagnostics)
     if failure['outcomeUnknown']:
@@ -301,6 +314,8 @@ def image_job_outcome_unknown(status, provider, metadata, *, started_at=None, er
 def oauth_image_failure(exc, result_category=None):
     """Keep explicit rejections and OAuth preflight errors separate from an unconfirmed image POST."""
     import httpx
+    if result_category == 'local_validation':
+        return {'category': result_category}
     if result_category:
         return {'category': result_category, 'http_status': 200}
     if isinstance(exc, httpx.HTTPError):

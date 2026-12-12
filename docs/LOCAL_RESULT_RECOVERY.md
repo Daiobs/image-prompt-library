@@ -19,6 +19,21 @@ registration, and a registered successful image remain distinct. Stream previews
 and images accompanying failed or incomplete Native responses are not evidence of
 a successful final result. Unknown requests are not automatically replayed.
 
+## Checking an older request with no final receipt
+
+Gallery can show **结果待核对** for an old failed job that started but has no
+reliable refusal, preflight failure or final receipt. Native Agent checks the
+authorized request and the last model step. A previous step's completion,
+token counts, upload timing or an old error suggesting a retry cannot confirm
+the final outcome. Ordinary retry is blocked while the outcome is unknown.
+
+Check the provider history using the original time, connection, model and
+provider request ID if available. Some diagnostics contain only a hash of that
+ID. The local task ID identifies the entry in this application. Restoring a recipe only populates a draft. Sending it again creates
+a separate request that may be billed. No synthetic receipts are written back
+to historical records. Only a retained, verified local result can be registered
+without another generation.
+
 ## Recovery evidence and its limits
 
 Recovery evidence lives in the existing `generation-results/<job-id>/` directory.
