@@ -601,14 +601,14 @@ class AgentRepository:
                         raise KeyError(ref["jobId"])
                     path, _ = resolve_generation_input_image_path(self.library, job.result_path)
                     expected_digest = job.result_sha256
-                data = path.read_bytes()
+                with path.open("rb") as source:
+                    data = source.read(MAX_REFERENCE_BYTES + 1)
             except (KeyError, ValueError, OSError):
                 raise AgentError("reference_missing", "参考图片已删除或尚未生成。", 400) from None
             if len(data) > MAX_REFERENCE_BYTES:
                 raise AgentError("image_file_too_large", "参考图片超过 30 MiB 上限；原文件未修改。", 413)
-            digest = hashlib.sha256(data).hexdigest()
-            if expected_digest and expected_digest.lower() != digest:
-                raise AgentError("frozen_reference_invalid", "参考图片与原始记录不符，无法冻结。", 400)
+            # Report byte, pixel and format limits first. A valid but replaced
+            # file must still match the original digest before any write.
             try:
                 fmt, width, height = _validate_storeable_image_bytes(data, allowed_formats={"PNG", "JPEG", "WEBP"})
                 suffix = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}[fmt]
@@ -616,6 +616,9 @@ class AgentRepository:
                 raise AgentError(exc.code, str(exc), exc.status) from None
             except (ValueError, KeyError, OSError):
                 raise AgentError("invalid_reference", "参考图片不是有效的 PNG、JPEG 或 WebP。", 400) from None
+            digest = hashlib.sha256(data).hexdigest()
+            if expected_digest and expected_digest.lower() != digest:
+                raise AgentError("frozen_reference_invalid", "参考图片与原始记录不符，无法冻结。", 400)
             source_digest = hashlib.sha256(source_key.encode("utf-8")).hexdigest()
             asset_id = "agentimg_frozen_" + source_digest
             relative = f"generation-references/agent/frozen/{source_digest}.{suffix}"

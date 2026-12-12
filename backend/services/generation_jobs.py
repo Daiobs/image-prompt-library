@@ -417,6 +417,15 @@ def _sanitize_compatible_enqueue_parameters(parameters: dict) -> dict:
     for index, raw in enumerate(images):
         spec = dict(raw) if isinstance(raw, dict) else raw
         if isinstance(spec, dict) and spec.get("source") != "library" and isinstance(spec.get("data_url"), str):
+            # Legacy API recipes can carry both the exact inline pixels and a
+            # stale non-Library path. Match recipe display and paid dispatch.
+            # Explicit parent edits and Library identities still require an
+            # unambiguous source. Invalid inline bytes must never use the path.
+            if spec.get("result_path") and not spec.get("image_id") and "edit_parent_id" not in spec:
+                for key in ("result_path", "preview_path", "source_result_path", "source_generation_job_id",
+                            "cloned_from_generation_result", "source_original_path", "source_item_id",
+                            "cloned_from_library", "frozen_sha256"):
+                    spec.pop(key, None)
             staged[index] = spec.pop("data_url")
         copied.append(spec)
     prepared["input_images"] = copied
