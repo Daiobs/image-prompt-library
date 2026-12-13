@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from PIL import Image
 
-from backend.agent_schemas import AgentConfig, AgentRoundCreate
+from backend.agent_schemas import ASTRA_MODEL, TERRA_MODEL, AgentConfig, AgentRoundCreate, reasoning_effort_issue
 from backend.db import connect, init_db
 from backend.schemas import GenerationJobCreate
 from backend.services.generation_jobs import (
@@ -74,7 +74,7 @@ def _request_outcome(request, round_data=None, *, last_completed_step=None):
         if receipt.get('id') != f'model:{step}':
             continue
         usage = receipt.get('usage')
-        if (receipt.get('responseId') or receipt.get('model') or receipt.get('summaries')
+        if (receipt.get('responseId') or receipt.get('model') or receipt.get('summaries') or 'reasoningRemoved' in receipt
                 or (isinstance(usage, dict) and any(v is not None for v in usage.values()))):
             return 'unknown'
     if step == 0 or (last.get('state') == 'interrupted' and last.get('preparationMs') is not None):
@@ -138,7 +138,7 @@ def model_info(frozen, round_data):
                                if (label := safe_model_label(value))][:50]}
 
 
-TOKEN_FIELDS = ("inputTokens", "outputTokens", "totalTokens", "cachedInputTokens", "reasoningTokens")
+TOKEN_FIELDS = ("inputTokens", "outputTokens", "totalTokens", "cachedInputTokens", "reasoningTokens", "cacheWriteTokens")
 
 
 def response_usage(payload):
@@ -149,9 +149,25 @@ def response_usage(payload):
     outputs = usage.get("output_tokens_details")
     values = (usage.get("input_tokens"), usage.get("output_tokens"), usage.get("total_tokens"),
               inputs.get("cached_tokens") if isinstance(inputs, dict) else None,
-              outputs.get("reasoning_tokens") if isinstance(outputs, dict) else None)
+              outputs.get("reasoning_tokens") if isinstance(outputs, dict) else None,
+              inputs.get("cache_write_tokens") if isinstance(inputs, dict) else None)
     return {key: value if type(value) is int and 0 <= value <= 2 ** 53 - 1 else None
             for key, value in zip(TOKEN_FIELDS, values)}
+
+
+def reasoning_counts(payload):
+    """Only count explicit removal receipts. Missing or malformed isn't zero."""
+    changes = payload.get("input_transformations")
+    if not isinstance(changes, list) or len(changes) > 4096:
+        return {}
+    mismatches = 0
+    for item in changes:
+        if (not isinstance(item, dict) or item.get("type") != "reasoning"
+                or item.get("action") != "removed" or not isinstance(item.get("reason"), str)
+                or not item["reason"]):
+            return {}
+        mismatches += item["reason"] == "prefix_mismatch"
+    return {"reasoningRemoved": len(changes), "prefixMismatch": mismatches}
 
 
 def public_reasoning_summaries(payload, secrets=()):
@@ -203,11 +219,14 @@ class AgentRepository:
     def config(self):
         with connect(self.library) as conn:
             row = conn.execute("SELECT * FROM agent_config WHERE singleton=1").fetchone()
-        config = AgentConfig.model_validate(json.loads(row["config"]) if row else {}).model_dump()
+        # Supply a starter model only on first use. Preserve saved blanks and custom models.
+        config = AgentConfig.model_validate(json.loads(row["config"]) if row else {"textModel": TERRA_MODEL}).model_dump()
         profiles = OpenAICompatibleConfig(library_path=self.library).public_profiles()["profiles"]
         issues = []
         if not config["textModel"].strip():
             issues.append({"code": "configuration_incomplete", "field": "textModel", "message": "请选择 Responses 文本模型。"})
+        if problem := reasoning_effort_issue(config["textModel"], config["reasoningEffort"]):
+            issues.append({"code": "invalid_reasoning_effort", "field": "reasoningEffort", "message": problem})
         selected = next((p for p in profiles if p["id"] == config["textProfileId"]), None)
         if config["apiConfigMode"] != "off" and (not selected or not selected["configured"]):
             issues.append({"code": "configuration_incomplete", "field": "textProfileId", "message": "请选择已配置的文本 API 配置。"})
@@ -218,9 +237,13 @@ class AgentRepository:
                 image_issues.append({"code": "configuration_incomplete", "field": "imageProfileId", "message": "请选择已配置的图片 API 配置；仍可发送纯文本消息。"})
             elif not (config["imageModel"].strip() or image["model"].strip()):
                 image_issues.append({"code": "configuration_incomplete", "field": "imageModel", "message": "请选择图片模型，或设置该图片 API 配置的默认模型。"})
+        # A confirmed Hybrid recipe goes straight to the Images queue. Only
+        # the text request consumes reasoning effort, including in old profiles.
+        image_blocked = any(issue['field'] != 'reasoningEffort' or config['apiConfigMode'] != 'hybrid'
+                            for issue in issues)
         return {"revision": row["revision"] if row else 0, "config": config, "profiles": profiles,
                 "ready": not issues, "issues": issues,
-                "imageReady": not issues and not image_issues, "imageIssues": image_issues,
+                "imageReady": not image_blocked and not image_issues, "imageIssues": image_issues,
                 "capabilities": {"modes": ["off", "native", "hybrid"], "maxInputImages": 4,
                                  "maxToolRounds": 50, "maxImageJobs": 20, "webSearch": True,
                                  "masks": config["apiConfigMode"] != "hybrid", "progressTransport": "sse"}}
@@ -232,6 +255,8 @@ class AgentRepository:
             revision = row[0] if row else 0
             if revision != payload.expectedRevision:
                 raise AgentError("revision_conflict", "设置已改变，请重新加载。")
+            if problem := reasoning_effort_issue(payload.config.textModel, payload.config.reasoningEffort):
+                raise AgentError("invalid_reasoning_effort", problem, 400)
             conn.execute("INSERT INTO agent_config VALUES(1,?,?) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,config=excluded.config",
                          (revision + 1, encoded(payload.config.model_dump())))
         return self.config()
@@ -745,6 +770,8 @@ class AgentRepository:
         if document["revision"] != body.configRevision:
             raise AgentError("config_revision_conflict", "设置已改变，请重新加载。")
         config = dict(document["config"])
+        if config["textModel"].strip() in (ASTRA_MODEL, TERRA_MODEL):
+            config["textModel"] = config["textModel"].strip()
         store = OpenAICompatibleConfig(library_path=self.library)
         text_id = body.activeProfileId if config["apiConfigMode"] == "off" else config["textProfileId"]
         if not text_id or not config["textModel"].strip():
@@ -814,6 +841,25 @@ class AgentRepository:
             raise AgentError("profile_changed", "本轮 API 配置已改变，请明确发起新请求。")
         return profile
 
+    def reasoning_sources(self, history, frozen):
+        """Reuse opaque items only with the same frozen text connection and model."""
+        sources = [r['requestId'] for r in history if r.get('requestId') and
+                   any(item.get('type') == 'reasoning' for item in r.get('responseOutput') or [])]
+        profile = frozen.get('textProfileId')
+        digest = frozen.get('_profileDigests', {}).get(profile)
+        if not sources or not digest:
+            return set()
+        with connect(self.library) as conn:
+            rows = conn.execute("SELECT id, frozen FROM agent_requests WHERE id IN (SELECT value FROM json_each(?))",
+                                (encoded(sources),)).fetchall()
+        allowed = set()
+        for row in rows:
+            original = json.loads(row['frozen'])
+            if (original.get('textProfileId') == profile and original.get('textModel') == frozen['textModel']
+                    and original.get('_profileDigests', {}).get(profile) == digest):
+                allowed.add(row['id'])
+        return allowed
+
     def create_round(self, cid, body: AgentRoundCreate):
         preparation_started = timing.monotonic()
         serialized = body.model_dump(exclude_none=True)
@@ -837,6 +883,8 @@ class AgentRepository:
             conversation = self._conversation(conn, cid)
             rounds = self._rounds(conn, cid)
         frozen = self.resolve_config(body)
+        if problem := reasoning_effort_issue(frozen["textModel"], frozen["reasoningEffort"]):
+            raise AgentError("invalid_reasoning_effort", problem, 400)
         try:
             if frozen['apiConfigMode'] == 'hybrid' and frozen['imageProfileId']:
                 from backend.services.providers.profiles import normalize_profile_parameters
@@ -1636,6 +1684,7 @@ class AgentRepository:
             for key, value in response_usage(payload).items():
                 if value is not None:
                     previous["usage"][key] = value
+            previous.update(reasoning_counts(payload))
             for key in ("model", "responseId"):
                 value = safe_model_label(payload.get("id" if key == "responseId" else key), secrets)
                 if value:
@@ -1740,6 +1789,11 @@ class AgentRepository:
             r['resultSummary'] = timing.result_summary(r, own_request, jobs, r['requestId'] in completed_text)
             r['execution'] = r.get('execution')
             r.pop('skillPreloads', None)  # Public details expose attribution, not repeated guidance bodies.
+            # The original continuation belongs to server-side history only.
+            # The browser already receives sanitized summaries in responseDetails.
+            r['responseOutput'] = [
+                {k: v for k, v in item.items() if k != 'encrypted_content'}
+                for item in r.get('responseOutput', []) if item.get('type') != 'reasoning']
             failures = [jobs[jid]['metadata']['failure']
                         if isinstance(jobs[jid]['metadata'].get('error_diagnostics'), dict) else classify_failure()
                         for jid in r['outputTaskIds'] if jid in jobs and jobs[jid]['status'] == 'failed']

@@ -6,7 +6,7 @@ import './AgentResponseDetails.css';
 
 const tokenFields: Array<[keyof AgentTokenUsage, string]> = [
   ['inputTokens', '输入 token'], ['outputTokens', '输出 token'], ['totalTokens', '合计 token'],
-  ['cachedInputTokens', '缓存输入 token'], ['reasoningTokens', '推理 token'],
+  ['cachedInputTokens', '缓存输入 token'], ['cacheWriteTokens', '缓存写入 token'], ['reasoningTokens', '推理 token'],
 ];
 const sectionNames: Record<string, string> = { overview: '基础规范', analysis: '图像分析', illustration: '插画风格', composition: '构图', editing: '图片编辑', text: '文字排版' };
 const reportedCount = (value: number | null | undefined): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -44,7 +44,8 @@ export function AgentResponseDetails({ details, modelInfo, request, round, jobs 
   const skillNames = [...new Set(skills.map(skill => skill.title))];
   const hasUsage = Boolean(details && tokenFields.slice(0, 2).some(([field]) => reportedCount(details.usage[field])));
   const extraUsage = Boolean(details && tokenFields.slice(2).some(([field]) => reportedCount(details.usage[field])));
-  const steps = details?.steps.filter(step => step.model || tokenFields.some(([field]) => reportedCount(step.usage[field]))) || [];
+  const steps = details?.steps.filter(step => step.model || reportedCount(step.reasoningRemoved) ||
+    reportedCount(step.prefixMismatch) || tokenFields.some(([field]) => reportedCount(step.usage[field]))) || [];
   const returnedModels = modelInfo?.returnedModels || [];
   const summary = round ? getAgentRoundSummary(round, jobs, request) : undefined;
   const roundJobs = round ? jobs.filter(job => round.outputTaskIds.includes(job.id)) : [];
@@ -128,7 +129,11 @@ export function AgentResponseDetails({ details, modelInfo, request, round, jobs 
       </section>}
       {steps.length > 0 && <section aria-label="各次调用"><h4>各次调用</h4>{steps.map(step => <div className="agent-response-step" key={step.id}>
         <p>模型步骤 {step.step}{step.kind === 'native_image' ? ' · 图片调用' : ''}{step.model ? ` · ${step.model}` : ''}</p>
-        <dl><TokenRows usage={step.usage} fields={tokenFields.slice(0, 3)} /></dl>
+        <dl>
+          <TokenRows usage={step.usage} fields={tokenFields} />
+          {reportedCount(step.reasoningRemoved) && <div><dt>移除的推理项</dt><dd>{step.reasoningRemoved.toLocaleString()}</dd></div>}
+          {reportedCount(step.prefixMismatch) && <div><dt>其中前缀不匹配</dt><dd>{step.prefixMismatch.toLocaleString()}</dd></div>}
+        </dl>
       </div>)}</section>}
       {skills.length > 0 && <section aria-label="技能来源"><h4>技能来源</h4><ul>{skills.map(skill => <li key={`${skill.skill}:${skill.section}:${skill.revision}`}>
         <span>{skill.title} · {sectionNames[skill.section] || skill.section}</span>

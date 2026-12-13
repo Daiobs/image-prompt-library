@@ -187,6 +187,7 @@ class ResponseOutput:
         self.secrets = secrets
         self.error_secrets = error_secrets
         self.current_output = []
+        self.continuation = {}
         self.stream_item_ids = {}
         self.provisional_message_ids = set()
         self.seen_delta_events, self.completed_message_ids = set(), set()
@@ -200,9 +201,24 @@ class ResponseOutput:
             raise AgentError('upstream_error', '供应商返回了不受信任的工具回执；本轮已停止，不会自动执行或重发。')
         return safe_output(items, self.secrets, error_secrets=self.error_secrets)
 
+    def _continue_item(self, item):
+        # Some SSE gateways emit these fields only on added/done. Carry them
+        # across sparse receipts for that exact item, never across steps.
+        kind, identity = item["type"], item.get("id")
+        if not isinstance(identity, str) or not identity or kind not in ("message", "reasoning"):
+            return
+        field = "phase" if kind == "message" else "encrypted_content"
+        key = (kind, identity)
+        value = item.get(field)
+        if isinstance(value, str) and value and (kind == "reasoning" or value in ("commentary", "final_answer")):
+            self.continuation[key] = value
+        elif value is None and key in self.continuation:
+            item[field] = self.continuation[key]
+
     def publish(self, items):
         clean = self._provider_output(items)
         for i, item in enumerate(clean):
+            self._continue_item(item)
             if not item.get("id") and not item.get("call_id") and i < len(self.current_output) and self.current_output[i].get("type") == item.get("type"):
                 if self.current_output[i].get("id"):
                     item["id"] = self.current_output[i]["id"]
@@ -259,6 +275,10 @@ class ResponseOutput:
         item = self._provider_output([item])[0]
         slot = event.get("output_index", 0)
         provisional = self.stream_item_ids.get(slot)
+        if (kind == "response.output_item.done" and item.get("type") in ("message", "reasoning")
+                and not item.get("id") and not item.get("call_id") and "output_index" in event):
+            if provisional and any(o.get("id") == provisional and o.get("type") == item["type"] for o in self.current_output):
+                item["id"] = provisional
         if item.get("type") == "message" and kind == "response.output_item.added":
             prior_ids = {item.get("id")}
             if provisional in self.provisional_message_ids:
@@ -283,10 +303,20 @@ class ResponseOutput:
 
     def complete(self, output):
         clean = self._provider_output(output)
+        # A compacted or reordered terminal list invalidates positional
+        # inference even if a missing ID happens to have the right type.
+        aligned = len(clean) == len(self.current_output) and all(
+            item["type"] == prior["type"] and (not item.get("id") or item["id"] == prior.get("id"))
+            for item, prior in zip(clean, self.current_output))
         for i, item in enumerate(clean):
             if not item.get("id") and not item.get("call_id"):
                 candidate = self.current_output[i] if i < len(self.current_output) and self.current_output[i].get("type") == item.get("type") else None
-                item["id"] = candidate.get("id") if candidate and candidate.get("id") else f"agent-output-{self.request_id}-{self.step}-{i}"
+                identity = candidate.get("id") if candidate else None
+                if item["type"] in ("message", "reasoning") and (
+                        not aligned or self.stream_item_ids.get(i) != identity):
+                    identity = None
+                item["id"] = identity or f"agent-output-{self.request_id}-{self.step}-{i}"
+            self._continue_item(item)
         self.current_output = clean
         combined = merge_output(self.base_output, self.current_output)
         return combined

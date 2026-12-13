@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 
+from backend.agent_schemas import ASTRA_MODEL
 from backend.services.agent_repository import AgentError, ROUND_MENTION, encoded
 from backend.services import agent_editing_task as editing
 from backend.services.agent_context import select_context_images, validate_context_references
@@ -17,7 +18,7 @@ from backend.services.agent_skills import default_skill_sections, read_agent_ski
 from backend.services.agent_image_inputs import ImageInputSession
 from backend.services.agent_context_scope import choose_context, task_data
 
-def history_items(output):
+def history_items(output, *, include_reasoning=True):
     result = []
     pending, paired_indices = {}, set()
     for index, item in enumerate(output):
@@ -34,10 +35,15 @@ def history_items(output):
             content = [{"type": "output_text", "text": p.get("text") or p.get("refusal")}
                        for p in item.get("content", []) if isinstance(p, dict) and (p.get("text") or p.get("refusal"))]
             if content:
-                result.append({"role": "assistant", "content": content})
+                message = {"role": "assistant", "content": content}
+                if item.get("phase") in ("commentary", "final_answer"):
+                    message["phase"] = item["phase"]
+                result.append(message)
         elif kind in {"function_call", "function_call_output"} and index in paired_indices:
-            result.append(item)
-        elif kind == "reasoning":
+            # Gateways may add private continuation data even to a tool call.
+            # Only reasoning items may replay it. Leave the stored pair intact.
+            result.append({key: value for key, value in item.items() if key != "encrypted_content"})
+        elif kind == "reasoning" and include_reasoning:
             result.append(item)
     return result
 
@@ -64,6 +70,14 @@ class ContextProjection:
         value['requestJsonBytes'] = len(json.dumps(body, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8'))
         value['toolCount'] = len(body.get('tools', []))
         prefix = body.get('instructions', '').split('\nClient request metadata follows', 1)[0]
+        wire = body.get('input') or []
+        if wire and wire[0].get('role') == 'developer':
+            prefix = wire[0]['content'][0]['text']
+            value['messageCount'] = len(wire)
+            # Add the first item and its separator without re-encoding the images.
+            value['serializedInputBytes'] += len(encoded(wire[0]).encode('utf-8')) + int(len(wire) > 1)
+            value['budget'] = {**value['budget'], 'textCharacters': value['budget']['textCharacters'] + len(prefix),
+                               'textUtf8Bytes': value['budget']['textUtf8Bytes'] + len(prefix.encode('utf-8'))}
         value['stablePrefixSha256'] = hashlib.sha256(prefix.encode('utf-8')).hexdigest()
         value['providerCacheVerified'] = False
         return value
@@ -251,6 +265,8 @@ def _build_input(repo, request, refs, *, images, image_content, attached_refs=No
             {"type": "input_text", "text": f'The mask applies to <ref id="round-{request["round"]["index"]}-reference-{index}" />.'},
             {"type": "input_image", "image_url": images.data_url(target)},
         ]})
+    # Bare projections have no provider and are also used by offline diagnostics.
+    allowed = repo.reasoning_sources(plan.history, request['frozen']) if 'frozen' in request else None
     seen_assets = set()
     for r in [*plan.history, request["round"]]:
         prompt = re.sub(r"\u2065[^\u2064]*", "", r["prompt"]).replace("\u2063", "").replace("\u2064", "")
@@ -284,7 +300,8 @@ def _build_input(repo, request, refs, *, images, image_content, attached_refs=No
                             encoded(editing.context_data(r['editingTask'], refs))})
         items.append({"role": "user", "content": content})
         output = r.get("responseOutput") or []
-        items.extend(history_items(output))
+        permit = r is request["round"] or allowed is None or r.get("requestId") in allowed
+        items.extend(history_items(output, include_reasoning=permit))
         if not output and r.get("assistantContent"):
             items.append({"role": "assistant", "content": [{"type": "output_text", "text": r["assistantContent"]}]})
         generated = []
@@ -357,16 +374,17 @@ def skill_context_items(request, items, *, skill_receipts=None):
             result.append(item)
         return result
     foundations = default_skill_sections()
+    location = 'developer' if request.get('frozen', {}).get('textModel', '').strip() == ASTRA_MODEL else 'instructions'
     seen = {(skill['skill'], skill['section'], skill['revision']) for skill in foundations}
     result = list(items)
     for index, skill in validated_skill_tool_outputs(items).items():
         key = (skill['skill'], skill['section'], skill['revision'])
         if key in seen:
             # The actual receipt remains in storage. Only the outgoing context
-            # points to the body already supplied in instructions/earlier input.
+            # points to the body already supplied in guidance or earlier input.
             result[index] = {**items[index], 'output': encoded({
                 **{name: value for name, value in skill.items() if name != 'content'},
-                'content_available_in': 'instructions' if skill in foundations else 'earlier_context'})}
+                'content_available_in': location if skill in foundations else 'earlier_context'})}
         else:
             seen.add(key)
             if skill_receipts is not None:

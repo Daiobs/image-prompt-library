@@ -105,6 +105,21 @@ def test_normal_answer_and_state_tool_share_one_model_post_and_receipt_is_idempo
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize('sse', [False, True])
+def test_commentary_with_state_update_is_not_a_final_answer(repo, monkeypatch, sse):
+    start(repo)
+    update = state_call(repo, [{'op': 'set_task_type', 'taskType': 'prompt_optimization'}])
+    progress = dict(text_result('Preparing the revision.', 'progress'), phase='commentary')
+    final = dict(text_result('Final revised prompt.', 'final'), phase='final_answer')
+    calls = provider(monkeypatch, [reply(progress, update), reply(final)], sse=sse)
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    assert current['state'] == 'completed' and len(calls) == 2
+    assert current['round']['responseOutput'][-1] == final
+    assert [i.get('phase') for i in calls[1]['input'] if i.get('role') == 'assistant'] == ['commentary']
+    assert current['usage']['imageJobsCreated'] == 0
+
+
 def test_state_tool_without_visible_answer_uses_the_normal_next_step(repo, monkeypatch):
     start(repo)
     update = state_call(repo, [{'op': 'set_task_type', 'taskType': 'prompt_optimization'}])

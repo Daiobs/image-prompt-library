@@ -90,7 +90,8 @@ def test_metadata_is_data_and_does_not_change_body_or_authorization(repo, monkey
     assert output == payload["output"] and response_id == payload["id"]
     assert repo.request("request")["round"]["assistantContent"] == payload["output"][0]["content"][0]["text"]
     assert details(repo)["usage"] == {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15,
-                                      "cachedInputTokens": 0, "reasoningTokens": 2, "reportedSteps": 1, "totalSteps": 1, "complete": True}
+                                      "cachedInputTokens": 0, "reasoningTokens": 2, "cacheWriteTokens": None,
+                                      "reportedSteps": 1, "totalSteps": 1, "complete": True}
 
 
 def test_duplicate_stream_completion_does_not_double_count_or_lose_continuation(repo, monkeypatch):
@@ -201,6 +202,87 @@ def test_incomplete_stream_keeps_provider_usage(repo, monkeypatch):
     with pytest.raises(AgentError, match="未成功完成"):
         call_responses(repo, "request", 1, {})
     assert details(repo)["usage"]["totalTokens"] == 15
+
+
+@pytest.mark.parametrize('stream', [True, False])
+def test_cache_writes_and_removed_reasoning_are_observed_once_without_opaque_content(repo, monkeypatch, stream):
+    data = response()
+    data['usage']['input_tokens_details']['cache_write_tokens'] = 7
+    data['input_transformations'] = [
+        {'id': 'private-' + reason, 'type': 'reasoning', 'action': 'removed', 'reason': reason}
+        for reason in ('model_mismatch', 'prefix_mismatch', 'turn_boundary')]
+    calls = []
+    mock_transport(monkeypatch, data, calls, stream=stream)
+    call_responses(repo, 'request', 1, {})
+    repo.record_response_details('request', 1, {'id': data['id']})
+    value = details(repo)
+    assert len(calls) == 1 and len(value['steps']) == 1
+    step = value['steps'][0]
+    assert step['usage']['cacheWriteTokens'] == value['usage']['cacheWriteTokens'] == 7
+    assert step['usage']['cachedInputTokens'] == 0
+    assert step['reasoningRemoved'] == 3 and step['prefixMismatch'] == 1
+    assert 'private-' not in encoded(repo.snapshot('conversation'))
+    repo.record_response_details('request', 2, {'input_transformations': [],
+        'usage': {'input_tokens_details': {'cache_write_tokens': 0}}})
+    value = details(repo)
+    assert value['steps'][1]['reasoningRemoved'] == value['steps'][1]['prefixMismatch'] == 0
+    assert value['steps'][1]['usage']['cacheWriteTokens'] == 0
+    assert value['usage']['cacheWriteTokens'] == 7
+    repo.record_response_details('request', 3, {'input_transformations': [{'type': 'reasoning', 'reason': ['invalid']}],
+        'usage': {'input_tokens_details': {'cache_write_tokens': True}}})
+    value = details(repo)
+    assert value['usage'].get('cacheWriteTokens') is None and 'reasoningRemoved' not in value['steps'][2]
+    assert 'prefixMismatch' not in value['steps'][2]
+
+
+@pytest.mark.parametrize('omit_ids', [False, True])
+def test_sse_phase_and_reasoning_survive_sparse_terminal_receipt(repo, monkeypatch, omit_ids):
+    message = response()['output'][0]
+    item = {'type': 'reasoning', 'id': 'rs-one', 'summary': [], 'encrypted_content': 'private-replay'}
+    final = response()
+    final['output'].append({'type': 'reasoning', 'id': 'rs-one', 'summary': []})
+    if omit_ids:
+        for output in final['output']:
+            output.pop('id')
+    events = [
+        {'type': 'response.output_item.added', 'item': {**message, 'phase': 'final_answer', 'content': []}},
+        {'type': 'response.output_item.done', 'item': message},
+        {'type': 'response.output_item.done', 'item': item, 'output_index': 1},
+        {'type': 'response.completed', 'response': final}]
+    mock_transport(monkeypatch, events, [], stream=True)
+    result, _ = call_responses(repo, 'request', 1, {})
+    history = history_items(result)
+    assert history[0]['phase'] == 'final_answer' and history[1] == item
+    assert 'private-replay' not in encoded(repo.snapshot('conversation'))
+    invalid = history_items([message, {**message, 'phase': ['unknown']}, {**message, 'phase': 'bad'}])
+    assert len(invalid) == 3 and all('phase' not in part for part in invalid)
+
+
+def test_sparse_terminal_does_not_inherit_encrypted_content_if_outputs_moved(repo, monkeypatch):
+    old = {'type': 'reasoning', 'id': 'rs-old', 'encrypted_content': 'old-private', 'summary': []}
+    newer = {'type': 'reasoning', 'id': 'rs-new', 'encrypted_content': 'new-private', 'summary': []}
+    final = response()
+    final['output'] = [{'type': 'reasoning', 'summary': []}, old]
+    events = [
+        {'type': 'response.output_item.done', 'item': old, 'output_index': 0},
+        {'type': 'response.output_item.done', 'item': newer, 'output_index': 1},
+        {'type': 'response.completed', 'response': final}]
+    mock_transport(monkeypatch, events, [], stream=True)
+    result, _ = call_responses(repo, 'request', 1, {})
+    assert 'encrypted_content' not in result[0] and result[0]['id'] != old['id']
+    assert result[1] == old
+
+
+def test_public_view_omits_private_fields_even_on_gateway_specific_items(repo, monkeypatch):
+    data = response()
+    data['output'][0]['encrypted_content'] = 'message-private'
+    data['output'].append({'type': 'compaction', 'id': 'c1', 'encrypted_content': 'gateway-private'})
+    mock_transport(monkeypatch, data, [])
+    call_responses(repo, 'request', 1, {})
+    assert repo.request('request')['round']['responseOutput'] == data['output']
+    for view in (repo.snapshot('conversation'), repo.progress_view('request')):
+        assert 'encrypted_content' not in encoded(view)
+        assert 'message-private' not in encoded(view) and 'gateway-private' not in encoded(view)
 
 
 def test_untrusted_usage_and_summary_shapes_are_whitelisted(repo):

@@ -3,6 +3,16 @@ import { AgentApiError, getAgentConfig, saveAgentConfig, type AgentConfig, type 
 import type { UiLanguage } from '../../types';
 import AgentModelPicker from './AgentModelPicker';
 
+function reasoningOptions(model: string) {
+  const standard = ['low', 'medium', 'high', 'xhigh', 'max'];
+  switch (model.trim()) {
+    case 'gpt-6.3-astra': return standard;
+    case 'gpt-6.1-terra': return ['none', ...standard];
+    // Third-party IDs and aliases may have their own capabilities.
+    default: return ['none', 'minimal', ...standard];
+  }
+}
+
 export default function AgentSettings({ uiLanguage, active, workspaceProfileId }: { uiLanguage: UiLanguage; active: boolean; workspaceProfileId?: string }) {
   const en = uiLanguage === 'en';
   const [saved, setSaved] = useState<AgentConfigResponse>();
@@ -13,6 +23,8 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
   const epoch = useRef(0);
   const controller = useRef<AbortController | undefined>(undefined);
   const dirty = Boolean(saved && form && JSON.stringify(saved.config) !== JSON.stringify(form));
+  const efforts = reasoningOptions(form?.textModel ?? '');
+  const invalidEffort = Boolean(form?.reasoningEffort && !efforts.includes(form.reasoningEffort));
   const load = async () => {
     if (inFlight.current || dirty) return;
     inFlight.current = true;
@@ -35,7 +47,7 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
   };
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    if (inFlight.current || !form || !saved) return;
+    if (inFlight.current || !form || !saved || invalidEffort) return;
     inFlight.current = true;
     const request = ++epoch.current;
     setBusy(true); setMessage('');
@@ -99,9 +111,17 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
       {form.apiConfigMode === 'hybrid' && profileField('imageProfileId', en ? 'Image model API profile' : '图片模型 API 配置')}
       <AgentModelPicker label={en ? 'Image model' : '图片模型'} value={form.imageModel} onChange={value => change('imageModel', value)} profile={imageProfile} active={active} en={en} disabled={busy} imageRecommendations={form.apiConfigMode === 'hybrid'} unavailableHint={form.apiConfigMode === 'off' ? en ? 'Follows the workspace API. Leave blank to use its image-tool default.' : '跟随工作区接口，留空使用其生图工具默认模型。' : undefined} />
       <p className="settings-help">{form.apiConfigMode === 'hybrid' ? en ? 'Leave blank to use the selected image profile’s default model. The image API must support the Images API.' : '留空使用所选图片配置的默认模型，图片接口需要支持 Images API。' : en ? 'The image model is passed to the Responses image-generation tool. Leave blank to use its default; not every model in the catalog supports this tool.' : '图片模型用于 Responses 生图工具。留空使用工具默认值，目录中的模型不一定支持该工具。'}</p>
-      <label className="settings-field settings-field-row"><span>{en ? 'Reasoning effort' : '推理强度'}</span><select value={form.reasoningEffort || ''} onChange={event => change('reasoningEffort', (event.target.value || null) as AgentConfig['reasoningEffort'])}>
-        <option value="">{en ? 'Provider default' : '接口默认'}</option>{['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(value => <option key={value} value={value}>{value}</option>)}
-      </select></label>
+      <label className="settings-field settings-field-row"><span>{en ? 'Reasoning effort' : '推理强度'}</span>
+        <select value={form.reasoningEffort || ''} aria-invalid={invalidEffort} aria-describedby={invalidEffort ? 'agent-effort-error' : undefined}
+          onChange={event => change('reasoningEffort', (event.target.value || null) as AgentConfig['reasoningEffort'])}>
+          <option value="">{en ? 'Provider default' : '接口默认'}</option>
+          {invalidEffort && form.reasoningEffort && <option value={form.reasoningEffort} disabled>{form.reasoningEffort}</option>}
+          {efforts.map(value => <option key={value} value={value}>{value}</option>)}
+        </select>
+      </label>
+      {invalidEffort && <p className="settings-help" id="agent-effort-error" role="alert">{en
+        ? `${form.textModel.trim()} does not support ${form.reasoningEffort}. Choose another effort or Provider default before saving.`
+        : `${form.textModel.trim()} 不支持推理强度 ${form.reasoningEffort}。请选择其他强度或「接口默认」后再保存。`}</p>}
       <div className="settings-field-grid">
         <label className="settings-field"><span>{en ? 'Maximum model steps' : '最大模型步骤'}</span><input type="number" min={1} max={saved.capabilities.maxToolRounds} required value={form.maxToolRounds} onChange={event => change('maxToolRounds', Number(event.target.value))} /><small className="settings-help">{en ? 'Includes text responses and follow-up responses after tools.' : '包含文字响应，以及工具执行后的后续响应。'}</small></label>
         <label className="settings-field"><span>{en ? 'Maximum image jobs per request' : '每次请求最多生图任务'}</span><input type="number" min={1} max={saved.capabilities.maxImageJobs} required value={form.maxImageJobs} onChange={event => change('maxImageJobs', Number(event.target.value))} /></label>
@@ -112,7 +132,7 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
       <label className="settings-field settings-field-row"><span>{en ? 'Partial image previews' : '生成中预览图数量'}</span><select value={form.partialImages} onChange={event => change('partialImages', Number(event.target.value) as AgentConfig['partialImages'])}>{[0, 1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}</select></label>
       <div className="settings-preference"><label className="settings-switch-row"><span>{en ? 'Web search' : '网络搜索'}</span><input type="checkbox" role="switch" disabled={!saved.capabilities.webSearch} checked={form.webSearch} onChange={event => change('webSearch', event.target.checked)} /></label><p className="settings-help">{en ? 'Allow web search when you explicitly authorize a conversation request. Provider charges may apply.' : '在你明确授权的对话请求中允许网络搜索，可能消耗接口额度。'}</p></div>
       <div className="settings-preference"><label className="settings-switch-row"><span>{en ? 'Math formatting instructions' : '公式格式提示'}</span><input type="checkbox" role="switch" checked={form.mathFormattingPrompt} onChange={event => change('mathFormattingPrompt', event.target.checked)} /></label><p className="settings-help">{en ? 'Ask the text model to format mathematical expressions consistently.' : '提示文本模型使用统一的数学公式格式。'}</p></div>
-      <div className="agent-settings-actions"><button type="submit" className="primary">{busy ? en ? 'Saving…' : '保存中…' : en ? 'Save Agent settings' : '保存 Agent 配置'}</button>
+      <div className="agent-settings-actions"><button type="submit" className="primary" disabled={invalidEffort}>{busy ? en ? 'Saving…' : '保存中…' : en ? 'Save Agent settings' : '保存 Agent 配置'}</button>
         {dirty && <button type="button" className="secondary" onClick={() => { setForm({ ...saved.config }); setMessage(''); }}>{en ? 'Discard changes' : '放弃修改'}</button>}
       </div>
     </fieldset></form>}
