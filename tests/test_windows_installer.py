@@ -65,7 +65,7 @@ def test_native_windows_smoke_and_ci_contract():
 
     workflow = read(".github/workflows/ci.yml")
     assert re.search(r"(?m)^  windows-installer:\s*$", workflow)
-    windows_job = workflow.split("  windows-installer:", 1)[1]
+    windows_job = workflow.split("  windows-checks:", 1)[1].split("  windows-installer:", 1)[0]
     assert "runs-on: windows-latest" in windows_job
     assert "actions/checkout@v5" in windows_job
     assert "actions/setup-python@v6" in windows_job
@@ -80,8 +80,11 @@ def test_native_windows_smoke_and_ci_contract():
     assert "npm ci" in windows_job
     assert "(Join-Path $PWD '.venv\\Scripts') + [IO.Path]::PathSeparator + $env:Path" in windows_job
     assert "npm run build" in windows_job
-    assert "tests/test_windows_installer.py" in windows_job
-    assert "tests/windows-installer-smoke.ps1" in windows_job
+    installer = windows_job.split("if: matrix.suite == 'installer'")[1].split("if: matrix.suite == 'data-network'")[0]
+    smoke_step = windows_job.split("if: matrix.suite == 'smoke'")[1]
+    assert "tests/test_windows_installer.py" in installer and "pytest" in installer
+    assert "shell: powershell" in smoke_step
+    assert "tests/windows-installer-smoke.ps1" in smoke_step
 
 
 @pytest.mark.parametrize("dirty_kind", ("tracked", "untracked"))

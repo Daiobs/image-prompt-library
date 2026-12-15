@@ -16,8 +16,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  linux-checks:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [agent, core]
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -41,19 +45,43 @@ jobs:
         run: npm ci
       - name: Build local app
         run: npm run build
-      - name: Run tests
-        run: python -m uv run --no-sync python -m pytest -q
+      # Keep these selectors complementary. Core retains default discovery for new files.
+      - name: Run Agent tests
+        if: matrix.suite == 'agent'
+        run: python -m uv run --no-sync python -m pytest -q --durations=10 tests/test_agent_*.py
+      - name: Run remaining tests
+        if: matrix.suite == 'core'
+        run: python -m uv run --no-sync python -m pytest -q --durations=10 --ignore-glob='tests/test_agent_*.py'
       - name: Run frontend behavior tests
+        if: matrix.suite == 'core'
         run: npm run test:frontend
       - name: Check native browser extension and capture behavior
+        if: matrix.suite == 'core'
         run: |
           npm run build:extension
           npm run test:extension
       - name: Build read-only demo
+        if: matrix.suite == 'core'
         run: npm run build:demo
 
-  windows-installer:
+  # Preserve required check names. A failed, skipped or cancelled dependency
+  # must never produce a successful gate.
+  test:
+    needs: linux-checks
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all Linux suites
+        run: test "${{ needs.linux-checks.result }}" = success
+
+  windows-checks:
     runs-on: windows-latest
+    # Installer tests and the native smoke both exercise the user PATH.
+    # Keep them on separate fresh runners.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [installer, data-network, smoke]
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -76,9 +104,12 @@ jobs:
       - name: Build local app
         run: npm run build
       - name: Run Windows installer contracts
+        if: matrix.suite == 'installer'
+        run: python -m uv run --no-sync python -m pytest -p no:cacheprovider -q --durations=10 tests/test_windows_installer.py
+      - name: Run Windows data and network contracts
+        if: matrix.suite == 'data-network'
         run: >-
-          python -m uv run --no-sync python -m pytest -p no:cacheprovider -q
-          tests/test_windows_installer.py
+          python -m uv run --no-sync python -m pytest -p no:cacheprovider -q --durations=10
           tests/test_library_archives.py
           tests/test_legacy_gallery_inputs.py
           tests/test_repository_batch.py
@@ -102,10 +133,19 @@ jobs:
           tests/test_oauth_worker_race.py
           tests/test_legacy_dispatch_identity.py
       - name: Run native Windows installer smoke
+        if: matrix.suite == 'smoke'
         shell: powershell
         run: |
           $env:Path = (Join-Path $PWD '.venv\Scripts') + [IO.Path]::PathSeparator + $env:Path
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/windows-installer-smoke.ps1
+
+  windows-installer:
+    needs: windows-checks
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all Windows suites
+        run: test "${{ needs.windows-checks.result }}" = success
 
   macos-backup-restore:
     runs-on: macos-latest
@@ -123,7 +163,7 @@ jobs:
           python -m uv sync --locked --extra dev --python 3.11
       - name: Run portable backup and restore contracts
         run: >-
-          python -m uv run --no-sync python -m pytest -p no:cacheprovider -q
+          python -m uv run --no-sync python -m pytest -p no:cacheprovider -q --durations=10
           tests/test_library_archives.py
           tests/test_legacy_gallery_inputs.py
           tests/test_repository_batch.py

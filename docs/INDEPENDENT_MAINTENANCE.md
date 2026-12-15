@@ -52,7 +52,17 @@ git push -u origin HEAD
 
 当前采用源码维护，尚未建立本仓库 Releases。安装上游发行包的更新入口暂停；不要运行来源仓库的远程一键安装命令。未来更新通过本仓库审查后的源码提交完成，不自动合并上游。上游链接保留用于来源、发布历史和致谢，不代表当前定制版的更新源。
 
-CI 对 `main` 和历史分支 `codex/sub2api-images` 的推送、所有目标分支的 PR（包括叠放 PR）运行，也可手动触发。同一 PR 的新运行取消旧运行，push 和手动运行不互相取消。当前启用三个 job：`test`（后端、前端、浏览器扩展测试及应用/示例构建）、`windows-installer`（安装器合同测试及 Windows 原生安装冒烟）和 `macos-backup-restore`（备份恢复合同测试）。本地试用不必等待远端 CI；合并前最终 Head 的完整检查不可省略，具体流程以 [AGENTS.md](../AGENTS.md) 为准。Python 使用 `uv.lock` 锁定安装（uv 0.12.16、`--locked --extra dev`），前端使用 `npm ci`。本地 `--inexact` 保留既有开发工具，CI 在新环境中精确同步；锁文件不匹配时停止，不自动更新。
+[CI](../.github/workflows/ci.yml) 对 `main` 和历史分支 `codex/sub2api-images` 的推送、所有目标分支的 PR（包括叠放 PR）运行，也可手动触发。同一 PR 的新运行取消旧运行，push 和手动运行不互相取消。本地试用不必等待远端 CI。合并前按 [AGENTS.md](../AGENTS.md) 核对最终 Head 的三项必检结果及其实际步骤。
+
+| 必检结果 | 查看测试及耗时的位置 |
+| --- | --- |
+| `test` | `linux-checks` 的 `agent` 运行 `tests/test_agent_*.py`，`core` 通过默认发现运行其余后端测试，并检查前端、扩展和 Demo 构建。两组均先构建本地应用。 |
+| `windows-installer` | `windows-checks` 的 `installer`、`data-network`、`smoke` 分别运行安装器契约、数据与网络契约、原生安装冒烟。使用独立 Windows 运行器，避免共享用户 PATH。 |
+| `macos-backup-restore` | 在 macOS 上直接执行备份恢复契约。 |
+
+Linux 和 Windows 的汇总检查仅在对应矩阵成功时通过。排查失败时查看具体分组日志。各 pytest 命令列出耗时最长的 10 个阶段。评估反馈速度时使用整轮从创建到完成的时间，另计各作业累计耗时以衡量并行开销。
+
+Python 使用 `uv.lock` 锁定安装（uv 0.12.16、`--locked --extra dev`），前端使用 `npm ci`。本地 `--inexact` 保留既有开发工具，CI 在新环境中精确同步，锁文件不匹配时停止，不自动更新。
 
 Pages 发布、Release 发布和依赖已发布安装包的 Release candidate 安装/更新/回退冒烟工作流使用 job 级 `if: ${{ false }}` 停用；这些流程只保留手动触发入口。CI 内从源码验证 Windows 安装器的冒烟仍启用。建立自己的发行策略后再明确启用发布流程；当前没有自动发布或上游同步。
 

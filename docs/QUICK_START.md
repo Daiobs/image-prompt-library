@@ -210,7 +210,7 @@ npm run build
 
 完整 `python -m pytest -q` 包含安装器、进程和平台环境测试，建议在独立 VM 或
 CI runner 执行；不要为了全量测试修改日常 Windows PATH。
-项目 CI 的三个 job 和确切命令见 [ci.yml](../.github/workflows/ci.yml)。
+项目 CI 的三项必检结果、并行分组和确切命令见 [ci.yml](../.github/workflows/ci.yml)。
 模拟供应商测试不证明真实权限、模型质量或账单。
 
 纯手动浏览检查可先确认四个工作区可打开、上传合成素材、保存后刷新仍可见。
