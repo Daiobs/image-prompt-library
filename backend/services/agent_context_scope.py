@@ -67,19 +67,23 @@ def numeric_sources(prompt):
     return {n for match in _ROUND_NUMBER.finditer(_number_text(prompt)) if (n := _number(match)) is not None}
 
 
-_QUOTED = re.compile(r"""“[^”]*(?:”|$)|‘[^’]*(?:’|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|《[^》]*(?:》|$)|"[^"]*(?:"|$)|(?<!\w)'[^']*(?:'|$)|`[^`]*(?:`|$)""")
+_QUOTED = re.compile(r"""“[^”]*(?:”|$)|‘[^’]*(?:’|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|《[^》]*(?:》|$)|"[^"]*(?:"|$)|(?<![a-zA-Z0-9])'[^']*(?:'|$)|`[^`]*(?:`|$)""")
 _READ = re.compile(r'(?:查看|看看|回看|参考|参照|借鉴|沿用|对照|对比|比较|调取|回到|'
                    r'\b(?:use|keep|compare|check|refer to|lighting from))\s*$', re.I)
-_NON_READ = re.compile(r'不|别|勿|禁止|避免|无需|无须|'
-                       r'写(?!实)|印上|标题|文案|字样|标语|字幕|台词|'
-                       r"\b(?:not|never|don.t|caption|write|title)\b", re.I)
-_AFTER_ADDRESS = re.compile(r'\s*(?:$|[、和与及]|图\s*\d+|(?:的)?(?:图|照片|画面|光线|灯光|色调|风格|构图|'
-                            r'结果|提示词|要求|回答|内容|对话|文字|图片|素材|角色|背景|主体)|(?:as|for|while|and)\b)', re.I)
+_CAPTION = r'写(?!实)|印上|标题|文案|字样|标语|字幕|台词|\b(?:caption|write|title)\b'
+_CAPTION_BREAK = re.compile(rf'((?:{_CAPTION})(?:上|如下|为|是)?(?:[ \t]*[：:])?)[ \t]*\r?\n', re.I)
+_NON_READ = re.compile(rf'不|(?<![特分])别|勿|禁止|严禁|避免|无需|无须|{_CAPTION}|\b(?:not|never|don.t)\b', re.I)
+# After an explicit read verb, 的 already separates the round from its attribute.
+# Bare ordinals still need a boundary or a known object (not e.g. 第一轮淘汰赛).
+_AFTER_ADDRESS = re.compile(r'\s*(?:$|[的、和与及]|图|原图|照片|画面|光线|灯光|色调|配色|风格|构图|'
+                            r'结果|提示词|要求|回答|内容|对话|文字|素材|角色|背景|主体|(?:as|for|while|and)\b)', re.I)
 
 
 def addressed_rounds(prompt):
     """Recognize explicit requests only. Preserve the original wording on the wire."""
-    visible = _QUOTED.sub(' ', _number_text(prompt))
+    # A layout label still governs its value on the next line. Independent
+    # instructions after a caption retain their own clause boundaries.
+    visible = _CAPTION_BREAK.sub(r'\1 ', _QUOTED.sub('…', _number_text(prompt)))
     addresses = set()
     for clause in re.split(r'[，,。.!！?？；;\n]', visible):
         cursor, previous_read = 0, False
@@ -118,6 +122,10 @@ def _addressed_sources(row, rounds):
 def exact_text_locators(row, refs, rounds):
     """Resolve only pictures explicitly named by this frozen user text."""
     from backend.services.agent_repository import AgentError
+    if row.get('kind') == 'prompt_execution':
+        # A confirmed recipe is execution text. Its own frozen inputs and
+        # outputs supply the bindings, even after branch numbers change.
+        return set(), set(), []
     named = {match[1] for match in _REF_TAG.finditer(row['prompt'])}
     named.update(f'round-{int(match[1])}-image-{int(match[2])}' for match in _ROUND_MENTION.finditer(row['prompt']))
     for match in _CURRENT_MENTION.finditer(row['prompt']):

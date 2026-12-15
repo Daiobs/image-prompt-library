@@ -144,7 +144,13 @@ number can preserve complete receipts for already selected turns. Only a
 clear reference such as `请查看第三轮` or `参考第 3 轮的光线` adds the addressed
 round and its required evidence. Quoted captions such as `“第一轮淘汰赛”`,
 negated references and ambiguous numbers do not add a round. An exact image
-mention such as `@第3轮图1` keeps its single-slot scope.
+mention such as `@第3轮图1` keeps its single-slot scope. A caption label can
+introduce text on the next line. An explicit reference to an earlier image or
+its attributes keeps the existing edit target and adds the requested source.
+
+Selecting a direct generation uses the confirmed recipe's frozen inputs and
+its result. Round numbers in the executed Prompt do not request more history,
+even if earlier turns were removed and the conversation was renumbered.
 
 The submitted turn records the original number and its branch-local round ID.
 Older turns can recover that binding from their own frozen request history.

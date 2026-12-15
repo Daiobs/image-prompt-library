@@ -20,7 +20,7 @@ from test_agent_workspaces import image_bytes
 EXACT = '  Exact selected Prompt\nKeep punctuation: <ref id="round-1-reference-1" />  '
 
 
-def prepare(repo, *, native=False, count=1, refs=2, exact=EXACT):
+def prepare(repo, *, native=False, count=1, refs=2, exact=EXACT, parent=None):
     if native:
         set_mode(repo, 'native')
     if count > repo.config()['config']['maxImageJobs']:
@@ -37,9 +37,9 @@ def prepare(repo, *, native=False, count=1, refs=2, exact=EXACT):
             {'ref': {'kind': 'upload', 'uploadId': image}, 'role': 'lighting' if index == 0 else 'composition'}
             for index, image in enumerate(images[1:])]})
     selected = repo.patch_task_context('conversation', AgentTaskContextPatch(expectedRevision=snapshot['revision'],
-        branchRoundId=None, taskRevision=snapshot['taskContext']['revision'], operations=operations))
+        branchRoundId=parent, taskRevision=snapshot['taskContext']['revision'], operations=operations))
     state = selected['taskContext']
-    value = {'requestId': 'direct', 'expectedRevision': selected['revision'], 'branchRoundId': None,
+    value = {'requestId': 'direct', 'expectedRevision': selected['revision'], 'branchRoundId': parent,
              'taskId': state['taskId'], 'taskRevision': state['revision'], 'promptVersionId': state['selectedPromptVersionId'],
              'configRevision': repo.config()['revision'], 'imageCount': count, 'confirmed': True,
              'params': {'size': '1024x1024', 'quality': 'auto', 'output_format': 'jpeg', 'output_compression': 0}}
@@ -378,3 +378,44 @@ def test_prompt_only_recipe_submits_exact_text_without_any_implicit_image(repo, 
         assert path == '/v1/images/generations' and sent['prompt'] == exact
     recipe = repo.request('direct')['round']['directRecipe']
     assert recipe['references'] == [] and recipe['prompt'] == exact
+
+
+def test_selected_direct_result_does_not_reinterpret_recipe_after_renumbering(repo, monkeypatch):
+    from test_agent_round_locators import submit
+    from test_agent_task_context_tools import pixels, provider, reply, text_result
+
+    colors = ('red', 'blue', 'green')
+    history = provider(monkeypatch, [reply(text_result('OK'))] * 3)
+    rows = []
+    for color in colors:
+        rows.append(submit(repo, color, f'新任务：{color}', color=color,
+                           parent=rows[-1]['round_id'] if rows else None))
+    assert len(history) == 3 and all(row['state'] == 'completed' for row in rows)
+
+    exact = '参考第二轮的光线。'
+    value, _ = prepare(repo, refs=0, exact=exact, parent=rows[-1]['round_id'])
+    generation = mock_provider(monkeypatch)
+    repo.create_prompt_execution('conversation', AgentPromptExecutionCreate.model_validate(value))
+    execution.run_request(repo.library, 'direct')
+    direct = repo.request('direct')
+    assert direct['state'] == 'completed' and direct['round']['directRecipe']['references'] == []
+    assert len(generation) == 1 and generation[0][0] == '/v1/images/generations'
+    assert generation[0][1]['prompt'] == exact
+
+    calls = provider(monkeypatch, [reply(text_result('OK'))] * 2)
+    prompt = '新任务：只检查所选结果。'
+    by_bytes = {image_bytes(color): color for color in (*colors, 'orange')}
+    sent = []
+    for rid in ('before', 'after'):
+        if rid == 'after':
+            repo.delete('conversation', rows[0]['round_id'])
+        request = submit(repo, rid, prompt, parent=direct['round_id'], selected=[direct['round_id']])
+        assert request['state'] == 'completed' and len(calls) == len(sent) + 1
+        wire = str(calls[-1]['input'])
+        assert prompt in wire and exact in wire
+        attached = [by_bytes[base64.b64decode(url.split(',', 1)[1])] for url in pixels(calls[-1])]
+        markers = [color for color in colors if f'新任务：{color}' in wire]
+        assert request['round']['taskContext']['target'] is None
+        sent.append((attached, markers))
+    assert repo.request('direct')['round']['prompt'] == exact
+    assert sent == [(['orange'], []), (['orange'], [])]

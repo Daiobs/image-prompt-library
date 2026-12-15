@@ -29,9 +29,14 @@ def submit(repo, rid, prompt, *, parent=None, color=None, selected=None, generat
     ('第一轮淘汰赛海报。', True, False),
     ('不要参考第一轮的光线。', True, False),
     ('请不要参考第一轮。', True, False),
+    ('只用蓝图，严禁参考第一轮的照片。', True, False),
+    ('只用蓝图，禁止参考第一轮的照片。', True, False),
+    ('海报文案：\n请参考第一轮的照片。', True, False),
+    ("海报上放'请参考第一轮的照片。'", True, False),
     ('海报上写：请查看第一轮。', True, False),
     ('不要复用以前的图，海报上写“第一轮淘汰赛”。', False, False),
     ('参考第一轮的光线。', True, True),
+    ('海报文案写“请查看第一轮”，实际参考第一轮的光线。', True, True),
     ('写实风格请参考第一轮的光线。', True, True),
     ('请参考第一轮的光线不要改构图。', True, True),
     ('请查看第 1 轮。', True, True),
@@ -47,7 +52,8 @@ def test_caption_does_not_expand_selected_history(repo, monkeypatch, message, se
     expected = ([first] if refer else []) + ([second] if selected else [])
     assert pixels(calls[-1]) == [repo.data_url(row['round']['inputImageIds'][0]) for row in expected]
     assert ('old-sentinel-A' in str(calls[-1]['input'])) == refer
-    assert prompt in str(calls[-1]['input'])
+    assert any(part.get('text') == prompt for item in calls[-1]['input']
+               if item.get('role') == 'user' for part in item['content'])
     assert all(not r['round']['outputTaskIds'] for r in (first, second, request))
 
 
@@ -75,14 +81,16 @@ def test_legacy_large_address_cannot_wrap_to_a_real_ancestor(repo, monkeypatch):
 
 def test_chinese_and_decimal_references_freeze_same_target_with_prior_native_result(repo, monkeypatch):
     set_mode(repo, 'native')
-    calls = provider(monkeypatch, [reply(text_result('OK')), reply(image_result()),
-                                   reply(text_result('OK')), reply(text_result('OK'))])
+    prompts = ('请参考第1轮的光线。', '请参考第一轮的光线。', '请参考第1轮的原图。',
+               '请参考第1轮的配色。', '请特别参考第1轮的照片。', '请重点参考第1轮的照片。')
+    calls = provider(monkeypatch, [reply(text_result('OK')), reply(image_result())]
+                     + [reply(text_result('OK'))] * len(prompts))
     first = submit(repo, 'a', '第一张合成图', color='green')
     second = submit(repo, 'b', '新任务：合成图', parent=first['round_id'], color='purple', generate=True)
     assert second['state'] == 'completed' and len(second['round']['outputTaskIds']) == 1
     references = [repo.data_url(r['round']['inputImageIds'][0]) for r in (first, second)]
-    for index, number in enumerate(('1', '一')):
-        request = submit(repo, f'c-{index}', f'请参考第{number}轮的光线。', parent=second['round_id'])
+    for index, prompt in enumerate(prompts):
+        request = submit(repo, f'c-{index}', prompt, parent=second['round_id'])
         assert request['state'] == 'completed' and len(calls) == 3 + index
         target = request['round']['taskContext']['target']
         assert target['source']['kind'] == 'upload' and target['assetId'] == second['round']['inputImageIds'][0]
