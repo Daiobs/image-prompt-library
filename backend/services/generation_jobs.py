@@ -38,7 +38,7 @@ from backend.services.credential_safety import contains_embedded_credential, san
 from backend.services import generation_retry_lineage as lineage
 from backend.services.image_store import MAX_IMAGE_PIXELS, _atomic_write_bytes, _file_sha256, store_image
 from backend.services.agent_diagnostics import (
-    classify_failure, duration_ms, image_outcome_unknown, legacy_interruption, record_measurement, safe_diagnostics,
+    classify_failure, duration_ms, image_dispatch_possible, image_outcome_unknown, legacy_interruption, record_measurement, safe_diagnostics,
 )
 
 
@@ -426,6 +426,15 @@ def sanitize_generation_error(error: str) -> str:
     if _contains_sensitive_error_material(message):
         return "Generation failed; provider returned a credential-related error"
     return message[:1000]
+
+
+def _failure_message(provider, diagnostics, failure, error):
+    # Preserve the existing sanitized OAuth input and rate-limit explanations
+    # when attaching the newly recorded preflight / refusal evidence.
+    if not failure['outcomeUnknown'] and provider in OAUTH_IMAGE_PROVIDERS and (
+            diagnostics.get('category') == 'local_validation' or diagnostics.get('http_status') == 429):
+        return sanitize_generation_error(error)
+    return failure['message']
 
 
 def sanitize_generation_parameters(parameters: object, *, redact_image_data: bool = False) -> dict:
@@ -1604,7 +1613,7 @@ class GenerationJobRepository:
         redacted_error = sanitize_generation_error(error)
         with connect(self.library_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT status, metadata FROM generation_jobs WHERE id=?", (job_id,)).fetchone()
+            row = conn.execute("SELECT status, provider, metadata FROM generation_jobs WHERE id=?", (job_id,)).fetchone()
             if row is None:
                 raise KeyError(job_id)
             if row["status"] not in {"queued", "running", "failed"}:
@@ -1617,7 +1626,8 @@ class GenerationJobRepository:
             if diagnostics is not None:
                 metadata["error_diagnostics"] = safe_diagnostics(diagnostics)
                 metadata["failure"] = classify_failure(diagnostics)
-                redacted_error = metadata["failure"]["message"]
+                redacted_error = _failure_message(row["provider"], metadata["error_diagnostics"],
+                                                  metadata["failure"], redacted_error)
             if retry_after_seconds is not None:
                 metadata["retry_after_seconds"] = max(0, min(300, int(retry_after_seconds)))
             cursor = conn.execute(
@@ -2985,7 +2995,11 @@ class GenerationJobRepository:
                     raise GenerationJobConflict("Failed generation job has already been retried")
                 if original_metadata.get("_generation_preflight_failed") != job.metadata.get("_generation_preflight_failed"):
                     raise GenerationJobConflict("Another run already consumed this preflight retry")
-                original_metadata.pop("_generation_preflight_failed", None)
+                # Consume the single-use /run permission, but keep the evidence
+                # that this parent never dispatched for the child's lineage check.
+                if original_metadata.pop("_generation_preflight_failed", None) is True:
+                    if original_metadata.get("error_diagnostics") is None:
+                        original_metadata["error_diagnostics"] = {"category": "local_validation"}
                 original_metadata["retried_by_generation_job_id"] = retry_id
                 cursor = conn.execute(
                     """
@@ -3445,19 +3459,27 @@ class GenerationJobRepository:
                                               started_at=data.get("started_at"), error=data.get("error"))
             if interrupted and not isinstance(data["metadata"].get("error_diagnostics"), dict):
                 data["metadata"]["error_diagnostics"] = {"category": interrupted}
-        if isinstance(data['metadata'].get('error_diagnostics'), dict) or data['metadata'].get('restored_outcome_unknown'):
-            diagnostics = data['metadata'].get('error_diagnostics')
+        diagnostics = data['metadata'].get('error_diagnostics')
+        uncertain = data['status'] == 'failed' and image_outcome_unknown(
+            data['provider'], data['metadata'], started_at=data.get('started_at'), error=data.get('error'))
+        # An Agent link alone blocks unsafe replay but is not evidence of a paid
+        # dispatch. Preserve the historical status of never-started children.
+        if (isinstance(diagnostics, dict) or data['metadata'].get('restored_outcome_unknown')
+                or (uncertain and image_dispatch_possible(data['metadata'], data.get('started_at')))):
             failure = classify_failure(diagnostics)
-            if data['status'] == 'failed' and image_outcome_unknown(
-                    data['provider'], data['metadata'], started_at=data.get('started_at'), error=data.get('error')):
+            if uncertain:
                 failure['outcomeUnknown'] = True
                 if data['metadata'].get('restored_outcome_unknown'):
                     reason = '历史备份中的任务未重发，请核对备份后原请求是否已完成。'
                     failure.update(kind='unknown', message=reason, detail=reason, reasonProvided=True)
+                elif not diagnostics:
+                    reason = '任务缺少最终回执，请按创建时间和请求模型核对供应商记录，避免重复计费。'
+                    failure.update(kind='unknown', message=reason, detail=reason, reasonProvided=True)
             data['metadata']['failure'] = failure
+            # An empty allowlist means that no HTTP receipt was available.
             data['metadata']['error_diagnostics'] = safe_diagnostics(diagnostics)
-            if data.get('error'):
-                data['error'] = failure['message']
+            if data.get('error') and (diagnostics is not None or data['metadata'].get('restored_outcome_unknown')):
+                data['error'] = _failure_message(data['provider'], data['metadata']['error_diagnostics'], failure, data['error'])
         record = GenerationJobRecord(**data)
         from backend.services.generation_result_recovery import describe_evidence
         if (record.status not in {'succeeded','accepted'}

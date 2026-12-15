@@ -325,7 +325,7 @@ def test_cache_lock_wait_has_deadline_and_does_not_start_query(monkeypatch):
 def test_budget_is_rechecked_after_lock_acquisition_even_on_cache_hit(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(direct.time, "monotonic", lambda: clock[0])
-    direct._cache["synthetic.example.invalid"] = (200.0, "192.168.20.50")
+    direct._cache[("synthetic.example.invalid", False)] = (200.0, ("192.168.20.50", None))
     releases = []
     class BoundaryLock:
         def acquire(self, *, timeout):
@@ -445,3 +445,103 @@ def test_failed_native_fallback_does_not_connect_cache_or_retry(monkeypatch, fai
         api_network._DirectBackend(Backend()).connect_tcp('synthetic.example.invalid', 443, timeout=3)
     assert str(caught.value) == direct._NO_ROUTE
     assert len(calls) == 2 and not direct._cache
+
+
+@pytest.mark.parametrize("wmi", [True, False])
+def test_fake_ip_https_uses_adapter_dns_and_one_verified_post(monkeypatch, wmi):
+    from backend.services import api_network
+    from test_image_download_network import RecordingBackend, RecordingStream, OK
+
+    data = inventory(["198.18.0.20"])
+    replies = [data] if wmi else [dict(targetAddresses=data["targetAddresses"], inventoryAvailable=False), data]
+    replies.append(["93.184.216.34"])
+    calls = stub_query(monkeypatch, iter(replies).__next__)
+    stream = RecordingStream([OK])
+    backend = RecordingBackend(stream)
+    url = "https://api.example.org:9443/v1/images/generations?secret=private-path"
+    with api_network.create_api_client({}, timeout=4) as client:
+        client._transport._pool._network_backend.backend = backend
+        assert client.post(url, content=b"sample").status_code == 200
+    assert len(calls) == len(replies) and 0 < calls[-1][1]["timeout"] <= calls[0][1]["timeout"] <= 4
+    script = base64.b64decode(calls[-1][0][-1]).decode("utf-16-le")
+    assert "Resolve-DnsName" in script and "-TcpOnly" in script and "-DnsOnly" in script
+    assert "192.168.20.50" in script and "private-path" not in script
+    assert len(backend.connections) == 1 and backend.connections[0][:2] == ("93.184.216.34", 9443)
+    assert backend.connections[0][3] == "192.168.20.50"
+    assert stream.tls_names == ["api.example.org"]
+    assert b"Host: api.example.org:9443\r\n" in b"".join(stream.writes)
+    assert sum(chunk.startswith(b"POST ") for chunk in stream.writes) == 1
+    # A fallback result must never authorize unencrypted traffic, even on the same port.
+    strict = stub_query(monkeypatch, data)
+    with api_network.create_api_client({}, timeout=4) as client:
+        client._transport._pool._network_backend.backend = backend
+        with pytest.raises(api_network.ApiNetworkError, match="Fake-IP"):
+            client.post(url.replace("https:", "http:"), content=b"sample")
+    assert len(strict) == 1 and len(backend.connections) == 1
+
+
+@pytest.mark.parametrize("answers", [
+    [], ["198.19.1.1"], ["127.0.0.1"], ["169.254.169.254"], ["10.1.2.3", "93.184.216.34"],
+    ["::ffff:93.184.216.34"], ["224.0.0.1"], ["2001:2::1"], ["bad"], ["8.8.8.8"] * 129,
+])
+def test_fake_ip_unverified_adapter_answers_never_open_a_socket(monkeypatch, answers):
+    from backend.services import api_network
+
+    calls = stub_query(monkeypatch, iter([inventory(["198.18.0.3"]), answers]).__next__)
+    with api_network.create_api_client({}, timeout=3) as client:
+        backend = client._transport._pool._network_backend.backend
+        monkeypatch.setattr(backend, "connect_tcp", lambda *a, **k: pytest.fail("Unexpected connection"))
+        with pytest.raises(api_network.ApiNetworkError, match="Fake-IP"):
+            client.post("https://api.example.org/images", content=b"sample")
+    assert len(calls) == 2 and not direct._cache
+
+
+@pytest.mark.parametrize("host,targets", [
+    ("device", ["198.18.0.1"]), ("printer.local", ["198.18.0.1"]),
+    ("api.example.org", ["198.18.0.1", "10.0.0.1"]), ("api.example.org", ["198.18.0.1", "8.8.8.8"]),
+])
+def test_private_name_or_mixed_fake_ip_does_not_query_another_resolver(monkeypatch, host, targets):
+    from backend.services import api_network
+
+    calls = stub_query(monkeypatch, inventory(targets))
+    with api_network.create_api_client({}, timeout=3) as client:
+        with pytest.raises(api_network.ApiNetworkError, match="Fake-IP"):
+            client.get(f"https://{host}/models")
+    assert len(calls) == 1 and not direct._cache
+
+
+def test_adapter_query_uses_remaining_budget_and_does_not_cache_failures(monkeypatch):
+    clock, budgets = [0.0], []
+    monkeypatch.setattr(direct.time, "monotonic", lambda: clock[0])
+
+    def query(args, **kwargs):
+        budgets.append(kwargs["timeout"])
+        clock[0] += .3
+        value = inventory(["198.18.0.7"]) if len(budgets) == 1 else ["93.184.216.34"]
+        return SimpleNamespace(returncode=0, stdout=json.dumps(value).encode())
+
+    monkeypatch.setattr(direct.subprocess, "run", query)
+    with pytest.raises(direct.DirectRouteError):
+        direct.direct_route("https://api.example.org", timeout=.5, pin_https=True)
+    assert budgets == pytest.approx([.5, .2]) and not direct._cache
+
+
+def test_ambiguous_route_stops_before_adapter_dns(monkeypatch):
+    payload = inventory(["198.18.0.7"])
+    second_interface(payload, metric=30)
+    calls = stub_query(monkeypatch, payload)
+    with pytest.raises(direct.DirectRouteError, match="物理直连"):
+        direct.direct_route("https://api.example.org", timeout=3, pin_https=True)
+    assert len(calls) == 1 and not direct._cache
+
+
+def test_ipv6_only_adapter_uses_aaaa_and_caches_the_pair(monkeypatch):
+    payload = inventory(["2001:2::42"])
+    payload["routes"] = []
+    add_ipv6(payload)
+    destination = "2001:4860:4860::8888"
+    calls = stub_query(monkeypatch, iter([payload, [destination]]).__next__)
+    for _ in range(2):
+        assert direct.direct_route("https://api.example.org", timeout=3, pin_https=True) == (
+            "2001:4860:1234::20", destination)
+    assert len(calls) == 2 and "-Type AAAA" in base64.b64decode(calls[-1][0][-1]).decode("utf-16-le")

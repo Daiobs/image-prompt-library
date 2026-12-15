@@ -767,7 +767,7 @@ class OpenAICodexNativeProvider:
         if not prompt:
             raise GenerationJobConflict("Generation prompt is required")
         repo.mark_running(job_id, queued_only=True, allow_preflight_retry=allow_preflight_retry)
-        result_category = None
+        result_category = "local_validation"
         try:
             parameters = job.parameters or {}
             requested_aspect_ratio = _normalize_requested_aspect_ratio(
@@ -783,6 +783,7 @@ class OpenAICodexNativeProvider:
             quality = normalize_codex_quality(parameters.get("quality"))
             image_model = normalize_codex_image_model(job.model or parameters.get("image_model"))
             input_images = self._input_image_data_urls(job, Path(library_path))
+            result_category = None
             image_b64, reported = self._collect_image(
                 effective_prompt,
                 size=size,
@@ -824,7 +825,7 @@ class OpenAICodexNativeProvider:
             repo.mark_failed(job_id, str(exc), diagnostics=oauth_image_failure(exc, result_category))
             raise
         except CodexNativeRateLimitError as exc:
-            failed = repo.mark_failed(job_id, str(exc), exc.retry_after_seconds)
+            failed = repo.mark_failed(job_id, str(exc), exc.retry_after_seconds, diagnostics={"http_status": 429})
             repo.record_provider_rate_limit(PROVIDER_ID, exc.retry_after_seconds)
             raise CodexNativeRateLimitError(
                 failed.error or "Generation is temporarily rate limited",
@@ -962,7 +963,11 @@ class OpenAICodexNativeProvider:
         return "".join(deltas) or completed_text
 
     def _collect_image(self, prompt: str, *, size: str | None, quality: str, image_model: str, input_images: list[dict[str, Any]] | None = None) -> tuple[str, dict[str, Any]]:
-        access_token = self.auth_store.read_tokens()["access_token"]
+        try:
+            access_token = self.auth_store.read_tokens()["access_token"]
+        except CodexNativeAuthError as exc:
+            exc.image_diagnostics = {"category": "local_validation"}
+            raise
         payload: dict[str, Any] = {
             "prompt": prompt,
             "model": image_model,
@@ -994,7 +999,7 @@ class OpenAICodexNativeProvider:
                     message,
                     retry_after_seconds=parse_retry_after_seconds(response.headers.get("Retry-After")),
                 )
-            raise CodexNativeAuthError(message)
+            raise CodexNativeAuthError(message, image_diagnostics={"http_status": response.status_code})
         try:
             body = response.json()
         except ValueError as exc:

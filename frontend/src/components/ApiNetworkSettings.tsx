@@ -22,7 +22,7 @@ const labels = {
   zh_hans: {
     title: '网络连接', direct: '直连（默认）', environment: '跟随运行环境', proxy: '指定代理',
     scope: '作用于运行本项目的电脑或服务器。',
-    directHelp: '直连不改写系统路由。Windows 自动确认物理出口；无法确认时会报错。',
+    directHelp: '直连不改写系统路由。Windows 遇到 Fake-IP 时会尝试用物理网卡的 DNS 查询 HTTPS 接口域名。无法确认直连时会停止发送。',
     environmentHelp: '沿用运行环境的代理、VPN 或部署配置。',
     proxyLabel: '代理地址', proxyHelp: '支持 HTTP / HTTPS / SOCKS5 / SOCKS5H，可包含账号密码。留空保留已保存地址。',
     saved: '已保存', show: '显示代理地址', hide: '隐藏代理地址', clear: '清除已保存代理', undo: '撤销清除',
@@ -31,7 +31,7 @@ const labels = {
   zh_hant: {
     title: '網路連線', direct: '直連（預設）', environment: '跟隨執行環境', proxy: '指定代理',
     scope: '作用於執行本專案的電腦或伺服器。',
-    directHelp: '直連不改寫系統路由。Windows 自動確認實體出口；無法確認時會報錯。',
+    directHelp: '直連不改寫系統路由。Windows 遇到 Fake-IP 時會嘗試用實體網卡的 DNS 查詢 HTTPS 介面網域。無法確認直連時會停止傳送。',
     environmentHelp: '沿用執行環境的代理、VPN 或部署設定。',
     proxyLabel: '代理位址', proxyHelp: '支援 HTTP / HTTPS / SOCKS5 / SOCKS5H，可包含帳號密碼。留空保留已儲存位址。',
     saved: '已儲存', show: '顯示代理位址', hide: '隱藏代理位址', clear: '清除已儲存代理', undo: '復原清除',
@@ -40,7 +40,7 @@ const labels = {
   en: {
     title: 'Network connection', direct: 'Direct (default)', environment: 'Follow runtime environment', proxy: 'Use a proxy',
     scope: 'Applies to the computer or server running this application.',
-    directHelp: 'Direct mode does not change system routes. Windows selects a confirmed physical connection, or reports an error if none can be confirmed.',
+    directHelp: 'Direct mode does not change system routes. On Windows, Fake-IP may trigger an HTTPS API hostname lookup through the physical adapter’s DNS. Unverified routes stop before submission.',
     environmentHelp: 'Use the runtime environment’s proxy, VPN or deployment configuration.',
     proxyLabel: 'Proxy address', proxyHelp: 'Supports HTTP / HTTPS / SOCKS5 / SOCKS5H, including credentials. Leave blank to keep the saved address.',
     saved: 'Saved', show: 'Show proxy address', hide: 'Hide proxy address', clear: 'Clear saved proxy', undo: 'Undo removal',

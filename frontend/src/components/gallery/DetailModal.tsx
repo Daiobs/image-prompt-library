@@ -102,7 +102,12 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
   const inputs = recipeInputs(job, mediaUrl);
   const requested = { ...job.parameters, ...record(job.metadata?.requested) };
   const recovery = localResultRecovery(job);
-  const unknown = job.status === 'failed' && record(job.metadata?.failure).outcomeUnknown === true;
+  const failure = record(job.metadata?.failure);
+  const unknown = job.status === 'failed' && failure.outcomeUnknown === true;
+  // Legacy errors can recommend a retry even when there is no final receipt.
+  const errorMessage = unknown
+    ? (typeof failure.message === 'string' && failure.message.trim() || t('generationOutcomeUnknown'))
+    : job.error;
   const status = localResultRecoveryLabel(job) || (unknown ? '结果待核对' : galleryStatus[job.status] || job.status);
   const actualSize = canUse && job.result_width && job.result_width > 0 && job.result_height && job.result_height > 0
     ? `${job.result_width} × ${job.result_height}` : '';
@@ -190,7 +195,7 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
                 {parameterRows.map(([label, value]) => <div key={String(label)}><dt>{label}</dt><dd>{parameter(value)}</dd></div>)}
               </dl>
             </section>
-            {recovery ? <LocalResultRecovery job={job} onRecovered={onChange} onRefreshRequired={() => onChange()}/> : job.error && <p className="pg-error" role="alert">{job.error}</p>}
+            {recovery ? <LocalResultRecovery job={job} onRecovered={onChange} onRefreshRequired={() => onChange()}/> : errorMessage && <p className="pg-error" role="alert">{errorMessage}</p>}
             {!recovery && <GenerationResultSummary job={job} t={t}/>}
             {inputs.length > 0 && <section className="pg-detail-section" aria-label="原始参考"><h3>原始参考</h3><div className="pg-input-images">{inputs.map((input, index) => <div key={input.id}>{input.previewUrl ? <img src={input.previewUrl} alt={`原始参考 ${index + 1}`}/> : <span>参考图缺失</span>}<span title={input.name}>{index + 1}. {input.name}</span></div>)}</div></section>}
             <details className="pg-detail-provenance"><summary>请求配方与来源</summary><dl><dt>供应商</dt><dd>{parameter(job.parameters?.compatible_profile_name || job.provider)}</dd><dt>请求模型</dt><dd>{parameter(job.model)}</dd><dt>任务 ID</dt><dd>{job.id}</dd></dl><pre>{JSON.stringify(job.parameters, null, 2)}</pre></details>

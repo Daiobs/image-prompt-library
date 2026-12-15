@@ -153,6 +153,11 @@ def test_preflight_retry_and_run_share_one_claim(tmp_path, monkeypatch, race):
         assert repo.list_jobs().total == 1
     else:
         retry = repo.retry_failed_job(job.id)
+        parent = repo.get_job(job.id)
+        assert "_generation_preflight_failed" not in parent.metadata
+        assert parent.metadata["error_diagnostics"] == {"category": "local_validation"}
+        assert parent.metadata["failure"]["outcomeUnknown"] is False
+        assert "error_diagnostics" not in retry.metadata
         assert queue._run_provider_job(library, retry.id, retry.provider).status == "succeeded"
         if race == "legacy-marker":
             # Earlier versions did not remove the flag on the original.

@@ -179,6 +179,7 @@ def test_new_protocol_profile_round_trip_through_http_does_not_generate(repo):
 ])
 def test_explicit_cross_protocol_retry_reuses_confirmed_prompt_and_pixels_without_text_planning(repo, monkeypatch, source_protocol, target_protocol):
     from backend.services.agent_image_retry import AgentImageRetryRepository, AgentImageRetryCreate, run_agent_image_retry
+    from backend.services.generation_queue import drain_generation_jobs, open_generation_queue
     store = configure_native(repo, source_protocol)
     value, _ = prepare(repo, refs=2)
     value['params'] = {'size': 'auto', 'quality': 'auto', 'output_format': 'auto', 'provider_options': {}}
@@ -198,6 +199,10 @@ def test_explicit_cross_protocol_retry_reuses_confirmed_prompt_and_pixels_withou
     execution.run_request(repo.library, 'direct')
     source_id = repo.request('direct')['round']['outputTaskIds'][0]
     assert repo.jobs.get_job(source_id).status == 'failed' and len(calls) == 1
+    # The terminal row is visible before the worker's final queue scan.
+    # Let that scan finish before this test dispatches the retry itself.
+    drain_generation_jobs(repo.library)
+    open_generation_queue(repo.library)
     target_model = 'gemini-nano-banana-2.1' if target_protocol == 'gemini_native' else 'doubao-seedream-5-0-lite-260128'
     store.save({'protocol': target_protocol, 'base_url': 'http://127.0.0.1:1',
                 'api_key': 'synthetic-retry-only-key', 'model': target_model}, profile_id='retry_native')

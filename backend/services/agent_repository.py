@@ -35,7 +35,7 @@ ROUND_MENTION = re.compile(r"@(?:第)?(\d+)轮图(\d+)")
 REF_TAG = re.compile(r'<ref\b[^>]*\bid=[\"\'](round-\d+-(?:image|reference)-\d+)[\"\'][^>]*\s*/?>')
 
 
-def _request_outcome(request, round_data=None):
+def _request_outcome(request, round_data=None, *, last_completed_step=None):
     """Read old Native failures conservatively without changing stored history."""
     error = request.get('error') or {}
     diagnostics = safe_diagnostics(error.get('diagnostics'))
@@ -59,15 +59,27 @@ def _request_outcome(request, round_data=None):
     step = (request.get('usage') or {}).get('responseStepsStarted')
     timings = (turn.get('execution') or {}).get('modelSteps', [])
     last = next((s for s in timings if s['step'] == step), {})
-    if last.get('state') == 'completed':
+    if (last.get('state') == 'completed' or (step is not None and last_completed_step == step)
+            or any(s['step'] == step and s['state'] == 'completed' for s in request.get('steps', []))):
         return stored
     receipts = (turn.get('responseDetails') or {}).get('steps', [])
-    # A stream error may be the only receipt when optional timings failed.
-    if (diagnostics.get('error')
-            or any(last.get(key) is not None for key in ('headersMs', 'firstEventMs', 'responseMs'))
-            or any(s.get('id') == f'model:{step}' and s.get('responseId') for s in receipts)):
+    # Old preflight errors could have only a preparation measurement. A
+    # transport observation, even a zero value, invalidates that inference.
+    if any(diagnostics.get(key) is not None for key in ('error', 'request_id', 'http_status', 'response_transport')):
         return 'unknown'
-    return stored
+    if any(last.get(key) is not None for key in
+           (*timing.TRANSPORT_TIMINGS, 'requestBytes', 'headersMs', 'firstEventMs', 'responseMs')):
+        return 'unknown'
+    for receipt in receipts:
+        if receipt.get('id') != f'model:{step}':
+            continue
+        usage = receipt.get('usage')
+        if (receipt.get('responseId') or receipt.get('model') or receipt.get('summaries')
+                or (isinstance(usage, dict) and any(v is not None for v in usage.values()))):
+            return 'unknown'
+    if step == 0 or (last.get('state') == 'interrupted' and last.get('preparationMs') is not None):
+        return stored
+    return 'unknown'
 
 
 def milliseconds():
@@ -1675,7 +1687,9 @@ class AgentRepository:
             historical_requests = {row['id']: {**dict(row), 'body': json.loads(row['body']), 'frozen': json.loads(row['frozen']),
                                                 'usage': json.loads(row['usage']), 'error': json.loads(row['error']) if row['error'] else None}
                                    for row in conn.execute('SELECT id,state,stop_requested,updated_at,upstream_outcome,body,error,frozen,usage FROM agent_requests WHERE conversation_id=?', (cid,))}
-            completed_text = {row[0] for row in conn.execute("SELECT DISTINCT s.request_id FROM agent_steps s JOIN agent_requests r ON r.id=s.request_id WHERE r.conversation_id=? AND s.state='completed'", (cid,))}
+            completed_text = dict(conn.execute(
+                "SELECT s.request_id, MAX(s.step) FROM agent_steps s JOIN agent_requests r ON r.id=s.request_id "
+                "WHERE r.conversation_id=? AND s.state='completed' GROUP BY s.request_id", (cid,)))
             task = editing.current_task(conversation, rounds, conversation['active_round_id'])
             for round_data in rounds:
                 own = historical_requests.get(round_data["requestId"], {})
@@ -1714,7 +1728,7 @@ class AgentRepository:
                 assets["output_" + jid] = self.image("output_" + jid)
             own_request = historical_requests.get(r['requestId'])
             if own_request:
-                outcome = _request_outcome(own_request, r)
+                outcome = _request_outcome(own_request, r, last_completed_step=completed_text.get(r['requestId']))
                 if any(job['status'] == 'cancelled' and image_job_outcome_unknown(
                         job['status'], job['provider'], job['metadata'], started_at=job['started_at'])
                        for jid in r['outputTaskIds'] if (job := jobs.get(jid))):
@@ -1806,8 +1820,9 @@ class AgentRepository:
             lineage.project_retries(conn, request['conversation_id'], [round_data], round_id=request['round_id'])
             round_data['modelInfo'] = model_info(request['frozen'], round_data)
             request['round'] = round_data
-            completed_text = {request_id} if conn.execute("SELECT 1 FROM agent_steps WHERE request_id=? AND state='completed' LIMIT 1",
-                                                         (request_id,)).fetchone() else set()
+            completed_text = dict(conn.execute(
+                "SELECT request_id, MAX(step) FROM agent_steps WHERE request_id=? AND state='completed' GROUP BY request_id",
+                (request_id,)))
             task = editing.current_task(conversation, [round_data], request['round_id'])
         return limited_view(self._public_snapshot(conversation, [round_data], request, {request_id: request}, completed_text, task))
 

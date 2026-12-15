@@ -56,6 +56,12 @@ def test_native_unconfirmed_receipt_blocks_paid_regeneration(repo, monkeypatch, 
     ('native', True, 'stream', True),
     ('native', True, 'stream_no_timing', True),
     ('native', True, 'earlier_completed', True),
+    ('native', True, 'no_receipt', True),
+    ('native', True, 'upload_only', True),
+    ('native', True, 'bytes_only', True),
+    ('native', True, 'request_id_only', True),
+    ('native', True, 'usage_only', True),
+    ('native', True, 'durable_completed', False),
     ('native', True, 'preflight', False),
     ('native', True, 'completed', False),
     ('native', True, 'rejected', False),
@@ -76,12 +82,21 @@ def test_old_native_receipt_uses_original_authorization_and_last_step(repo, monk
         repo.record_execution('request', step=1, state='completed', responseMs=1)
     repo.record_response_details('request', step, {'id': 'resp_test'} if proof == 'response_id' else {})
     fields = {'stream': {'firstEventMs': 0}, 'preflight': {'preparationMs': 1}, 'response_id': {}}
-    if proof != 'stream_no_timing':
+    if proof == 'durable_completed':
+        with connect(repo.library) as conn:
+            conn.execute("UPDATE agent_steps SET state='completed' WHERE request_id='request' AND step=?", (step,))
+    if proof == 'usage_only':
+        repo.record_response_details('request', step, {'usage': {'output_tokens': 0}})
+    fields.update(upload_only={'preparationMs': 1, 'uploadMs': 0}, usage_only={'preparationMs': 1},
+                  bytes_only={'preparationMs': 1, 'requestBytes': 1024}, request_id_only={'preparationMs': 1})
+    if proof not in ('stream_no_timing', 'no_receipt', 'durable_completed'):
         repo.record_execution('request', step=step, state='completed' if proof == 'completed' else 'interrupted',
                               **fields.get(proof, {'headersMs': 0}))
     diagnostics = {'category': 'unknown'}
     if proof in ('stream', 'stream_no_timing'):
         diagnostics['error'] = {'code': 'unrecognized'}
+    if proof == 'request_id_only':
+        diagnostics['request_id'] = 'synthetic-provider-id'
     if proof == 'rejected':
         diagnostics['error'] = {'code': 'moderation_blocked'}
     repo.update('request', state='failed', outcome='known', error={
@@ -96,6 +111,23 @@ def test_old_native_receipt_uses_original_authorization_and_last_step(repo, monk
         assert turn['failure']['outcomeUnknown'] is blocked
     regenerate(repo, monkeypatch, 'request', allowed=not blocked)
     assert repo.request('request') == before
+
+
+def test_native_failed_measurement_before_http_is_known_without_step_timings(repo, monkeypatch):
+    set_mode(repo, 'native')
+    repo.create_round('conversation', body(repo))
+    calls = []
+    monkeypatch.setattr(httpx, 'HTTPTransport', lambda **kw: httpx.MockTransport(lambda req: calls.append(req)))
+
+    def fail_before_http(*args):
+        raise OSError('Synthetic local instrumentation failure')
+
+    monkeypatch.setattr(execution.timing, 'ModelTiming', fail_before_http)
+    execution.run_request(repo.library, 'request')
+    assert not calls
+    assert repo.request('request')['error']['diagnostics']['category'] == 'local_validation'
+    assert repo.snapshot('conversation')['request']['upstreamOutcome'] == 'known'
+    regenerate(repo, monkeypatch, 'request', allowed=True)
 
 
 @pytest.mark.parametrize('wire', ['failed', 'incomplete', 'cancelled', 'response.failed', 'response.incomplete'])

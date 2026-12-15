@@ -90,6 +90,42 @@ def test_queued_batch_never_sends_to_a_different_target(profiles, preset, change
     assert not calls and repo.list_jobs().total == 3
 
 
+@pytest.mark.parametrize('provider', ['openai_compatible', 'openai_codex_oauth_native', 'xai_grok_oauth'])
+def test_started_gallery_job_with_missing_receipt_is_not_paid_again(profiles, monkeypatch, provider):
+    library, _, repo = profiles
+    job = repo.create_job(GenerationJobCreate(provider=provider, prompt_text='Synthetic'))
+    repo.mark_running(job.id)
+    # Old rows only saved the error text. Even a rejection-like string is not a receipt.
+    repo.mark_failed(job.id, '429 too many requests')
+    with connect(library) as conn:
+        before = conn.execute('SELECT metadata FROM generation_jobs WHERE id=?', (job.id,)).fetchone()[0]
+    enqueued = []
+    monkeypatch.setattr('backend.routers.generation_jobs.enqueue_generation_jobs',
+                        lambda *args, **kw: enqueued.append(args))
+    client = TestClient(create_app(library))
+    path = f'/api/generation-jobs/{job.id}'
+    for view in (client.get(path).json(), client.get('/api/generation-jobs').json()['jobs'][0]):
+        assert view['metadata']['failure']['outcomeUnknown'] is True
+        assert '回执' in view['metadata']['failure']['detail']
+    assert client.post(path + '/retry').status_code == 409
+    with pytest.raises(GenerationJobConflict):
+        repo.mark_running(job.id)
+    assert not enqueued and repo.list_jobs().total == 1
+    with connect(library) as conn:
+        assert conn.execute('SELECT metadata FROM generation_jobs WHERE id=?', (job.id,)).fetchone()[0] == before
+
+
+def test_old_gallery_provider_timing_without_start_time_is_dispatch_evidence(profiles):
+    library, _, repo = profiles
+    job = repo.create_job(GenerationJobCreate(provider='openai_compatible', prompt_text='Synthetic'))
+    repo.record_execution(job.id, 'failed', providerMs=0)
+    repo.mark_failed(job.id, 'Missing receipt')
+    missing = repo.get_job(job.id)
+    assert missing.started_at is None and missing.metadata['failure']['outcomeUnknown'] is True
+    with pytest.raises(GenerationJobConflict):
+        repo.retry_failed_job(job.id)
+
+
 def test_retry_rechecks_latest_failure_under_writer_lock(profiles, monkeypatch):
     _, _, repo = profiles
     job = repo.create_job(GenerationJobCreate(provider='openai_compatible', prompt_text='Synthetic'))
