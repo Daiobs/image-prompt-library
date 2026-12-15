@@ -27,7 +27,7 @@ from backend.services.agent_repository import (
 from backend.services.agent_skills import default_skill_sections, read_agent_skill, skill_catalog_instructions, skill_tool, validated_skill_preloads
 from backend.services.agent_responses import (
     MAX_RESPONSE_BYTES, ResponseOutput, TerminalResponseError, response_stream, validate_response_payload, read_native_response, response_failure,
-    redact, safe_output, merge_output, output_text,
+    redact, safe_output, merge_output, output_text, has_answer_text,
 )
 from backend.services.agent_protocol import function_tool, native_image_parameters, tools_for, response_body
 from backend.services.agent_context_pipeline import (
@@ -37,7 +37,7 @@ from backend.services.providers.registry import text_provider_for_profile
 from backend.services import agent_execution_timing as timing
 from backend.services import agent_editing_task as editing
 from backend.services.agent_diagnostics import (
-    classify_failure, image_job_outcome_unknown, network_configuration_diagnostics, safe_diagnostics,
+    MISSING_FINAL_ANSWER, classify_failure, image_job_outcome_unknown, network_configuration_diagnostics, safe_diagnostics,
 )
 from backend.services.api_network import ApiNetworkError, create_api_client
 from backend.services.agent_image_inputs import encode_verified_image
@@ -446,7 +446,7 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
                 job = native_image(repo, request_id, step, item, refs, [secret], native_context=native_context, terminal=True, request_snapshot=request)
                 if duration is not None and job:
                     repo.jobs.record_execution(job.id, providerMs=duration)
-        if output:
+        if "output" in payload:
             combined = output_state.complete(output)
             repo.update(request_id, output=combined, text=output_text(combined))
         repo.record_execution(request_id, add=True, resultProcessingMs=timing.elapsed(result_started))
@@ -845,10 +845,10 @@ def run_request(library, request_id):
     from backend.services.generation_queue import _provider_slots
     repo = AgentRepository(library)
     try:
-        direct_request = repo.request(request_id)
-        if direct_request['round'].get('kind') == 'prompt_execution':
-            if direct_request['state'] not in ACTIVE_STATES:
-                return
+        initial = repo.request(request_id)
+        if initial['state'] not in ACTIVE_STATES:
+            return  # A duplicate worker cannot replace the terminal receipt.
+        if initial['round'].get('kind') == 'prompt_execution':
             from backend.services.agent_recipe_execution import run_execution
             run_execution(repo, request_id)
             return
@@ -863,14 +863,19 @@ def run_request(library, request_id):
                 if any(c.get("call_id") not in paired for c in calls):
                     execute_calls(repo, request_id, pending["step"], output, refs_for_request(repo, request))
                     request = check_active(repo, request_id)
+                # Only this step's last version of each message can finish the answer.
+                messages = merge_output([], [item for item in output if item.get('type') == 'message'])
+                has_answer = has_answer_text(messages)
                 state_answer_complete = (calls and all(c.get('name') == 'update_task_context' for c in calls)
-                    and bool(output_text([item for item in output if item.get('phase') != 'commentary']).strip())
+                    and has_answer
                     and all('error' not in json.loads(o.get('output', '{}'))
                         for o in request['round']['responseOutput'] if o.get('type') == 'function_call_output' and o.get('call_id') in {c.get('call_id') for c in calls}))
                 if not calls or state_answer_complete or generation_finishes_request(repo, request, calls):
                     current_jobs = [repo.jobs.get_job(jid) for jid in request['round']['outputTaskIds']]
                     if any(job.status not in {"succeeded", "accepted"} for job in current_jobs):
                         raise AgentError("image_job_failed", timing.image_failure_message(current_jobs))
+                    if not current_jobs and not has_answer:
+                        raise AgentError("missing_final_answer", MISSING_FINAL_ANSWER)
                     repo.update(request_id, state="completed", outcome="known")
                     return
             if request["usage"]["responseStepsStarted"] >= request["body"]["authorization"]["maxToolRounds"]:
@@ -932,7 +937,9 @@ def run_request(library, request_id):
                 # Save the decision with the failure, independent of optional
                 # timings and without copying a supplier's raw response.
                 error['responseTerminal'] = True
-            repo.update(request_id, state=state, error=error)
+            # Preserve earlier messages and tool receipts in responseOutput,
+            # without publishing their drafts as an answer to this request.
+            repo.update(request_id, state=state, error=error, text='' if code == 'missing_final_answer' else None)
         # Optional diagnostics are last. Even another instrumentation error
         # must leave the request and its claimed jobs in durable terminal states.
         for jid in failed_native:

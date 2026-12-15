@@ -15,7 +15,7 @@ from backend.db import connect
 from backend.main import create_app
 from backend.services.agent_execution import create_image_job
 from backend.services.agent_image_retry import AgentImageRetryCreate, AgentImageRetryRepository
-from backend.services.agent_repository import AgentError, AgentRepository
+from backend.services.agent_repository import AgentError, AgentRepository, profile_digest
 from backend.services.generation_jobs import GenerationJobConflict
 from backend.services.generation_queue import _run_provider_job
 from backend.services.openai_compatible import OpenAICompatibleConfig, OpenAICompatibleProvider
@@ -662,6 +662,91 @@ def test_retry_native_single_forced_tool_preserves_prompt_references_and_current
     with connect(repo.library) as conn:
         assert conn.execute('SELECT COUNT(*) FROM agent_tool_jobs WHERE job_id=?', (created['id'],)).fetchone()[0] == 0
     assert not image_calls
+
+
+@pytest.mark.parametrize('source', ['native'], indirect=True)
+@pytest.mark.parametrize('replacement', [
+    {'service_preset': 'muse', 'service_preset_mode': 'manual'},
+    {'protocol': 'gemini_native'}, {'protocol': 'seedream_native'},
+])
+def test_native_retry_rejects_changed_text_capability_before_creating_or_dispatching(source, monkeypatch, replacement):
+    client, repo, original, body, image_calls = source
+    repo.jobs.mark_running(original.id)
+    repo.jobs.stage_result(original.id, image_bytes('yellow'), 'original.png')
+    store = OpenAICompatibleConfig(library_path=repo.library)
+    store.save({**replacement, 'api_key': 'mock-new'}, profile_id='mock')
+    assert client.get('/api/agent/config').json()['revision'] == body['configRevision']
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(400, json={'error': {'code': 'unexpected'}})
+
+    mock_native_client(monkeypatch, handler)
+    response = post(source)
+    assert calls == image_calls == []
+    assert response.status_code == 400 and response.json()['detail']['code'] == 'capability_unsupported'
+    with connect(repo.library) as conn:
+        assert [row['id'] for row in conn.execute('SELECT id FROM generation_jobs')] == [original.id]
+    assert client.get('/api/generation-jobs/retry-submissions/retry-1', params={'conversation_id': 'conv'}).status_code == 404
+    assert repo.jobs.get_job(original.id).status == 'succeeded'
+
+
+@pytest.mark.parametrize('source', ['native'], indirect=True)
+def test_legacy_native_retry_queued_with_muse_digest_never_posts(source, monkeypatch):
+    client, repo, _, _, image_calls = source
+    created = post(source).json()['job']
+    store = OpenAICompatibleConfig(library_path=repo.library)
+    store.save({'service_preset': 'muse', 'service_preset_mode': 'manual'}, profile_id='mock')
+    # Recreate a pre-fix queued job whose connection digest still matches.
+    metadata = repo.jobs.get_job(created['id']).metadata
+    metadata['agentRetry']['profileDigest'] = profile_digest(store.read('mock'))
+    with connect(repo.library) as conn:
+        conn.execute('UPDATE generation_jobs SET metadata=? WHERE id=?', (json.dumps(metadata), created['id']))
+    calls = []
+    mock_native_client(monkeypatch, lambda request: calls.append(request.url.path) or httpx.Response(400))
+    with pytest.raises(AgentError) as exc:
+        _run_provider_job(repo.library, created['id'], created['provider'])
+    assert calls == image_calls == []
+    assert exc.value.code == 'capability_unsupported'
+    receipt = client.get('/api/generation-jobs/retry-submissions/retry-1', params={'conversation_id': 'conv'})
+    assert receipt.status_code == 200 and receipt.json()['job']['status'] == 'failed'
+
+
+@pytest.mark.parametrize('source', ['native'], indirect=True)
+def test_native_retry_replays_receipt_after_same_profile_becomes_muse_without_new_post(source, monkeypatch):
+    client, repo, _, body, image_calls = source
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json={'id': 'result', 'status': 'completed', 'output': [
+            {'id': 'call', 'type': 'image_generation_call', 'status': 'completed',
+             'result': base64.b64encode(image_bytes('green')).decode()}]})
+
+    mock_native_client(monkeypatch, handler)
+    created = post(source).json()['job']
+    assert _run_provider_job(repo.library, created['id'], created['provider']).status == 'succeeded'
+    OpenAICompatibleConfig(library_path=repo.library).save(
+        {'service_preset': 'muse', 'service_preset_mode': 'manual'}, profile_id='mock')
+    for receipt in (post(source), client.get('/api/generation-jobs/retry-submissions/retry-1', params={'conversation_id': 'conv'})):
+        assert receipt.status_code == 200 and receipt.json()['job']['id'] == created['id']
+        assert receipt.json()['job']['status'] == 'succeeded'
+    assert post(source, {**body, 'retryId': 'another'}).status_code == 400
+    assert calls == ['/v1/responses'] and not image_calls
+
+
+def test_hybrid_retry_keeps_muse_images_channel_without_responses(source):
+    _, repo, _, body, image_calls = source
+    OpenAICompatibleConfig(library_path=repo.library).save(
+        {'service_preset': 'muse', 'service_preset_mode': 'manual', 'model': 'muse-image'}, profile_id='mock-b')
+    response = post(source, {**body, 'imageConfig': {'profileId': 'mock-b', 'model': 'muse-image'},
+                             'params': {'service_preset': 'muse', 'requested_aspect_ratio': '1:1'}})
+    assert response.status_code == 202, response.text
+    job = response.json()['job']
+    assert _run_provider_job(repo.library, job['id'], job['provider']).status == 'succeeded'
+    assert len(image_calls) == 1 and image_calls[0][0].endswith('/images/edits')
+    assert b'muse-image' in image_calls[0][1]
 
 
 @pytest.mark.parametrize('source', ['native'], indirect=True)

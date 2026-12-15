@@ -43,7 +43,7 @@ and missing bindings are rejected. If the source of a visual question is still
 unclear, the normal answer identifies/reads it or asks briefly before making a
 visual claim. It must not pretend that omitted pixels were observed.
 
-An exact ordinary round locator in retained text (for example, “第 3 轮”) also
+A clear request in retained text (for example, “参考第 3 轮的光线”) also
 recovers that source's necessary pixels. Selected sources retain their explicit
 visual and legacy dependency chains, even across tasks or when comparing two
 versions of the same task. Only resolved automatic image-role bookkeeping can
@@ -130,6 +130,35 @@ retain exact source-message dependencies; overflow is never silently truncated
 and called complete. These tasks can therefore grow until normal dialogue
 reconciles the necessary evidence or the user explicitly chooses a
 self-contained Prompt/new task; manual state maintenance is not a prerequisite.
+
+In ordinary task context each old text supplement keeps its exact message,
+assistant answer and paired tool calls. Replaying every successful
+`update_task_context` snapshot in full can repeat growing lists on every turn.
+An older receipt matching its frozen task state can refer to an identical
+prefix of `sourceRoundIds`, `historyDependencies` or `promptVersions` in a
+later complete receipt in the same request. The outgoing `listPrefixes` marker
+identifies the source round, call and entry counts. The latest two task turns
+and current turn stay intact. Explicit history selections and reads, unresolved
+questions, errors and unverified receipts keep their original data. A round
+number can preserve complete receipts for already selected turns. Only a
+clear reference such as `请查看第三轮` or `参考第 3 轮的光线` adds the addressed
+round and its required evidence. Quoted captions such as `“第一轮淘汰赛”`,
+negated references and ambiguous numbers do not add a round. An exact image
+mention such as `@第3轮图1` keeps its single-slot scope. A caption label can
+introduce text on the next line. An explicit reference to an earlier image or
+its attributes keeps the existing edit target and adds the requested source.
+
+Selecting a direct generation uses the confirmed recipe's frozen inputs and
+its result. Round numbers in the executed Prompt do not request more history,
+even if earlier turns were removed and the conversation was renumbered.
+
+The submitted turn records the original number and its branch-local round ID.
+Older turns can recover that binding from their own frozen request history.
+Removing an earlier turn leaves the original wording intact and continues to
+use the same source even if the displayed numbers shift. If the referenced
+round itself is gone, a request that needs it stops and asks for a new source.
+Stored receipts are unchanged. Reduced duplicate input bytes do not guarantee
+a fixed request size or a provider cache hit.
 
 Affected older conversations are coordinated on their next normal operation,
 using validated bindings and local execution evidence. Historical requests are

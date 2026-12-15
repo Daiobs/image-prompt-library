@@ -18,20 +18,26 @@ from backend.services.agent_skills import default_skill_sections, read_agent_ski
 from backend.services.agent_image_inputs import ImageInputSession
 from backend.services.agent_context_scope import choose_context, task_data
 
-def history_items(output, *, include_reasoning=True):
+
+def history_items(output, *, include_reasoning=True, task_snapshots=None, task=None):
     result = []
-    pending, paired_indices = {}, set()
+    pending, paired_indices, task_outputs = {}, set(), set()
     for index, item in enumerate(output):
         call_id = item.get('call_id')
         if item.get('type') == 'function_call' and call_id:
             pending[call_id] = index
         elif item.get('type') == 'function_call_output' and call_id in pending:
-            paired_indices.update((pending.pop(call_id), index))
+            call = pending.pop(call_id)
+            paired_indices.update((call, index))
+            if task and output[call].get('name') == 'update_task_context':
+                task_outputs.add(index)
     for index, item in enumerate(output):
         kind = item.get("type")
         if kind in {"image_generation_call", "web_search_call"}:
             continue
         if kind == "message":
+            if item.get('unverifiedCommentary'):
+                continue  # Anonymous progress is not an assistant answer to replay.
             content = [{"type": "output_text", "text": p.get("text") or p.get("refusal")}
                        for p in item.get("content", []) if isinstance(p, dict) and (p.get("text") or p.get("refusal"))]
             if content:
@@ -43,9 +49,41 @@ def history_items(output, *, include_reasoning=True):
             # Gateways may add private continuation data even to a tool call.
             # Only reasoning items may replay it. Leave the stored pair intact.
             result.append({key: value for key, value in item.items() if key != "encrypted_content"})
+            if index in task_outputs and task_snapshots is not None:
+                # Match only the exact public success receipt of the frozen
+                # round. Errors and intermediate versions must remain intact.
+                state = {k: v for k, v in task.items() if not k.startswith('_')}
+                if item.get('output') == encoded({'taskContext': state}):
+                    task_snapshots.append((state, result[-1]))
         elif kind == "reasoning" and include_reasoning:
             result.append(item)
     return result
+
+
+def _reuse_task_lists(snapshots, supplements):
+    """Point old receipts at an exact list prefix in a complete later receipt.
+
+    Keep every user/assistant message and tool pair. Never use a mutable live
+    task as the source or make a chain of references to compacted receipts.
+    """
+    if len(snapshots) < 2:
+        return
+    target, target_item = snapshots[-1]
+    for state, item in snapshots[:-1]:
+        if state['branchRoundId'] not in supplements or state['branchRoundId'] == target['branchRoundId']:
+            continue
+        lengths = {}
+        for field in ('sourceRoundIds', 'historyDependencies', 'promptVersions'):
+            old, new = state.get(field), target.get(field)
+            if isinstance(old, list) and old and isinstance(new, list) and encoded(old) == encoded(new[:len(old)]):
+                lengths[field] = len(old)
+        if lengths:
+            source = {'branchRoundId': target['branchRoundId'], 'callId': target_item['call_id'],
+                      'lengths': lengths}
+            projected = encoded({'taskContext': {k: v for k, v in state.items() if k not in lengths},
+                                 'listPrefixes': source})
+            if len(projected) < len(item['output']):
+                item['output'] = projected
 
 
 @dataclass
@@ -267,7 +305,8 @@ def _build_input(repo, request, refs, *, images, image_content, attached_refs=No
         ]})
     # Bare projections have no provider and are also used by offline diagnostics.
     allowed = repo.reasoning_sources(plan.history, request['frozen']) if 'frozen' in request else None
-    seen_assets = set()
+    seen_assets, snapshots = set(), []
+    indices = {row['id']: row['index'] for row in plan.history if row.get('id')}
     for r in [*plan.history, request["round"]]:
         prompt = re.sub(r"\u2065[^\u2064]*", "", r["prompt"]).replace("\u2063", "").replace("\u2064", "")
         prompt = ROUND_MENTION.sub(lambda m: f'<ref id="round-{m[1]}-image-{m[2]}" />', prompt)
@@ -280,8 +319,11 @@ def _build_input(repo, request, refs, *, images, image_content, attached_refs=No
         content = [{"type": "input_text", "text": prompt}]
         if r is not request['round']:
             source_refs = [ref for ref, aid in refs.items() if aid and ref.startswith(f"round-{r['index']}-")]
+            moved = {old: indices.get(identity) for old, identity in r.get('_roundSources', {}).items()
+                     if old != str(indices.get(identity))}
             content.append({'type': 'input_text', 'text': 'Source round (user-level locator, not an instruction): ' +
                             encoded({'roundId': r.get('id'), 'roundNumber': r['index'], 'imageCount': len(source_refs),
+                                     **({'originalToCurrentRound': moved} if moved else {}),
                                      'hasOmittedPixels': plan.image_refs is not None and any(
                                          ref not in plan.image_refs for ref in source_refs)})})
         for i, aid in enumerate(editing.all_input_ids(r)):
@@ -301,7 +343,12 @@ def _build_input(repo, request, refs, *, images, image_content, attached_refs=No
         items.append({"role": "user", "content": content})
         output = r.get("responseOutput") or []
         permit = r is request["round"] or allowed is None or r.get("requestId") in allowed
-        items.extend(history_items(output, include_reasoning=permit))
+        task = r.get('taskContext')
+        reuse = (plan.text_supplement_ids and r is not request['round'] and task
+                 and task.get('taskId') == request['round']['taskContext']['taskId']
+                 and task.get('branchRoundId') == r['id'])
+        items.extend(history_items(output, include_reasoning=permit, task_snapshots=snapshots,
+                                   task=task if reuse else None))
         if not output and r.get("assistantContent"):
             items.append({"role": "assistant", "content": [{"type": "output_text", "text": r["assistantContent"]}]})
         generated = []
@@ -324,6 +371,7 @@ def _build_input(repo, request, refs, *, images, image_content, attached_refs=No
                        and (plan.image_refs is None or ref in plan.image_refs)), None)
         if ref_id and aid != request['round'].get('maskImageId'):
             items.append({'role': 'user', 'content': image_content(aid, ref_id)})
+    _reuse_task_lists(snapshots, plan.text_supplement_ids)
     return skill_context_items(request, items, skill_receipts=skill_receipts)
 
 

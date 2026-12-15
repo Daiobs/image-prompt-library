@@ -16,7 +16,7 @@ from backend.agent_schemas import AgentImageConfig, AgentParams
 from backend.db import connect
 from backend.schemas import GenerationJobCreate
 from backend.services.agent_diagnostics import classify_failure, image_outcome_unknown, safe_diagnostics
-from backend.services.agent_repository import AgentError, AgentRepository, encoded, fingerprint, profile_digest
+from backend.services.agent_repository import AgentError, AgentRepository, encoded, fingerprint, profile_digest, require_responses_profile
 from backend.services.api_network import ApiNetworkError, create_api_client
 from backend.services.agent_image_inputs import encode_verified_image
 from backend.services.generation_jobs import (
@@ -241,6 +241,8 @@ class AgentImageRetryRepository:
             profile = OpenAICompatibleConfig(library_path=self.library).read(profile_id)
         except (ValueError, OpenAICompatibleError):
             raise AgentError('configuration_incomplete', '所选生图供应商不存在。', 400) from None
+        if native:
+            require_responses_profile(profile)
         model = body.imageConfig.model.strip() or ('' if native else profile['model'].strip())
         text_model = config['textModel'].strip() if native else None
         if not profile['api_key'] or not profile['base_url'] or (not text_model if native else not model):
@@ -332,6 +334,8 @@ def run_agent_image_retry(library, job_id):
                 raise AgentError('not_found', '重试所属会话或轮次已删除，未调用图片接口。', 404)
             AgentImageRetryRepository(library)._references(conn, job)
         if job.provider == 'agent_native_batch':
+            # Jobs queued by older builds may have a matching but incompatible profile.
+            require_responses_profile(profile)
             return _run_native_retry(library, job, profile)
         class FrozenConfig:
             agent_identity_verified = True  # profileDigest checked before this retry's dispatch.

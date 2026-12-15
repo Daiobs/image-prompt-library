@@ -1724,11 +1724,13 @@ class GenerationJobRepository:
     def local_result_recovery(self, job_id: str) -> dict | None:
         from backend.services.generation_result_recovery import (
             BLOCKED_MESSAGE, PENDING_MESSAGE, RecoveryConflict, evidence, validate_receipt,
+            require_native_success_compatible,
         )
         job = self.get_job(job_id)
         if not evidence(self.library_path, job):
             return None
         try:
+            require_native_success_compatible(job.provider, job.id, job.metadata)
             receipt = validate_receipt(self.library_path, job)
             if job.status in {'succeeded','accepted'} and job.result_sha256 == receipt['result']['sha256']:
                 return None
@@ -1863,7 +1865,7 @@ class GenerationJobRepository:
                     _RESULT_STAGING_EPOCH += 1
 
     def _register_local_result(self, job_id: str, receipt: dict, metadata: dict | None = None, *, recovery=False) -> GenerationJobRecord:
-        from backend.services.generation_result_recovery import identity, clear_receipt
+        from backend.services.generation_result_recovery import identity, clear_receipt, require_native_success_compatible
         result = receipt['result']
         timestamp = now()
         try:
@@ -1875,6 +1877,7 @@ class GenerationJobRepository:
                 current = self._record_from_row(row)
                 if identity(current) != receipt['identity_sha256']:
                     raise GenerationJobConflict('Local result identity no longer matches this task')
+                require_native_success_compatible(current.provider, current.id, current.metadata)
                 raw_metadata = _from_json(row['metadata'],{})
                 if isinstance(raw_metadata,dict) and raw_metadata.get(_ACCEPT_CLAIM_METADATA_KEY):
                     raise GenerationJobConflict('Generation job is currently being accepted')
@@ -1957,9 +1960,15 @@ class GenerationJobRepository:
         historical source stop does not cancel a later user-created retry, but
         deleting its source round/conversation still invalidates ownership.
         """
-        mapping = conn.execute('SELECT request_id FROM agent_tool_jobs WHERE job_id=?',(job.id,)).fetchone()
-        is_retry = mapping is None and bool(re.fullmatch(r'gen_retry_[a-f0-9]{64}',job.id))
+        mapping = conn.execute('SELECT request_id,step,call_id,item_id FROM agent_tool_jobs WHERE job_id=?',
+                               (job.id,)).fetchone()
+        is_retry = bool(re.fullmatch(r'gen_retry_[a-f0-9]{64}',job.id))
         if mapping is None and not is_retry:
+            # Only Agent allocates UUID, Native and recipe child IDs. Losing a
+            # mapping cannot turn one into an independently owned Gallery job.
+            if (re.fullmatch(r'gen_(?:[a-f0-9]{32}|(?:native|recipe)_[a-f0-9]{64})', job.id)
+                    or job.provider in {'agent_native', 'agent_native_batch'}):
+                raise GenerationJobConflict('Missing Agent result mapping')
             # Metadata alone does not establish Agent ownership. Ordinary
             # imports/uploads may retain literal, untrusted provenance fields.
             return
@@ -1968,17 +1977,23 @@ class GenerationJobRepository:
             raise GenerationJobConflict('Agent result ownership is missing or changed')
         request_id = link.get('sourceRequestId') if is_retry else link.get('requestId')
         if is_retry:
+            if mapping is not None:
+                raise GenerationJobConflict('Unexpected Agent retry mapping')
             retry_id = link.get('retryId')
             mapping = conn.execute('SELECT request_id FROM agent_tool_jobs WHERE job_id=?',(link.get('rootSourceJobId'),)).fetchone()
             if (not isinstance(retry_id,str) or job.id != 'gen_retry_'+hashlib.sha256(retry_id.encode()).hexdigest()
                     or mapping is None):
                 raise GenerationJobConflict('Agent retry ownership is missing or changed')
+        elif (type(link.get('step')) is not int or link['step'] != mapping['step']
+              or link.get('toolCallId') != mapping['call_id'] or link.get('batchItemId') != mapping['item_id']):
+            raise GenerationJobConflict('Agent result mapping changed')
         if not request_id or request_id != mapping['request_id']:
             raise GenerationJobConflict('Agent result ownership is missing or changed')
         owner = conn.execute('''SELECT r.stop_requested,r.state,r.round_id,r.conversation_id,
             a.deleted AS round_deleted,c.deleted AS conversation_deleted
             FROM agent_requests r JOIN agent_rounds a ON a.id=r.round_id
-            JOIN agent_conversations c ON c.id=r.conversation_id WHERE r.id=?''',(request_id,)).fetchone()
+            JOIN agent_conversations c ON c.id=r.conversation_id
+            WHERE r.id=? AND a.request_id=r.id AND a.conversation_id=r.conversation_id''',(request_id,)).fetchone()
         if (owner is None or owner['round_deleted'] or owner['conversation_deleted']
                 or owner['round_id'] != link.get('roundId')
                 or owner['conversation_id'] != link.get('conversationId')

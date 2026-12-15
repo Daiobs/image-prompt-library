@@ -1,5 +1,13 @@
 import type { ApiProtocol, CatalogModel, OpenAICompatibleProfile } from '../types';
 
+/** Mirrors AgentRepository.resolve_config. Legacy connections may omit protocol. */
+export function agentTextProfileIssue(profile: OpenAICompatibleProfile, en = false): string {
+  if (profile.service_preset === 'muse') return en ? 'Agent tools unsupported' : '不支持 Agent 工具主控';
+  if (profile.protocol && profile.protocol !== 'openai_compatible') return en ? 'Image protocol only' : '仅图片协议';
+  if (profile.configured === false) return en ? 'Incomplete' : '待完善';
+  return '';
+}
+
 /** Mirrors the backend Base URL contract; never includes URL credentials. */
 export function compatibleEndpointPreview(value: string, mode: 'versioned' | 'custom' = 'versioned', protocol:ApiProtocol='openai_compatible', model='MODEL_ID'): { base: string; generate: string; edit: string; responses: string } | undefined {
   try {

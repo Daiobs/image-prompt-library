@@ -171,6 +171,7 @@ const conversationState = instantiate(await compile('../frontend/src/utils/playg
 const assistantBlocks = instantiate(await compile('../frontend/src/utils/playground/agentAssistantBlocks.ts'), {});
 const imageReferences = instantiate(await compile('../frontend/src/utils/playground/agentImageReferences.ts'), {});
 const compatibleRecipe = instantiate(await compile('../frontend/src/utils/compatibleRecipe.ts'), {});
+const profileSettings = instantiate(await compile('../frontend/src/utils/profileSettings.ts'), {});
 const galleryBridge = instantiate(await compile('../frontend/src/utils/agentGalleryBridge.ts'), {});
 const imageRetry = instantiate(await compile('../frontend/src/utils/playground/agentImageRetry.ts'), {});
 const recipeInputs = instantiate(await compile('../frontend/src/utils/recipeInputs.ts'), {});
@@ -248,6 +249,7 @@ function harness(t, options = {}) {
       readAgentDrafts: () => ({ [options.activeId === null ? 'new' : 'current']: { text: 'Keep my draft', refs: [{ reference: { kind: 'upload', uploadId: 'u1' }, url: 'http://isolated.test/img.png', label: 'original.png' }], params: { size: 'auto', quality: 'auto', output_format: 'png', background: 'auto' }, editId: null, origin: 'send', ...options.draft }, ...options.drafts }),
     },
     '../../utils/compatibleRecipe': compatibleRecipe,
+    '../../utils/profileSettings': profileSettings,
     '../../utils/agentGalleryBridge': galleryBridge,
     '../../utils/playground/agentImageRetry': imageRetry,
     '../../utils/recipeInputs': recipeInputs,
@@ -258,7 +260,7 @@ function harness(t, options = {}) {
     './AgentImageOptions': { __esModule: true, default: 'image-options' }, '../gallery/SizeDialog': { __esModule: true, default: 'size-dialog' },
     '../../utils/localPreferences': { readLocalPreferences: () => ({ persistInputOnRestart: true }) },
     '../../utils/agentInputPreferences': inputPreferences,
-    '../../utils/clipboard': {}, '../../utils/imageClipboard': { copyFinalImageToClipboard: async () => { throw Error('Unexpected image copy in this harness'); } }, './AgentReferencePicker': { AgentReferencePicker: 'reference-picker' },
+    '../../utils/clipboard': options.clipboard || {}, '../../utils/imageClipboard': { copyFinalImageToClipboard: async () => { throw Error('Unexpected image copy in this harness'); } }, './AgentReferencePicker': { AgentReferencePicker: 'reference-picker' },
   };
   const Component = instantiate(workspaceJs, deps, globalMocks).default;
   let active = true;
@@ -513,7 +515,7 @@ test('actual settings save receipt after close refreshes workspace revision whil
     useEffect(effect, deps) { const index = cursor++, old = slots[index]; if (!old || deps.some((value, n) => value !== old.deps[n])) { slots[index] = { deps }; effects.push(() => { old?.cleanup?.(); slots[index].cleanup = effect(); }); } },
   };
   const jsx = (type, props) => ({ type, props });
-  const Settings = instantiate(await compile('../frontend/src/components/settings/AgentSettings.tsx'), { react: hooks, 'react/jsx-runtime': { jsx, jsxs: jsx }, '../../api/agentClient': api, './AgentModelPicker': marker }, { window: h.window }).default;
+  const Settings = instantiate(await compile('../frontend/src/components/settings/AgentSettings.tsx'), { react: hooks, 'react/jsx-runtime': { jsx, jsxs: jsx }, '../../api/agentClient': api, '../../utils/profileSettings': profileSettings, './AgentModelPicker': marker }, { window: h.window }).default;
   const render = () => { cursor = 0; dirty = false; tree = Settings({ uiLanguage: 'zh_hans', active: true }); effects.splice(0).forEach(effect => effect()); };
   const flush = async () => { for (let n = 0; n < 30; n++) { if (dirty && !closed) render(); await Promise.resolve(); } };
   const close = () => { if (closed) return; closed = true; slots.forEach(slot => slot?.cleanup?.()); };
@@ -945,6 +947,85 @@ test('settings handoff waits for the Agent portal to unmount and release inert b
   assert.equal(h.submissions.length, 0);
 });
 
+test('both Current API selectors reject image-only profiles and keep stale selections visible without sending', async t => {
+  const h = harness(t); await h.flush();
+  const profile = (id, extra) => ({ id, display_name: id, configured: true, ...extra });
+  const profiles = [profile('existing'), profile('other', { protocol: 'openai_compatible' }),
+    profile('muse', { service_preset: 'muse' }), profile('gemini', { protocol: 'gemini_native' }),
+    profile('seedream', { protocol: 'seedream_native' }), profile('incomplete', { configured: false })];
+  const config = { apiConfigMode: 'off', textModel: 'manual-model', maxToolRounds: 5, maxImageJobs: 2 };
+  h.setConfig({ config, profiles }); h.dispatch('ipl:agent-config-changed'); await h.flush();
+  const draft = savedDraft(h);
+  const select = () => h.find('select', p => p['aria-label'] === '本轮 API 配置')[0];
+  const send = () => h.find('button', p => p['aria-label'] === '发送 Agent 消息')[0];
+  const options = () => nodes({ props: select() }).filter(node => node.type === 'option').map(node => node.props);
+  for (const panel of ['当前模型与供应商', '生图设置']) {
+    await h.open(panel);
+    assert.deepEqual(options().filter(p => p.disabled).map(p => p.value), ['muse', 'gemini', 'seedream', 'incomplete']);
+    select().onChange({ target: { value: 'existing' } }); await h.flush();
+    assert.equal(select().value, 'existing');
+    await h.close();
+  }
+  assert.equal(send().disabled, false);
+  for (const updated of [[profile('existing', { service_preset: 'muse' }), profiles[1]], [profiles[1]]]) {
+    h.setConfig({ profiles: updated }); h.dispatch('ipl:agent-config-changed'); await h.flush();
+    assert.equal(send().disabled, true);
+    assert.match(JSON.stringify(h.find('p', p => p.className === 'agent-help')), /本轮 API 配置/);
+    send().onClick(); h.find('textarea')[0].onKeyDown(keyEvent()); await h.flush();
+    assert.equal(h.submissions.length, 0);
+    assert.deepEqual(savedDraft(h), draft);
+    await h.open('当前模型与供应商');
+    assert.equal(select().value, 'existing');
+    assert.ok(options().some(p => p.value === 'existing' && p.disabled));
+    await h.close();
+  }
+  await h.open('生图设置');
+  select().onChange({ target: { value: 'other' } }); await h.flush(); await h.close();
+  assert.equal(send().disabled, false);
+  h.find('textarea')[0].onKeyDown(keyEvent()); await h.flush();
+  assert.equal(h.submissions.length, 1);
+  const payload = h.submissions[0].payload;
+  assert.equal(payload.activeProfileId, 'other');
+  assert.equal(payload.prompt, draft.text);
+  assert.deepEqual(payload.refs, draft.refs.map(r => r.reference));
+  assert.equal(payload.authorization.allowImageGeneration, false);
+  h.submissions[0].resolve(h.snapshot); await h.flush();
+});
+
+test('reply retry on an unusable Current API opens the selector without reading or resubmitting the request', async t => {
+  const h = harness(t, { snapshot: displaySnapshot('completed') }); await h.flush();
+  h.setConfig({ config: { apiConfigMode: 'off', textModel: 'text' }, profiles: [] });
+  h.dispatch('ipl:agent-config-changed'); await h.flush();
+  const draft = savedDraft(h);
+  h.find('button', p => p['aria-label'] === '重试回答')[0].onClick(); await h.flush();
+  assert.equal(h.find('select', p => p['aria-label'] === '本轮 API 配置').length, 1);
+  assert.deepEqual(savedDraft(h), draft);
+  assert.equal(h.requestReads.length, 0); assert.equal(h.submissions.length, 0);
+});
+
+test('late configuration reads cannot revive a text profile after it switches to an image protocol', async t => {
+  const profile = { id: 'active', display_name: 'Provider', configured: true };
+  const before = { config: { apiConfigMode: 'off', textModel: 'text' }, profiles: [profile], ready: true, capabilities: {} };
+  const older = deferred(), newer = deferred();
+  const reads = [before, older.promise, newer.promise];
+  const h = harness(t, { getAgentConfig: () => reads.shift() }); await h.flush();
+  const send = () => h.find('button', p => p['aria-label'] === '发送 Agent 消息')[0];
+  assert.equal(send().disabled, true);
+  await h.open('当前模型与供应商');
+  h.find('select', p => p['aria-label'] === '本轮 API 配置')[0].onChange({ target: { value: 'active' } });
+  await h.flush(); await h.close();
+  assert.equal(send().disabled, false);
+  h.dispatch('ipl:agent-config-changed'); h.dispatch('ipl:agent-config-changed');
+  await h.flush();
+  assert.equal(send().disabled, true, 'do not send through a profile while its replacement is loading');
+  newer.resolve({ ...before, profiles: [{ ...profile, protocol: 'gemini_native' }] }); await h.flush();
+  assert.equal(send().disabled, true);
+  older.resolve(before); await h.flush();
+  assert.equal(send().disabled, true);
+  h.find('textarea')[0].onKeyDown(keyEvent()); await h.flush();
+  assert.equal(h.submissions.length, 0);
+});
+
 test('model panel preserves off-mode profile selection and every rendered action has an accessible name', async t => {
   const h = harness(t, { draft: { params } }); await h.flush();
   h.setConfig({ config: { apiConfigMode: 'off', textModel: 'manual-model', maxToolRounds: 5, maxImageJobs: 2 }, profiles: [{ id: 'a', display_name: 'Provider A' }, { id: 'b', display_name: 'Provider B' }] });
@@ -971,6 +1052,81 @@ function displaySnapshot(state, extra = {}) {
   };
 }
 const imageProgress = h => h.find('p', p => p.className?.startsWith('agent-image-progress '));
+
+test('the Agent renders progress separately and only copies or offers actions on final answers', async t => {
+  const progress = '```prompt\nWork in progress\n```', answer = '  Final text.\n';
+  for (const state of ['failed', 'completed']) {
+    const data = displaySnapshot(state), round = data.conversation.rounds[0], copied = [];
+    round.responseOutput = [{ type: 'message', id: 'p', phase: 'commentary', content: [{ type: 'output_text', text: progress }] }];
+    if (state === 'failed') {
+      round.failure = { kind: 'missing_final_answer', detail: '模型只返回了过程说明，未收到最终回答。', outcomeUnknown: false };
+      data.conversation.messages[0].content = '';
+    } else {
+      round.responseOutput.push({ type: 'message', id: 'f', phase: 'final_answer', content: [{ type: 'output_text', text: answer }] });
+      // Older history can include the progress text in the stored answer.
+      data.conversation.messages[0].content = progress + '\n\n' + answer;
+    }
+    const h = harness(t, { snapshot: data, clipboard: { copyTextToClipboard: async value => { copied.push(value); return true; } } });
+    await h.flush();
+    assert.equal(h.find('p', p => p.className === 'agent-round-outcome' && p.children.includes(progress)).length, 1);
+    const copy = h.find('button', p => p['aria-label'] === '复制回答');
+    if (state === 'failed') {
+      assert.equal(h.find('strong', p => p.children === '未收到最终回答').length, 1);
+      assert.equal(h.find('markdown').length, 0); assert.equal(copy.length, 0);
+    } else {
+      assert.deepEqual(h.find('markdown').map(p => p.text), [answer]);
+      assert.equal(copy.length, 1); copy[0].onClick(); await h.flush();
+      assert.deepEqual(copied, [answer]);
+    }
+    assert.equal(h.submissions.length, 0); assert.equal(h.taskUpdates.length, 0);
+    h.unmount();
+  }
+});
+
+test('anonymous reordered SSE preserves process text without copying or enabling its Prompt actions', async t => {
+  const draft = '```prompt\nDraft only\n```', answer = '```prompt\nFinal only\n```';
+  const data = displaySnapshot('completed'), round = data.conversation.rounds[0], copied = [];
+  round.responseOutput = [
+    { type: 'message', id: 'terminal-0', content: [{ type: 'output_text', text: answer, annotations: [] }] },
+    { type: 'message', id: 'terminal-1', unverifiedCommentary: true, content: [{ type: 'output_text', text: draft }] },
+  ];
+  data.conversation.messages[0].content = answer + '\n\n' + draft;
+  const h = harness(t, { snapshot: data, clipboard: { copyTextToClipboard: async value => { copied.push(value); return true; } } });
+  await h.flush();
+  assert.deepEqual(h.find('markdown').map(p => p.text), [answer]);
+  const rendered = h.find('markdown').map(props => renderToStaticMarkup(React.createElement(AgentMarkdown, props))).join('');
+  assert.equal((rendered.match(/aria-label="使用此提示词生成图片"/g) || []).length, 1);
+  assert.equal((rendered.match(/aria-label="继续优化此提示词"/g) || []).length, 1);
+  assert.doesNotMatch(rendered, /Draft only/);
+  assert.equal(h.find('p', p => p.className === 'agent-round-outcome' && p.children.includes(draft)).length, 1);
+  h.find('button', p => p['aria-label'] === '复制回答')[0].onClick();
+  await h.flush();
+  assert.deepEqual(copied, [answer]);
+  assert.equal(h.submissions.length, 0); assert.equal(h.taskUpdates.length, 0);
+  h.unmount();
+});
+
+test('a missing final answer keeps earlier drafts readable but cannot copy or execute them, including old snapshots', async t => {
+  const draft = '```prompt\nUnfinished draft.\n```';
+  for (const history of ['structured', 'legacy', 'fallback']) {
+    const data = displaySnapshot('failed'), round = data.conversation.rounds[0];
+    round.failure = { kind: 'missing_final_answer', detail: '未收到最终回答。', outcomeUnknown: false };
+    data.conversation.messages[0].content = history === 'structured' ? '' : draft;
+    round.responseOutput = history === 'fallback' ? [] : [
+      { type: 'message', id: 'early', phase: 'final_answer', content: [{ type: 'output_text', text: draft }] },
+      { type: 'function_call', name: 'read_agent_skill', call_id: 'skill' },
+      { type: 'function_call_output', call_id: 'skill', output: '{}' },
+      { type: 'message', id: 'last', phase: 'final_answer', content: [{ type: 'output_text', text: '  ' }] },
+    ];
+    const h = harness(t, { snapshot: data }); await h.flush();
+    assert.equal(h.find('strong', p => p.children === '未收到最终回答').length, 1);
+    assert.equal(h.find('button', p => p['aria-label'] === '复制回答').length, 0);
+    assert.equal(h.find('markdown').length, 0, 'unconfirmed progress has no Prompt action handlers');
+    assert.equal(h.find('p', p => p.className === 'agent-round-outcome' && p.children.includes(draft)).length, 1);
+    assert.equal(h.submissions.length, 0); assert.equal(h.taskUpdates.length, 0);
+    h.unmount();
+  }
+});
 
 test('request rejected before an image job exists uses the real spacious failure card and keeps drafts', async t => {
   for (const [kind, label, detail] of [

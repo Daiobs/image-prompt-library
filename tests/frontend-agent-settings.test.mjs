@@ -388,6 +388,207 @@ test('Native Agent settings keep both Responses model catalogs unrestricted', as
   assert.deepEqual(h.saves, []);
 });
 
+test('incompatible or incomplete saved connections stay visible but never serve as Agent text catalogs', async t => {
+  const profiles = [profile('a'), { ...profile('muse'), service_preset: 'muse' },
+    { ...profile('gemini'), protocol: 'gemini_native' }, { ...profile('seedream'), protocol: 'seedream_native' },
+    { ...profile('incomplete'), configured: false }];
+  const h = settings(t, { ...agentConfig, textProfileId: 'muse', imageProfileId: 'muse' }, { profiles });
+  await h.flush();
+  const [textSelect, imageSelect] = h.find('select', p => p.value === 'muse');
+  const disabled = props => nodes({ props }).filter(n => n.type === 'option' && n.props.disabled).map(n => n.props.value);
+  assert.deepEqual(disabled(textSelect), ['muse', 'gemini', 'seedream', 'incomplete']);
+  assert.deepEqual(disabled(imageSelect), []);
+  assert.deepEqual(h.fields().map(field => field.profile?.id), [undefined, 'muse']);
+  assert.ok(h.text().includes('文字配置待完善'));
+  assert.equal(h.find('button', p => p.type === 'submit')[0].disabled, true);
+  await h.find('form')[0].onSubmit({ preventDefault() {} }); await h.flush();
+  assert.deepEqual(h.saves, []);
+  textSelect.onChange({ target: { value: 'a' } }); await h.flush();
+  assert.equal(h.find('button', p => p.type === 'submit')[0].disabled, false);
+  assert.deepEqual(h.fields().map(field => field.profile?.id), ['a', 'muse']);
+  assert.deepEqual(h.fields().map(field => field.value), ['typed-text', 'typed-image']);
+  h.find('select', p => p.value === 'hybrid')[0].onChange({ target: { value: 'off' } });
+  h.update({ workspaceProfileId: 'gemini', uiLanguage: 'en' }); await h.flush();
+  assert.deepEqual(h.fields().map(field => field.profile?.id), [undefined, undefined]);
+  assert.ok(h.text().includes('workspace'));
+  assert.equal(h.saves.length, 0);
+});
+
+function liveSettings(t, config = agentConfig, profiles = [profile('a'), profile('b')]) {
+  const target = new EventTarget(), reads = [], saves = [], pending = [], marker = () => null;
+  let saveReply;
+  const stored = { revision: 5, config, profiles, capabilities: { modes: ['off', 'native', 'hybrid'] },
+    ready: true, issues: [], imageReady: true, imageIssues: [] };
+  const api = {
+    AgentApiError: Error,
+    getAgentConfig(signal) {
+      reads.push(signal);
+      return pending.shift()?.promise ?? Promise.resolve(structuredClone(stored));
+    },
+    async saveAgentConfig(expectedRevision, draft) {
+      saves.push({ expectedRevision, draft });
+      if (saveReply) { const reply = saveReply; saveReply = undefined; return reply.promise; }
+      if (expectedRevision !== stored.revision) throw Object.assign(Error('conflict'), { status: 409 });
+      stored.config = draft; stored.revision++;
+      return structuredClone(stored);
+    },
+  };
+  const h = harness(t, settingsCode, { './AgentModelPicker': marker, '../../api/agentClient': api },
+    { uiLanguage: 'zh_hans', active: true }, target);
+  return { ...h, reads, saves, stored, fields: () => h.find(marker),
+    notify: (name = 'ipl:agent-config-changed') => target.dispatchEvent(new Event(name)),
+    deferRead() { const request = deferred(); pending.push(request); return request; },
+    deferSave() { return saveReply = deferred(); },
+    save: () => h.find('form')[0].onSubmit({ preventDefault() {} }),
+    blocked: () => h.find('button', p => p.type === 'submit')[0].disabled };
+}
+
+for (const apiConfigMode of ['native', 'hybrid']) {
+  test('dirty ' + apiConfigMode + ' settings reuse the repaired connection on return without discarding manual models', async t => {
+    const config = { ...agentConfig, apiConfigMode };
+    const h = liveSettings(t, config, [{ ...profile('a'), service_preset: 'muse' }, profile('b')]);
+    await h.flush();
+    assert.equal(h.blocked(), true);
+    h.fields()[0].onChange('manual-text'); h.fields()[1].onChange('manual-image'); await h.flush();
+    h.update({ active: false }); await h.flush();
+    h.stored.profiles[0] = profile('a');
+    h.update({ active: true }); await h.flush();
+    assert.equal(h.reads.length, 2);
+    assert.equal(h.blocked(), false);
+    assert.deepEqual(h.fields().map(field => field.profile?.id), ['a', apiConfigMode === 'native' ? 'a' : 'b']);
+    await h.save(); await h.flush();
+    assert.deepEqual(h.saves, [{ expectedRevision: 5, draft: { ...config, textModel: 'manual-text', imageModel: 'manual-image' } }]);
+    assert.equal(h.reads.length, 2, 'the save notification must not trigger a duplicate read');
+  });
+}
+
+test('dirty settings react to changed, deleted and added connections while Hybrid image selection stays independent', async t => {
+  const h = liveSettings(t); await h.flush();
+  h.fields()[0].onChange('manual-text'); await h.flush();
+  const muse = id => ({ ...profile(id), service_preset: 'muse' });
+  for (const profiles of [[muse('a'), muse('b')], [muse('b'), profile('new')]]) {
+    h.stored.profiles = profiles;
+    h.notify(); await h.flush();
+    assert.equal(h.fields()[0].profile, undefined);
+    assert.equal(h.fields()[1].profile.service_preset, 'muse');
+    assert.equal(h.fields()[1].profile.id, 'b');
+    assert.equal(h.blocked(), true);
+    await h.save(); await h.flush(); assert.deepEqual(h.saves, []);
+  }
+  const textSelect = h.find('select', p => p.value === 'a')[0];
+  const options = nodes({ props: textSelect }).filter(node => node.type === 'option').map(node => node.props);
+  assert.ok(options.find(option => option.value === 'a').disabled);
+  assert.equal(options.find(option => option.value === 'new').disabled, false);
+  textSelect.onChange({ target: { value: 'new' } }); await h.flush();
+  await h.save(); await h.flush();
+  assert.deepEqual(h.saves, [{ expectedRevision: 5, draft: { ...agentConfig, textModel: 'manual-text', textProfileId: 'new' } }]);
+});
+
+test('latest profile refresh wins across windows and the original revision still rejects conflicting saves', async t => {
+  const h = liveSettings(t); await h.flush();
+  h.fields()[0].onChange('manual-text'); await h.flush();
+  const older = h.deferRead(), newer = h.deferRead();
+  h.notify(); await h.flush();
+  await h.save(); assert.deepEqual(h.saves, [], 'cannot save with a profile check pending');
+  h.notify('focus'); await h.flush();
+  assert.equal(h.reads.length, 3);
+  h.stored.revision = 6; h.stored.config = { ...agentConfig, textModel: 'elsewhere' };
+  h.stored.profiles = [profile('a'), { ...profile('b'), display_name: 'latest' }];
+  newer.resolve(structuredClone(h.stored)); await h.flush();
+  older.resolve({ ...h.stored, profiles: [{ ...profile('a'), service_preset: 'muse' }] }); await h.flush();
+  assert.equal(h.fields()[1].profile.display_name, 'latest');
+  await h.save(); await h.flush();
+  assert.deepEqual(h.saves, [{ expectedRevision: 5, draft: { ...agentConfig, textModel: 'manual-text' } }]);
+  assert.equal(h.stored.config.textModel, 'elsewhere'); assert.equal(h.fields()[0].value, 'manual-text');
+  assert.match(h.text(), /其他窗口更新/);
+  assert.deepEqual(h.events, []);
+});
+
+test('connection changes during a pending save refresh once after its receipt without another PUT', async t => {
+  const h = liveSettings(t); await h.flush();
+  h.fields()[0].onChange('saved-text'); await h.flush();
+  const pending = h.deferSave();
+  const saving = h.save(); await h.flush();
+  h.stored.config = h.saves[0].draft; h.stored.revision++;
+  const receipt = structuredClone(h.stored);
+  h.stored.profiles[0].service_preset = 'muse';
+  h.notify(); h.notify('focus'); await h.flush();
+  assert.equal(h.reads.length, 1);
+  pending.resolve(receipt); await saving; await h.flush();
+  assert.equal(h.saves.length, 1); assert.equal(h.reads.length, 2);
+  assert.equal(h.fields()[0].value, 'saved-text'); assert.equal(h.blocked(), true);
+});
+
+test('a delayed successful save followed by another window’s update adopts the latest form and revision', async t => {
+  const h = liveSettings(t); await h.flush();
+  h.fields()[0].onChange('local-v6'); await h.flush();
+  const pending = h.deferSave();
+  const saving = h.save(); await h.flush();
+  const receipt = { ...structuredClone(h.stored), config: h.saves[0].draft, revision: 6 };
+  h.stored.config = { ...agentConfig, textModel: 'remote-v7', imageModel: 'remote-image' };
+  h.stored.revision = 7;
+  h.notify('focus'); await h.flush();
+  pending.resolve(receipt); await saving; await h.flush();
+  assert.equal(h.reads.length, 2); assert.equal(h.saves.length, 1);
+  assert.deepEqual(h.fields().map(f => f.value), ['remote-v7', 'remote-image']);
+  assert.doesNotMatch(h.text(), /已保存本地配置|放弃修改/);
+  h.fields()[0].onChange('local-v8'); await h.flush();
+  await h.save(); await h.flush();
+  assert.deepEqual(h.saves[1], { expectedRevision: 7, draft: { ...agentConfig, textModel: 'local-v8', imageModel: 'remote-image' } });
+  assert.equal(h.stored.revision, 8);
+});
+
+test('a failed save preserves the unsaved form and original revision across a deferred profile refresh', async t => {
+  const h = liveSettings(t); await h.flush();
+  h.fields()[0].onChange('local-draft'); await h.flush();
+  const pending = h.deferSave();
+  const saving = h.save(); await h.flush();
+  h.stored.config = { ...agentConfig, textModel: 'remote' }; h.stored.revision = 6;
+  h.stored.profiles[1].display_name = 'Current profile';
+  h.notify('focus'); await h.flush();
+  pending.reject(Object.assign(Error('conflict'), { status: 409 })); await saving; await h.flush();
+  assert.equal(h.reads.length, 2); assert.equal(h.saves.length, 1); assert.equal(h.events.length, 0);
+  assert.equal(h.fields()[0].value, 'local-draft'); assert.equal(h.fields()[1].profile.display_name, 'Current profile');
+  assert.match(h.text(), /其他窗口更新/);
+  await h.save(); await h.flush();
+  assert.equal(h.saves[1].expectedRevision, 5); assert.equal(h.stored.config.textModel, 'remote');
+});
+
+for (const when of ['before receipt', 'during refresh']) {
+  test('edits ' + when + ' survive the save and later refresh without silent rebasing', async t => {
+    const h = liveSettings(t); await h.flush();
+    h.fields()[0].onChange('submitted'); await h.flush();
+    const pending = h.deferSave(), read = h.deferRead();
+    const saving = h.save(); await h.flush();
+    h.notify('focus'); await h.flush();
+    const edit = async () => { h.fields()[0].onChange('new draft'); await h.flush(); };
+    if (when === 'before receipt') await edit();
+    pending.resolve({ ...structuredClone(h.stored), config: h.saves[0].draft, revision: 6 });
+    await saving; await h.flush();
+    if (when === 'during refresh') await edit();
+    h.stored.config = { ...agentConfig, textModel: 'remote' }; h.stored.revision = 7;
+    read.resolve(structuredClone(h.stored)); await h.flush();
+    assert.equal(h.fields()[0].value, 'new draft');
+    assert.equal(h.saves.length, 1); assert.equal(h.reads.length, 2);
+    await h.save(); await h.flush();
+    assert.equal(h.saves[1].expectedRevision, 6);
+    assert.equal(h.stored.config.textModel, 'remote'); assert.match(h.text(), /其他窗口更新/);
+  });
+}
+
+test('a failed connections read blocks stale saves but allows a draft-preserving refresh', async t => {
+  const h = liveSettings(t); await h.flush();
+  h.fields()[0].onChange('manual-text'); await h.flush();
+  const failure = h.deferRead(); h.notify(); await h.flush();
+  assert.equal(h.reads.length, 2);
+  failure.reject(Error('private server response')); await h.flush();
+  assert.equal(h.blocked(), true); assert.doesNotMatch(h.text(), /private server response/);
+  await h.save(); assert.deepEqual(h.saves, []);
+  const refresh = h.find('button', p => text({ props: p }) === '刷新连接')[0];
+  assert.equal(refresh.disabled, false); refresh.onClick(); await h.flush();
+  assert.equal(h.fields()[0].value, 'manual-text'); assert.equal(h.blocked(), false);
+});
+
 test('current API mode follows the supplied workspace profile rather than the independently saved text profile', async t => {
   const h = settings(t, { ...agentConfig, apiConfigMode: 'off', textProfileId: 'a' }); await h.flush();
   h.update({ workspaceProfileId: 'b' }); await h.flush();
@@ -502,7 +703,7 @@ test('a successful delayed settings save survives close and notifies the applica
 
 test('failed settings saves after close do not announce success or replay and reads still abort on unmount', async t => {
   const saveReply = deferred(), readReply = deferred(), reads = [], saves = [];
-  const value = { revision: 5, config: agentConfig, profiles: [], capabilities: { modes: ['off', 'native', 'hybrid'] }, ready: true, issues: [] };
+  const value = { revision: 5, config: agentConfig, profiles: [profile('a'), profile('b')], capabilities: { modes: ['off', 'native', 'hybrid'] }, ready: true, issues: [] };
   const api = { AgentApiError: Error, getAgentConfig(signal) { reads.push(signal); return reads.length === 1 ? Promise.resolve(value) : readReply.promise; }, saveAgentConfig(...args) { saves.push(args); return saveReply.promise; } };
   const open = () => harness(t, settingsCode, { './AgentModelPicker': () => null, '../../api/agentClient': api }, { uiLanguage: 'zh_hans', active: true });
   const first = open(); await first.flush();

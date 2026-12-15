@@ -33,6 +33,29 @@ class RecoveryConflict(ValueError):
     pass
 
 
+def require_native_success_compatible(provider, job_id, metadata):
+    """A local final receipt cannot supersede this execution's explicit failure."""
+    if provider not in {'agent_native', 'agent_native_batch'}:
+        return
+    # An independent retry has its own outcome. Its source may have failed.
+    key = 'agentRetry' if job_id.startswith('gen_retry_') else 'agent'
+    owner = metadata.get(key) if isinstance(metadata, dict) else None
+    if not isinstance(owner, dict) or owner.get('nativeTerminalStatus') not in (None, 'completed'):
+        raise RecoveryConflict(BLOCKED_MESSAGE)
+
+
+def _receipt_json(raw):
+    # Backup preserves original bytes. Reject shadowed keys even when the
+    # last value alone would pass identity and credential validation.
+    def unique(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise RecoveryConflict(BLOCKED_MESSAGE)
+        return value
+
+    return json.loads(raw, object_pairs_hook=unique)
+
+
 def identity(job):
     agent = (job.metadata or {}).get('agentRetry') or (job.metadata or {}).get('agent') or {}
     value = {key: getattr(job, key, None) for key in
@@ -127,7 +150,7 @@ def write_receipt(library, job, result_path, data):
     return value
 
 
-def validate_receipt(library, job):
+def validate_receipt(library, job, *, _receipt_data=None):
     """Validate format, frozen identity and bytes independently of job status.
 
     Archive validation can retain a receipt after a user cancellation. Whether
@@ -136,7 +159,10 @@ def validate_receipt(library, job):
     directory = job_directory(library, job.id)
     path = directory/RECEIPT_NAME
     try:
-        value = json.loads(_read_regular(path,MAX_RECEIPT_BYTES))
+        raw = _read_regular(path, MAX_RECEIPT_BYTES) if _receipt_data is None else _receipt_data
+        if len(raw) > MAX_RECEIPT_BYTES:
+            raise ValueError()
+        value = _receipt_json(raw)
         if set(value) != {'schema','job_id','provider','identity_sha256','terminal','result'}:
             raise ValueError()
         if (type(value['schema']) is not int or value['schema'] != 1 or value['job_id'] != job.id or value['provider'] != job.provider
@@ -211,8 +237,9 @@ def describe_evidence(library, job):
         return None
     blocked = {'state':'blocked','message':BLOCKED_MESSAGE,'can_recover':False}
     try:
+        require_native_success_compatible(job.provider, job.id, job.metadata)
         directory = job_directory(library,job.id)
-        value = json.loads(_read_regular(directory/RECEIPT_NAME,MAX_RECEIPT_BYTES))
+        value = _receipt_json(_read_regular(directory/RECEIPT_NAME,MAX_RECEIPT_BYTES))
         if (not isinstance(value,dict) or set(value) != {'schema','job_id','provider','identity_sha256','terminal','result'}
                 or type(value['schema']) is not int or value['schema'] != 1
                 or value['job_id'] != job.id or value['provider'] != job.provider

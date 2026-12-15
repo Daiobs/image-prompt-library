@@ -19,18 +19,113 @@ class ContextScope:
     scope: str
     reason: str | None = None
     image_refs: set | None = None
+    text_supplement_ids: frozenset = frozenset()
+
+
+_DIGITS = '零一二三四五六七八九'
+_PLACE = {'千': 1000, '百': 100, '十': 10, '': 1}
+# Preserve the existing bare "第3轮图1" fallback. Only @-mentions are
+# exact slots; do not infer whole rounds from unsupported Chinese slots.
+_ROUND_NUMBER = re.compile(rf'第\s*(?:(\d+)\s*轮|([{_DIGITS}十百千]+)\s*轮(?!\s*图\s*[\d{_DIGITS}十百千]))')
+
+
+def _chinese_ordinal(text):
+    """Accept standard place values only. 三四 and 一百二 are ambiguous."""
+    if text.startswith('十'):
+        text = '一' + text
+    value, previous = 0, None
+    for part in re.finditer(r'(零?)([一二三四五六七八九])([千百十]?)|.', text):
+        gap, digit, unit = part.groups()
+        if not digit:
+            return None
+        place = _PLACE[unit]
+        if previous and previous <= place:
+            return None
+        if bool(gap) != bool(previous and previous > 10 * place):
+            return None
+        value += _DIGITS.index(digit) * place
+        previous = place
+    return value
+
+
+def _number_text(prompt):
+    # A whole-round locator is broader than an exact image locator. Do not turn
+    # @第N轮图M into a request for every picture of that round.
+    visible = re.sub(r'\u2065[^\u2064]*', '', prompt).replace('\u2063', '').replace('\u2064', '')
+    return _ROUND_MENTION.sub(' ', _REF_TAG.sub(' ', visible))
+
+
+def _number(match):
+    if match[1]:
+        # A number outside SQLite's integer range cannot address this branch.
+        return int(match[1]) if len(match[1]) <= 18 else 0
+    return _chinese_ordinal(match[2])
 
 
 def numeric_sources(prompt):
-    # A whole-round locator is broader than an exact image locator. Do not turn
-    # @第N轮图M into a request for every picture of that round.
-    text = _ROUND_MENTION.sub(' ', _REF_TAG.sub(' ', prompt))
-    return {int(n) for n in re.findall(r'第\s*(\d+)\s*轮', text)}
+    """A hint to preserve receipts. An ordinal alone never grants a read."""
+    return {n for match in _ROUND_NUMBER.finditer(_number_text(prompt)) if (n := _number(match)) is not None}
+
+
+_QUOTED = re.compile(r"""“[^”]*(?:”|$)|‘[^’]*(?:’|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|《[^》]*(?:》|$)|"[^"]*(?:"|$)|(?<![a-zA-Z0-9])'[^']*(?:'|$)|`[^`]*(?:`|$)""")
+_READ = re.compile(r'(?:查看|看看|回看|参考|参照|借鉴|沿用|对照|对比|比较|调取|回到|'
+                   r'\b(?:use|keep|compare|check|refer to|lighting from))\s*$', re.I)
+_CAPTION = r'写(?!实)|印上|标题|文案|字样|标语|字幕|台词|\b(?:caption|write|title)\b'
+_CAPTION_BREAK = re.compile(rf'((?:{_CAPTION})(?:上|如下|为|是)?(?:[ \t]*[：:])?)[ \t]*\r?\n', re.I)
+_NON_READ = re.compile(rf'不|(?<![特分])别|勿|禁止|严禁|避免|无需|无须|{_CAPTION}|\b(?:not|never|don.t)\b', re.I)
+# After an explicit read verb, 的 already separates the round from its attribute.
+# Bare ordinals still need a boundary or a known object (not e.g. 第一轮淘汰赛).
+_AFTER_ADDRESS = re.compile(r'\s*(?:$|[的、和与及]|图|原图|照片|画面|光线|灯光|色调|配色|风格|构图|'
+                            r'结果|提示词|要求|回答|内容|对话|文字|素材|角色|背景|主体|(?:as|for|while|and)\b)', re.I)
+
+
+def addressed_rounds(prompt):
+    """Recognize explicit requests only. Preserve the original wording on the wire."""
+    # A layout label still governs its value on the next line. Independent
+    # instructions after a caption retain their own clause boundaries.
+    visible = _CAPTION_BREAK.sub(r'\1 ', _QUOTED.sub('…', _number_text(prompt)))
+    addresses = set()
+    for clause in re.split(r'[，,。.!！?？；;\n]', visible):
+        cursor, previous_read = 0, False
+        blocked = _NON_READ.search(clause)
+        for match in _ROUND_NUMBER.finditer(clause):
+            if blocked and blocked.start() < match.start():
+                break
+            joined = previous_read and clause[cursor:match.start()].strip() in {'、', '和', '与', '及', 'and'}
+            read = joined or _READ.search(clause, cursor, match.start())
+            cursor = match.end()
+            number = _number(match) if read and _AFTER_ADDRESS.match(clause, cursor) else None
+            previous_read = number is not None
+            if previous_read:
+                addresses.add(number)
+    return addresses
+
+
+def freeze_addresses(numbers, branch):
+    """Store only the requested number → branch identity, including invalid references."""
+    return {str(n): branch[n - 1]['id'] if 1 <= n <= len(branch) else None for n in numbers}
+
+
+def _addressed_sources(row, rounds):
+    from backend.services.agent_repository import AgentError
+    frozen = row.get('_roundSources')
+    if frozen is None:
+        sources = [rounds.get(n) for n in addressed_rounds(row['prompt'])]
+    else:
+        by_id = {part['id']: part for part in rounds.values()}
+        sources = [by_id.get(source) for source in frozen.values()]
+    if any(not source or source['index'] > row['index'] for source in sources):
+        raise AgentError('reference_missing', '指定轮次的历史来源已删除或不在当前授权分支中，请重新选择有效来源。', 400)
+    return sources
 
 
 def exact_text_locators(row, refs, rounds):
     """Resolve only pictures explicitly named by this frozen user text."""
     from backend.services.agent_repository import AgentError
+    if row.get('kind') == 'prompt_execution':
+        # A confirmed recipe is execution text. Its own frozen inputs and
+        # outputs supply the bindings, even after branch numbers change.
+        return set(), set(), []
     named = {match[1] for match in _REF_TAG.finditer(row['prompt'])}
     named.update(f'round-{int(match[1])}-image-{int(match[2])}' for match in _ROUND_MENTION.finditer(row['prompt']))
     for match in _CURRENT_MENTION.finditer(row['prompt']):
@@ -40,13 +135,7 @@ def exact_text_locators(row, refs, rounds):
         named.add(f'round-{row["index"]}-reference-{slot}')
     if any(not refs.get(ref) for ref in named):
         raise AgentError('reference_missing', '必要文字历史来源的图片引用缺失或不属于当前分支，请选择有效来源。', 400)
-    sources = []
-    for number in numeric_sources(row['prompt']):
-        ancestor = rounds.get(number)
-        if not ancestor or number > row['index']:
-            raise AgentError('reference_missing', '必要文字历史来源指向的图片轮次不可用，请选择有效历史来源。', 400)
-        sources.append(ancestor)
-    return {refs[ref] for ref in named}, named, sources
+    return {refs[ref] for ref in named}, named, _addressed_sources(row, rounds)
 
 
 def pending_candidate_assets(row, refs):
@@ -170,10 +259,7 @@ def choose_context(request, refs):
     # Keep every image of that exact authorized round if no slot is specified.
     rounds = {r['index']: r for r in [*history, current]}
     numbers = numeric_sources(current['prompt'])
-    if numbers - rounds.keys():
-        from backend.services.agent_repository import AgentError
-        raise AgentError('reference_missing', '指定轮次不在当前授权分支中，请选择有效历史来源。', 400)
-    numeric_rows = [r for r in history if r['index'] in numbers]
+    numeric_rows = [source for source in _addressed_sources(current, rounds) if source is not current]
     chosen_ids = {r['id'] for r in rows} | {r['id'] for r in numeric_rows}
     assets = set(current.get('inputImageIds', []))
     assets.update(pending_candidate_assets(current, refs))
@@ -255,7 +341,15 @@ def choose_context(request, refs):
         binding = next((ref for ref, value in reversed(list(refs.items())) if value == aid), None)
         if binding:
             image_refs.add(binding)
-    return ContextScope([r for r in history if r['id'] in relevant], assets, scope, reason, image_refs)
+    # Only old text supplements may reuse identical tool snapshot lists. Keep
+    # recent turns, requested sources and ambiguous evidence verbatim.
+    supplements = frozenset()
+    if (scope == 'task' and task and task.get('taskId') and not task.get('unresolvedItems')
+            and not numbers and reference and not reference[2] and not reference[4]
+            and not current.get('contextEvidenceRoundIds')):
+        supplements = frozenset(r['id'] for r in task_rows[:-2]
+                                if r['id'] in dependent_ids and r['id'] not in visual_ids)
+    return ContextScope([r for r in history if r['id'] in relevant], assets, scope, reason, image_refs, supplements)
 
 
 def task_data(task, refs, *, visible_refs=None):

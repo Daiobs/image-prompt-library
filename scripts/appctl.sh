@@ -1373,6 +1373,7 @@ Commands:
   rollback              Switch current app symlink back to app/previous
   backup [options]      Create a validated portable backup while the app is stopped
   verify-backup ARCHIVE Validate a portable backup without changing the library
+  repair-receipt ARCHIVE --job ID --kind local|native [--yes]  Check or repair one receipt
   restore ARCHIVE       Restore a validated backup; preserves the old library
   sample-data LANG [PKG] Import optional sample data into the private library
   uninstall [--delete-library] [--yes]
@@ -1392,6 +1393,7 @@ case "$COMMAND" in
   rollback) rollback_app "$@" ;;
   backup) library_archive_app backup "$@" ;;
   verify-backup) library_archive_app verify-backup "$@" ;;
+  repair-receipt) library_archive_app repair-receipt "$@" ;;
   restore) library_archive_app restore "$@" ;;
   sample-data) sample_data "$@" ;;
   uninstall) uninstall_app "$@" ;;

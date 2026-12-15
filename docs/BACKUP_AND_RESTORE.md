@@ -40,6 +40,48 @@ image-prompt-library restore /safe/place/image-prompt-library-backup.tar.gz --ye
 
 Source checkouts may continue to use `./scripts/backup.sh`; it is now a compatibility wrapper around the same portable backup engine.
 
+## Repair one damaged result receipt
+
+If backup reports an invalid recovery record, keep the original files. Use the
+job ID and kind from the error. The kind is `local` for `local-result.json`
+or `native` for `native-final.json`. Stop the app first and choose a trusted
+portable backup that still contains that exact receipt. A database snapshot
+alone cannot supply it. Allow temporary disk space for a full archive check.
+
+```bash
+image-prompt-library repair-receipt /safe/place/backup.tar.gz --job JOB_ID --kind local
+```
+
+This checks the archive, current task, existing marker and original image
+without replacing anything. Only after a successful check, repeat the same
+command with the full `--yes` flag to repair unreadable JSON or missing
+top-level fields. Abbreviations are rejected. Differences in nested value
+types, including integers written as decimals or booleans, require inspection.
+It preserves the damaged bytes beside the library as `.receipt-original-*`.
+Keep that file private and restrict access to the parent directory. It stays
+outside future library archives, including when the library path ends in
+`..`. If a previous repair left a private original or a receipt-check
+directory inside the library, backup stops. Preserve those files privately
+and investigate before sharing any earlier archives.
+
+Repair compares the original Agent request, tool slot and retry lineage with
+the current library. A missing or changed mapping blocks repair. A Native
+backup taken before the first job insert can still be used if the original
+request and any subsequently created job and mapping match the receipt.
+An independently authorized image retry retains its own stop boundary.
+For Native results, repair checks both the backup and the live library.
+An explicit failed or incomplete outcome on that execution blocks repair,
+including batch items and standalone retries. A failed source does not invalidate
+a separately authorized retry. A pre-insert receipt also requires agreement
+between the request's output IDs, job mappings and image count, with capacity
+for any missing job. Keep conflicting evidence for manual inspection.
+
+The command only replaces the marker. Run backup again and use
+[local result recovery](LOCAL_RESULT_RECOVERY.md) for the original task.
+No generation request is sent. If the receipt is absent, evidence conflicts,
+the image changed, or the task was stopped, preserve the files for manual
+inspection. Do not regenerate or delete the receipt to get past a backup error.
+
 ## Portable archive contract
 
 The `.tar.gz` archive has a fixed, versioned layout:

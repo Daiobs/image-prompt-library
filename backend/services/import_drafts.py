@@ -41,8 +41,13 @@ class _PreparedMedia:
     stored: StoredImage
 
 
-def _file_identity(info):
-    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+def _file_identity(info, *, cross_handle=False):
+    # Windows can report creation time from lstat and change time from
+    # fstat for the same file. Keep ctime for all same-source rechecks.
+    stamp = info.st_ctime_ns
+    if cross_handle and os.name == 'nt':
+        stamp = getattr(info, 'st_birthtime_ns', stamp)
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, stamp
 
 
 def inspect_import_image(data: bytes) -> tuple[str, int, int]:
@@ -218,19 +223,21 @@ class ImportDraftRepository:
         path = self._staged_file(media.staged_path)
         if path is None:
             raise ImportDraftConflict("Import staged image is missing")
-        before = _file_identity(path.lstat())
+        initial = path.lstat()
+        before = _file_identity(initial)
         if before[3] > MAX_IMPORT_IMAGE_BYTES:
             raise ImportDraftConflict("Import image exceeds the 30 MB file limit")
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(path, flags)
             with os.fdopen(fd, "rb") as source:
-                if _file_identity(os.fstat(source.fileno())) != before:
+                opened = os.fstat(source.fileno())
+                if _file_identity(opened, cross_handle=True) != _file_identity(initial, cross_handle=True):
                     raise ImportDraftConflict("Import staged image changed; retry the import")
                 data = source.read(MAX_IMPORT_IMAGE_BYTES + 1)
                 if len(data) > MAX_IMPORT_IMAGE_BYTES:
                     raise ImportDraftConflict("Import image exceeds the 30 MB file limit")
-                if _file_identity(os.fstat(source.fileno())) != before:
+                if _file_identity(os.fstat(source.fileno())) != _file_identity(opened):
                     raise ImportDraftConflict("Import staged image changed; retry the import")
             # Recheck directory and final-file identity after opening/reading.
             if _file_identity(self._staged_file(media.staged_path).lstat()) != before:

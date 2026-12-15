@@ -8,6 +8,7 @@ import type { GenerationJobRecord } from '../../types';
 
 export type AgentAssistantBlock =
   | { type: 'text'; key: string; content: string }
+  | { type: 'commentary'; key: string; content: string }
   | { type: 'image-task'; key: string; task: GenerationJobRecord }
   | { type: 'deleted-image-task'; key: string; taskId: string }
   | { type: 'tool'; key: string; callId: string; name: string; state?: string };
@@ -191,6 +192,7 @@ export function getAgentFailure(failure: string | AgentFailureData | null | unde
     authentication: ['认证或权限问题', '请检查供应商配置与访问权限。'],
     model_unsupported: ['模型或接口不支持', '请检查生图供应商与模型是否匹配。'],
     moderation: ['供应商审核拒绝', '可查看失败详情，或在对话中修改要求。'],
+    missing_final_answer: ['未收到最终回答', '本轮不会自动重试。需要时可重新请求回答。'],
     rate_limit: ['供应商限流', '请稍后再决定是否重试。'],
     service: ['供应商服务暂时异常', '请稍后检查原请求状态。'],
     network: ['网络超时或连接中断', '请先检查原请求状态，避免重复生成。'],
@@ -232,6 +234,7 @@ function messagePartText(part: NonNullable<AgentOutputItem['content']>[number]):
 
 export function getAgentAssistantBlocks(round: AgentRound, tasks: GenerationJobRecord[], fallback: string): AgentAssistantBlock[] {
   const blocks: AgentAssistantBlock[] = [];
+  const missingAnswer = round.failure?.kind === 'missing_final_answer';
   const rendered = new Set<string>();
   const calls = new Set<string>();
   const slots = [...new Set(round.outputTaskIds)].map(id => ({ id, task: tasks.find(task => task.id === id) }));
@@ -254,7 +257,8 @@ export function getAgentAssistantBlocks(round: AgentRound, tasks: GenerationJobR
   for (const [index, item] of output.entries()) {
     if (item.type === 'message') {
       const text = (item.content || []).map(messagePartText).filter(Boolean).join('\n');
-      if (text) blocks.push({ type: 'text', key: `text:${item.id || index}:${index}`, content: text });
+      const progress = missingAnswer || item.phase === 'commentary' || item.unverifiedCommentary;
+      if (text.trim()) blocks.push({ type: progress ? 'commentary' : 'text', key: `text:${item.id || index}:${index}`, content: text });
     }
     if (item.type !== 'image_generation_call' && item.type !== 'function_call' && item.type !== 'web_search_call') continue;
     const id = item.call_id || item.id || `call-${index}`;
@@ -272,7 +276,9 @@ export function getAgentAssistantBlocks(round: AgentRound, tasks: GenerationJobR
     if (firstIndex >= 0) slots.slice(0, firstIndex).filter(slot => !slot.task).forEach(pushSlot);
     matchingSlots.forEach(pushSlot);
   }
-  if (fallback && !blocks.some(block => block.type === 'text')) blocks.unshift({ type: 'text', key: 'text:fallback', content: fallback });
+  if (fallback && !blocks.some(block => block.type === 'text' || block.type === 'commentary')) {
+    blocks.unshift({ type: missingAnswer ? 'commentary' : 'text', key: 'text:fallback', content: fallback });
+  }
   slots.forEach(pushSlot);
   return blocks;
 }
