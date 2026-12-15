@@ -60,6 +60,7 @@ _MESSAGES = {
     'request_too_large': '请求内容超过接口或网关允许的大小，请减少本次发送内容后再提交。',
     'unknown': '本次图片请求未完成，原因未明确，请查看诊断信息。',
 }
+MISSING_FINAL_ANSWER = '模型只返回了过程说明，未收到最终回答。'
 UNVERIFIED_QUEUE_TARGET = '无法核实旧任务的原连接。请载入草稿，核对连接后重新提交。'
 _CONFIGURATION_REASONS = {
     'queued_target_unverified': UNVERIFIED_QUEUE_TARGET,
@@ -206,6 +207,9 @@ def classify_failure(raw=None, *, code=None):
         uncertain = True
     elif uncertain:
         kind = 'network'
+    elif code == 'missing_final_answer':
+        return {'kind': code, 'message': MISSING_FINAL_ANSWER, 'outcomeUnknown': False,
+                'detail': MISSING_FINAL_ANSWER, 'reasonProvided': True}
     elif category == 'upstream_error' or (status is not None and status >= 500):
         kind = 'service'
     message = (_CONFIGURATION_REASONS.get(data.get('configuration_reason'), '本地连接配置未通过校验，尚未提交请求。')

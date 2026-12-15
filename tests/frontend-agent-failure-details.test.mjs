@@ -9,6 +9,23 @@ const module = { exports: {} };
 new Function('module', 'exports', compiled)(module, module.exports);
 const api = module.exports;
 
+test('commentary remains visible without becoming an executable answer or duplicated fallback', () => {
+  const message = (id, phase, text) => ({ type: 'message', id, phase, content: [{ type: 'output_text', text }] });
+  const progress = message('progress', 'commentary', '```prompt\nNot ready\n```');
+  const round = { id: 'r', requestId: 'a', status: 'error', outputTaskIds: [],
+    failure: { kind: 'missing_final_answer', detail: '未收到最终回答。', outcomeUnknown: false },
+    responseOutput: [message('progress', 'final_answer', 'Superseded'), progress] };
+  const blocks = api.getAgentAssistantBlocks(round, [], 'Not ready');
+  assert.deepEqual(blocks.map(block => block.type), ['commentary']);
+  assert.equal(blocks[0].content, progress.content[0].text);
+  const failure = api.getAgentRequestFailure(round);
+  assert.equal(failure.label, '未收到最终回答');
+  assert.doesNotMatch(failure.action, /生图|图片/);
+  const done = { ...round, status: 'done', failure: null,
+    responseOutput: [progress, message('final', 'final_answer', 'Finished')] };
+  assert.deepEqual(api.getAgentAssistantBlocks(done, [], '').map(block => block.type), ['commentary', 'text']);
+});
+
 test('result presentation carries the sanitized provider reason instead of raw job errors', () => {
   const detail = '供应商说明：Input image did not pass the safety check. 错误码：moderation_blocked；审核阶段：输入。';
   const job = { status: 'failed', error: 'RAW_PRIVATE_VALUE', metadata: { failure: { kind: 'moderation', detail, reasonProvided: true } } };

@@ -22,7 +22,7 @@ import tempfile
 import unicodedata
 import uuid
 import zlib
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Iterator
@@ -572,6 +572,37 @@ def _validate_database(path: Path, *, library: Path | None = None,
             conn.close()
 
 
+_RECOVERY_JOB_ID = re.compile(r"gen_(?:[a-f0-9]{16}|[a-f0-9]{32}|(?:native|recipe|retry)_[a-f0-9]{64})")
+_RECEIPT_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, sqlite3.Error)
+
+
+def _archive_job(conn, job_id):
+    cursor = conn.execute("SELECT * FROM generation_jobs WHERE id=?", (job_id,))
+    row = cursor.fetchone()
+    if row is None:
+        raise ValueError("Missing original job")
+    data = dict(zip((column[0] for column in cursor.description), row))
+    for key in ("parameters", "metadata"):
+        data[key] = json.loads(data.get(key) or "{}")
+        if not isinstance(data[key], dict):
+            raise ValueError("Invalid job metadata")
+    data["reference_image_ids"] = json.loads(data.get("reference_image_ids") or "[]")
+    if not isinstance(data["reference_image_ids"], list):
+        raise ValueError("Invalid reference identity")
+    return SimpleNamespace(**data)
+
+
+def _receipt_error(marker, kind):
+    # The JSON and directory name may themselves contain sensitive input.
+    job_id = marker.parent.name
+    if not _RECOVERY_JOB_ID.fullmatch(job_id):
+        return _error(f"Invalid {kind} recovery record outside a recognized job directory. "
+                      "Preserve the files for manual inspection.")
+    return _error(f"Invalid {kind} recovery record for {job_id} ({marker.name}). "
+                  "Preserve the original files. Check the task identity, receipt and image against a trusted backup "
+                  f"with repair-receipt ARCHIVE --job {job_id} --kind {kind}. Do not regenerate the image.")
+
+
 def _validate_result_recovery_records(conn: sqlite3.Connection, library: Path) -> None:
     """Retain safe recovery evidence without trusting arbitrary sidecar JSON.
 
@@ -584,21 +615,9 @@ def _validate_result_recovery_records(conn: sqlite3.Connection, library: Path) -
     root = library / "generation-results"
     for receipt in root.glob("*/" + RECEIPT_NAME):
         try:
-            cursor = conn.execute("SELECT * FROM generation_jobs WHERE id=?", (receipt.parent.name,))
-            row = cursor.fetchone()
-            if row is None:
-                raise ValueError("Missing original job")
-            data = dict(zip((column[0] for column in cursor.description), row))
-            for key in ("parameters", "metadata"):
-                data[key] = json.loads(data.get(key) or "{}")
-                if not isinstance(data[key], dict):
-                    raise ValueError("Invalid job metadata")
-            data["reference_image_ids"] = json.loads(data.get("reference_image_ids") or "[]")
-            if not isinstance(data["reference_image_ids"], list):
-                raise ValueError("Invalid reference identity")
-            validate_receipt(library, SimpleNamespace(**data))
-        except (OSError, ValueError, TypeError, sqlite3.Error):
-            raise _error("Library contains an invalid local result recovery record; preserve its files and check the original task before backing up") from None
+            validate_receipt(library, _archive_job(conn, receipt.parent.name))
+        except _RECEIPT_ERRORS:
+            raise _receipt_error(receipt, "local") from None
     from backend.services.agent_native_result_recovery import NATIVE_RECEIPT_NAME, validate_native_receipt
     previous_factory = conn.row_factory
     try:
@@ -606,8 +625,8 @@ def _validate_result_recovery_records(conn: sqlite3.Connection, library: Path) -
         for receipt in root.glob("*/" + NATIVE_RECEIPT_NAME):
             try:
                 validate_native_receipt(library, receipt.parent.name, connection=conn)
-            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
-                raise _error("Library contains an invalid Native result recovery record; preserve its files and check the original request before backing up") from None
+            except _RECEIPT_ERRORS:
+                raise _receipt_error(receipt, "native") from None
     finally:
         conn.row_factory = previous_factory
 
@@ -1331,6 +1350,134 @@ def verify_backup(archive_path: Path | str, library_path: Path | str | None = No
     with tempfile.TemporaryDirectory(prefix=".library-archive-verify-") as temp_name:
         manifest, _ = _verify_to_temp(archive, Path(temp_name))
     return manifest
+
+
+def _check_repair_target(conn, library, job_id, kind, raw):
+    """A portable copy proves its own consistency, not ownership in this library."""
+    from backend.services.agent_native_result_recovery import validate_native_receipt
+    from backend.services.generation_jobs import GenerationJobRepository
+    from backend.services.generation_result_recovery import validate_receipt
+
+    if kind == "native":
+        proof = validate_native_receipt(library, job_id, connection=conn, _receipt_data=raw)
+        owner = conn.execute(
+            """SELECT r.stop_requested, r.state, a.deleted, c.deleted
+               FROM agent_requests r JOIN agent_rounds a ON a.id=r.round_id
+               JOIN agent_conversations c ON c.id=r.conversation_id WHERE r.id=?""",
+            (proof["requestId"],),
+        ).fetchone()
+        if not owner or owner[0] or owner[1] == "stopped" or owner[2] or owner[3]:
+            raise ValueError()
+        link = conn.execute(
+            """SELECT job_id FROM agent_tool_jobs
+               WHERE request_id=? AND step=? AND call_id=? AND item_id='single'""",
+            (proof["requestId"], proof["step"], proof["callId"]),
+        ).fetchone()
+        if not conn.execute("SELECT 1 FROM generation_jobs WHERE id=?", (job_id,)).fetchone():
+            if link is not None:
+                raise ValueError()
+            return proof  # Native may have stopped before the first job INSERT.
+        if not link or link[0] != job_id:
+            raise ValueError()
+
+    job = _archive_job(conn, job_id)
+    if (job.status not in {"queued", "running", "failed", "succeeded", "accepted"}
+            or job.metadata.get("_generation_accept_claim") or job.metadata.get("retried_by_generation_job_id")):
+        raise ValueError()
+    GenerationJobRepository._assert_result_owner_active(conn, job)
+    agent = job.metadata.get("agent") or {}
+    if job.provider == "agent_native" and agent.get("nativeTerminalStatus") in {"failed", "incomplete"}:
+        raise ValueError()
+    if kind == "local":
+        proof = validate_receipt(library, job, _receipt_data=raw)
+    else:
+        if (job.provider != "agent_native" or agent.get("requestId") != proof["requestId"]
+                or agent.get("toolCallId") != proof["callId"] or job.edited_prompt_text is not None
+                or agent.get("roundId") != proof["roundId"]
+                or job.result_path and job.prompt_text != proof["prompt"]):
+            raise ValueError()
+    if job.result_path or job.status in {"succeeded", "accepted"}:
+        if job.result_path != proof["result"]["path"] or job.result_sha256 != proof["result"]["sha256"]:
+            raise ValueError()
+    return proof
+
+
+def repair_receipt(archive_path, library_path, job_id: str, kind: str, *, confirm=False) -> str:
+    """Check or restore one damaged marker. Never import an image or mutate a job."""
+    from backend.services import image_store
+    from backend.services.agent_native_result_recovery import NATIVE_RECEIPT_NAME, MAX_NATIVE_RECEIPT_BYTES
+    from backend.services.generation_result_recovery import (
+        RECEIPT_NAME, MAX_RECEIPT_BYTES, _read_regular, _receipt_json, job_directory,
+    )
+
+    if kind not in ("local", "native") or not _RECOVERY_JOB_ID.fullmatch(job_id):
+        raise _error("Expected a generated job ID and a local or native receipt")
+    name, limit = ((RECEIPT_NAME, MAX_RECEIPT_BYTES) if kind == "local"
+                   else (NATIVE_RECEIPT_NAME, MAX_NATIVE_RECEIPT_BYTES))
+    library = _resolve_library_arg(library_path, create_default=False)
+    archive = Path(archive_path).expanduser().absolute()
+    _assert_active_library(library)
+    _assert_outside_library(archive, library, label="Backup archive")
+    if not archive.is_file() or _is_reparse_or_link(archive):
+        raise _error("Choose an existing, non-linked portable backup")
+
+    with LibraryOperationLock(library):
+        _assert_active_library(library)
+        # Validate the entire archive before taking bytes from the private staging copy.
+        with tempfile.TemporaryDirectory(prefix=".receipt-check-", dir=library.parent) as tmp:
+            _, stage = _verify_to_temp(archive, Path(tmp))
+            try:
+                raw = _read_regular(job_directory(stage, job_id) / name, limit)
+            except _RECEIPT_ERRORS:
+                raise _error(f"The backup has no usable {name} for {job_id}") from None
+        database = library / "db.sqlite"
+        try:
+            marker = job_directory(library, job_id) / name
+            for path in (database, marker):
+                if not stat.S_ISREG(path.lstat().st_mode) or path.lstat().st_nlink != 1 or _is_reparse_or_link(path):
+                    raise ValueError()
+            before = _read_regular(marker, limit)
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("BEGIN")
+                proof = _check_repair_target(conn, library, job_id, kind, raw)
+                if before == raw:
+                    return f"Matching {name} already present for {job_id}. No changes."
+                # Repair unreadable JSON or missing fields. Never choose between
+                # contradictory evidence, even if one version fails validation.
+                try:
+                    existing = _receipt_json(before)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    pass
+                else:
+                    if not isinstance(existing, dict) or any(
+                        key not in proof or type(value) is not type(proof[key]) or value != proof[key]
+                        for key, value in existing.items()
+                    ):
+                        raise ValueError()
+                    if existing.keys() == proof.keys():
+                        return f"Matching {name} already present for {job_id}. No changes."
+                if not confirm:
+                    return f"Verified {name} for {job_id}. No changes. Repeat with --yes to repair only this receipt."
+                # Keep untrusted bytes outside the library and out of future archives.
+                saved = library.parent / f".receipt-original-{job_id}-{uuid.uuid4().hex}"
+                fd = os.open(saved, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(before)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                _sync_directory(saved.parent)
+                if (_read_regular(saved, limit) != before or job_directory(library, job_id) != marker.parent
+                        or _read_regular(marker, limit) != before or _check_repair_target(
+                            conn, library, job_id, kind, raw) != proof):
+                    raise ValueError()
+                image_store._atomic_write_bytes(marker, raw)
+        except _RECEIPT_ERRORS:
+            raise _error(f"Could not safely repair {name} for {job_id}. Check the existing marker, "
+                         "task ownership, result image and write permissions. Preserve all evidence.") from None
+        return (f"Restored {name} for {job_id}. Original retained beside the library as {saved.name}. "
+                "Retry backup and use local result recovery. No generation requested.")
 
 
 def _hold_restored_work(library: Path) -> None:

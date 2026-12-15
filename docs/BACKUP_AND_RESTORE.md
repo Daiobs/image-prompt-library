@@ -40,6 +40,31 @@ image-prompt-library restore /safe/place/image-prompt-library-backup.tar.gz --ye
 
 Source checkouts may continue to use `./scripts/backup.sh`; it is now a compatibility wrapper around the same portable backup engine.
 
+## Repair one damaged result receipt
+
+If backup reports an invalid recovery record, keep the original files. Use the
+job ID and kind from the error. The kind is `local` for `local-result.json`
+or `native` for `native-final.json`. Stop the app first and choose a trusted
+portable backup that still contains that exact receipt. A database snapshot
+alone cannot supply it. Allow temporary disk space for a full archive check.
+
+```bash
+image-prompt-library repair-receipt /safe/place/backup.tar.gz --job JOB_ID --kind local
+```
+
+This checks the archive, current task, existing marker and original image
+without replacing anything. Only after a successful check, repeat the same
+command with `--yes` to repair unreadable JSON or missing top-level fields.
+It preserves the damaged bytes beside the library as `.receipt-original-*`.
+Keep that file private and restrict access to the parent directory. It stays
+outside future library archives.
+
+The command only replaces the marker. Run backup again and use
+[local result recovery](LOCAL_RESULT_RECOVERY.md) for the original task.
+No generation request is sent. If the receipt is absent, evidence conflicts,
+the image changed, or the task was stopped, preserve the files for manual
+inspection. Do not regenerate or delete the receipt to get past a backup error.
+
 ## Portable archive contract
 
 The `.tar.gz` archive has a fixed, versioned layout:

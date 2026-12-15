@@ -388,6 +388,32 @@ test('Native Agent settings keep both Responses model catalogs unrestricted', as
   assert.deepEqual(h.saves, []);
 });
 
+test('incompatible or incomplete saved connections stay visible but never serve as Agent text catalogs', async t => {
+  const profiles = [profile('a'), { ...profile('muse'), service_preset: 'muse' },
+    { ...profile('gemini'), protocol: 'gemini_native' }, { ...profile('seedream'), protocol: 'seedream_native' },
+    { ...profile('incomplete'), configured: false }];
+  const h = settings(t, { ...agentConfig, textProfileId: 'muse', imageProfileId: 'muse' }, { profiles });
+  await h.flush();
+  const [textSelect, imageSelect] = h.find('select', p => p.value === 'muse');
+  const disabled = props => nodes({ props }).filter(n => n.type === 'option' && n.props.disabled).map(n => n.props.value);
+  assert.deepEqual(disabled(textSelect), ['muse', 'gemini', 'seedream', 'incomplete']);
+  assert.deepEqual(disabled(imageSelect), []);
+  assert.deepEqual(h.fields().map(field => field.profile?.id), [undefined, 'muse']);
+  assert.ok(h.text().includes('文字配置待完善'));
+  assert.equal(h.find('button', p => p.type === 'submit')[0].disabled, true);
+  await h.find('form')[0].onSubmit({ preventDefault() {} }); await h.flush();
+  assert.deepEqual(h.saves, []);
+  textSelect.onChange({ target: { value: 'a' } }); await h.flush();
+  assert.equal(h.find('button', p => p.type === 'submit')[0].disabled, false);
+  assert.deepEqual(h.fields().map(field => field.profile?.id), ['a', 'muse']);
+  assert.deepEqual(h.fields().map(field => field.value), ['typed-text', 'typed-image']);
+  h.find('select', p => p.value === 'hybrid')[0].onChange({ target: { value: 'off' } });
+  h.update({ workspaceProfileId: 'gemini', uiLanguage: 'en' }); await h.flush();
+  assert.deepEqual(h.fields().map(field => field.profile?.id), [undefined, undefined]);
+  assert.ok(h.text().includes('workspace'));
+  assert.equal(h.saves.length, 0);
+});
+
 test('current API mode follows the supplied workspace profile rather than the independently saved text profile', async t => {
   const h = settings(t, { ...agentConfig, apiConfigMode: 'off', textProfileId: 'a' }); await h.flush();
   h.update({ workspaceProfileId: 'b' }); await h.flush();

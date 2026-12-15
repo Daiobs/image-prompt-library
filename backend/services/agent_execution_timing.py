@@ -179,7 +179,8 @@ def result_summary(round_data, request, jobs, text_completed=False):
     unknown |= any((job.get('metadata') or {}).get('failure', {}).get('outcomeUnknown') is True for job in present)
     unknown |= len(ids) != len(present) or any(job['status'] == 'unknown' for job in present)
     model_completed = any(item.get('state') == 'completed' for item in (round_data.get('execution') or {}).get('modelSteps', []))
-    summary = {'requestState': state, 'textCompleted': bool(text_completed or model_completed or state == 'completed'),
+    missing_answer = ((request or {}).get('error') or {}).get('code') == 'missing_final_answer'
+    summary = {'requestState': state, 'textCompleted': not missing_answer and bool(text_completed or model_completed or state == 'completed'),
                'imageJobsCreated': len(ids), 'imageJobsQueued': count({'queued'}), 'imageJobsRunning': count({'running'}),
                'imageJobsSucceeded': count({'succeeded', 'accepted'}), 'imageJobsFailed': count({'failed'}),
                'imageJobsCancelled': count({'cancelled'}), 'imageJobsAccepted': count({'accepted'}),

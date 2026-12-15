@@ -66,6 +66,17 @@ def test_staged_hash_mismatch_does_not_claim_another_file(tmp_path):
     assert path.read_bytes() == png()
 
 
+def test_restored_staging_file_with_distinct_creation_and_change_times(tmp_path):
+    import os
+    repo, path, draft = fixture(tmp_path)
+    original = path.read_bytes()
+    # Like a file written across two clock ticks during archive extraction.
+    info = path.stat()
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns - 2_000_000_000))
+    saved = repo.accept_draft(draft.id)
+    assert (repo.library_path / saved.item.images[0].original_path).read_bytes() == original
+
+
 def test_source_replaced_between_validation_and_open_is_rejected(tmp_path, monkeypatch):
     import backend.services.import_drafts as imports
     repo, path, draft = fixture(tmp_path)

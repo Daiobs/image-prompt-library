@@ -37,7 +37,7 @@ from backend.services.providers.registry import text_provider_for_profile
 from backend.services import agent_execution_timing as timing
 from backend.services import agent_editing_task as editing
 from backend.services.agent_diagnostics import (
-    classify_failure, image_job_outcome_unknown, network_configuration_diagnostics, safe_diagnostics,
+    MISSING_FINAL_ANSWER, classify_failure, image_job_outcome_unknown, network_configuration_diagnostics, safe_diagnostics,
 )
 from backend.services.api_network import ApiNetworkError, create_api_client
 from backend.services.agent_image_inputs import encode_verified_image
@@ -863,14 +863,19 @@ def run_request(library, request_id):
                 if any(c.get("call_id") not in paired for c in calls):
                     execute_calls(repo, request_id, pending["step"], output, refs_for_request(repo, request))
                     request = check_active(repo, request_id)
+                # Only this step's last version of each message can finish the answer.
+                messages = merge_output([], [item for item in output if item.get('type') == 'message'])
+                has_answer = bool(output_text(messages).strip())
                 state_answer_complete = (calls and all(c.get('name') == 'update_task_context' for c in calls)
-                    and bool(output_text([item for item in output if item.get('phase') != 'commentary']).strip())
+                    and has_answer
                     and all('error' not in json.loads(o.get('output', '{}'))
                         for o in request['round']['responseOutput'] if o.get('type') == 'function_call_output' and o.get('call_id') in {c.get('call_id') for c in calls}))
                 if not calls or state_answer_complete or generation_finishes_request(repo, request, calls):
                     current_jobs = [repo.jobs.get_job(jid) for jid in request['round']['outputTaskIds']]
                     if any(job.status not in {"succeeded", "accepted"} for job in current_jobs):
                         raise AgentError("image_job_failed", timing.image_failure_message(current_jobs))
+                    if not current_jobs and not has_answer and any(item.get('phase') == 'commentary' for item in messages):
+                        raise AgentError("missing_final_answer", MISSING_FINAL_ANSWER)
                     repo.update(request_id, state="completed", outcome="known")
                     return
             if request["usage"]["responseStepsStarted"] >= request["body"]["authorization"]["maxToolRounds"]:

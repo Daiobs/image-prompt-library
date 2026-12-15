@@ -1497,7 +1497,7 @@ function Invoke-LibraryArchive {
 }
 
 function Show-Usage {
-    Write-Output "Usage: image-prompt-library <version|status|doctor|start|stop|update|rollback|backup|verify-backup|restore|sample-data|uninstall>"
+    Write-Output "Usage: image-prompt-library <version|status|doctor|start|stop|update|rollback|backup|verify-backup|repair-receipt|restore|sample-data|uninstall>"
 }
 
 try {
@@ -1518,6 +1518,7 @@ try {
         "update" { Update-App -Context $context -Arguments $rest }
         "backup" { Invoke-LibraryArchive -Context $context -Operation "backup" -Arguments $rest }
         "verify-backup" { Invoke-LibraryArchive -Context $context -Operation "verify-backup" -Arguments $rest }
+        "repair-receipt" { Invoke-LibraryArchive -Context $context -Operation "repair-receipt" -Arguments $rest }
         "restore" { Invoke-LibraryArchive -Context $context -Operation "restore" -Arguments $rest }
         "sample-data" { Install-SampleData -Context $context -Arguments $rest }
         "uninstall" { Invoke-Uninstall -Context $context -Arguments $rest }

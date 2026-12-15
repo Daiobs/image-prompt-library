@@ -35,6 +35,7 @@ export interface AgentImage {
 }
 export interface AgentOutputItem {
   id?: string; type: string; call_id?: string; name?: string; status?: string;
+  phase?: 'commentary' | 'final_answer' | null;
   arguments?: string; content?: Array<{ type: string; text?: string; refusal?: string; annotations?: Array<{ type: string; url?: string; title?: string }> }>;
 }
 export interface AgentModelInfo {

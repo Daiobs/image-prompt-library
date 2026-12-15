@@ -18,6 +18,7 @@ import { agentPhaseLabels, getAgentAssistantBlocks, getAgentImageProgress, getAg
 import { insertMention, referenceKey, resolveAgentPromptImageReferences, type ReferenceChoice } from '../../utils/playground/agentImageReferences';
 import { AGENT_DRAFT_KEY, AGENT_IMAGE_MODE_PREFIX, AGENT_PROMPT_EXECUTIONS_KEY, acknowledgeAgentDraft, clearPendingPromptExecution, draftFromPendingAgentSubmission, readAgentDrafts, readAgentImageMode, readPendingAgentSubmissions, readPendingPromptExecutions, saveAgentImageMode, savePendingPromptExecution, shouldSubmitAgentOnKey, type AgentDraft, type PendingAgentSubmission, type PendingPromptExecution } from '../../utils/playground/agentSubmission';
 import { resolveAuto4k } from '../../utils/compatibleRecipe';
+import { agentTextProfileIssue } from '../../utils/profileSettings';
 import { agentJobSource, sharedImageCount, type AgentGalleryCommand, type GalleryImageSettings } from '../../utils/agentGalleryBridge';
 import { readLocalPreferences } from '../../utils/localPreferences';
 import { AGENT_INPUT_PREFERENCES_EVENT, readAgentInputPreferences } from '../../utils/agentInputPreferences';
@@ -286,7 +287,22 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
   const imageModel = draft.imageConfig ? draft.imageConfig.model || (config?.config.apiConfigMode === 'hybrid' ? imageProfile?.model : '') || '' : config?.config.imageModel || (config?.config.apiConfigMode === 'hybrid' ? imageProfile?.model : '') || '';
   const incompatibleImageSelection = Boolean(config && config.config.apiConfigMode !== 'hybrid' && draft.imageConfig?.profileId);
   const imageReady = !sharedUnavailable && (config?.config.apiConfigMode !== 'hybrid' || (draft.imageConfig ? Boolean(imageProfile?.configured && imageModel.trim()) : Boolean(config.imageReady)));
-  const currentProfile = config?.profiles.find(profile => profile.id === (config.config.apiConfigMode === 'off' ? activeProfileId : config.config.textProfileId));
+  const followsWorkspace = config?.config.apiConfigMode === 'off';
+  const currentProfile = config?.profiles.find(profile => profile.id === (followsWorkspace ? activeProfileId : config.config.textProfileId));
+  const profileIssue = currentProfile ? agentTextProfileIssue(currentProfile) : followsWorkspace ? '请选择连接' : '';
+  const textReady = !loading && config?.ready && !profileIssue;
+  const workspaceSelector = followsWorkspace && (panel === 'model' || panel === 'options') && (
+    <label className="agent-profile-select">本轮 API 配置
+      <select aria-label="本轮 API 配置" disabled={draftLocked} value={activeProfileId} onChange={event => setActiveProfileId(event.target.value)}>
+        <option value="">选择配置</option>
+        {activeProfileId && !currentProfile && <option value={activeProfileId} disabled>原先选择的配置已不可用</option>}
+        {config.profiles.map(profile => {
+          const issue = agentTextProfileIssue(profile);
+          return <option key={profile.id} value={profile.id} disabled={Boolean(issue)}>{profile.display_name}{issue && ` · ${issue}`}</option>;
+        })}
+      </select>
+    </label>
+  );
   const detailRound = current?.conversation.rounds.find(round => round.id === detailRoundId);
   const detailRequest = current?.request?.id === detailRound?.requestId ? current?.request : null;
   const taskContext = current?.taskContext;
@@ -569,20 +585,24 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
   }
   useEffect(() => {
     if (!active) return;
-    let disposed = false;
+    let revision = 0;
     setError('');
-    void getAgentConfig().then(value => {
-      if (disposed) return;
-      setConfig(value);
-    }).catch(reason => { if (!disposed) setError(errorText(reason)); }).finally(() => { if (!disposed) setLoading(false); });
-    const refreshConfig = () => { void getAgentConfig().then(value => {
-      if (disposed) return;
-      setConfig(value);
-      if (!value.config.webSearch || !value.capabilities.webSearch) setAllowWebSearch(false);
-
-    }).catch(reason => { if (!disposed) setError(errorText(reason)); }); };
+    // An older read must not re-enable a deleted or reconfigured connection.
+    const refreshConfig = async () => {
+      const request = ++revision;
+      setLoading(true);
+      try {
+        const value = await getAgentConfig();
+        if (request === revision) setConfig(value);
+      } catch (reason) {
+        if (request === revision) { setConfig(null); setError(errorText(reason)); }
+      } finally {
+        if (request === revision) setLoading(false);
+      }
+    };
+    void refreshConfig();
     window.addEventListener('ipl:agent-config-changed', refreshConfig);
-    return () => { disposed = true; window.removeEventListener('ipl:agent-config-changed', refreshConfig); };
+    return () => { revision++; window.removeEventListener('ipl:agent-config-changed', refreshConfig); };
   }, [active]);
   useEffect(() => {
     // An explicit Gallery handoff owns initial destination selection. A late
@@ -682,8 +702,15 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
       textarea.current?.focus();
     });
   }
+  function showTextConfiguration() {
+    if (loading) return;
+    if (followsWorkspace && profileIssue) openPanel('model');
+    else openSettings();
+  }
+
   async function retryText(round: AgentRound) {
     if (!current || !config || busy || inFlight || uncertain || uploading || handoffBusy) return;
+    if (!textReady) return showTextConfiguration();
     const conversation = current, key = current.conversation.id;
     const frozenConfig = structuredClone(config), frozenParams = emptyDraft().params;
     const value = await submitPrepared(async command => {
@@ -735,6 +762,7 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
     if (!choice.text.trim()) return '这段提示词为空。';
     if (!config) return '正在读取生图设置，请稍后再试。';
     if (config.config.apiConfigMode === 'off') return '当前调用方式暂不支持直接生成。可以继续对话，或在设置中主动选择 Native / Hybrid。';
+    if (config.config.apiConfigMode === 'native' && !textReady) return '请先在 Agent 设置中检查 Responses 连接和模型。';
     if (!task || task.unresolvedItems.length || task.taskType === 'image_edit' && !task.target) return '还无法确定要编辑哪张图片，请在对话中说明或重新添加图片。';
     if (task.historyDependencies.some(item => item.reason !== 'unreconciled_user_addition')) return '这份配方还依赖之前的要求，请先在对话中说明需要沿用的内容。';
     if (value.conversation.rounds.find(round => round.id === value.conversation.activeRoundId)?.maskImageId) return '带蒙版的编辑请继续使用原编辑流程，暂不支持此按钮直接生成。';
@@ -850,6 +878,7 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
   }
   async function continuePromptOptimization(choice: PromptChoice) {
     if (activeIdRef.current !== activeId || !current || !config || draftLocked || inFlight || uploading || handoffBusy || directPostLock.current) return;
+    if (!textReady) return showTextConfiguration();
     if (readPendingPromptExecutions(localStorage).some(entry => entry.conversationId === current.conversation.id)) { setError('此会话还有尚未确认的生成，请先检查原回执。'); return; }
     const conversation = current, prompt = choice.text, frozenConfig = structuredClone(config);
     const result = await submitPrepared(async command => {
@@ -963,7 +992,7 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
     } catch (reason) { setError(errorText(reason)); } finally { setUploading(false); }
   }
   async function submit() {
-    if (activeIdRef.current !== activeId || busy || handoffBusy || uploading || inFlight || uncertain || pendingPromptExecution || conversationUnavailable || !draft.text.trim() || !config) return;
+    if (activeIdRef.current !== activeId || busy || handoffBusy || uploading || inFlight || uncertain || pendingPromptExecution || conversationUnavailable || !draft.text.trim() || !config || !textReady) return;
     if (imagesAllowed && incompatibleImageSelection) {setError('生图方式已改变，旧供应商选择不适用于当前方式。请在生图设置中重新选择生图模型；原草稿和附件保留。');return;}
     if (imagesAllowed && (!imageReady || imageCount > config.config.maxImageJobs)) { setError(sharedUnavailable || (!imageReady ? '请先完善生图设置，草稿与附件保留。' : `当前数量 ${imageCount} 超出 Agent 已配置的 ${config.config.maxImageJobs} 张安全上限，请调整数量或设置中的上限。`)); return; }
     if (draft.refs.some(ref => ref.missing)) { setError('存在缺失参考图，请明确替换或移除后再发送。'); return; }
@@ -1100,6 +1129,9 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
           const siblings = getAgentSiblingRounds(current!.conversation, round);
           const branchIndex = siblings.findIndex(item => item.id === round.id);
           const blocks = getAgentAssistantBlocks(round, current!.jobs, assistant?.content || '');
+          // Older snapshots included commentary in the stored answer.
+          const copyAnswer = blocks.some(block => block.type === 'commentary')
+            ? blocks.flatMap(block => block.type === 'text' ? [block.content] : []).join('\n\n') : assistant?.content;
           const summary = getAgentRoundSummary(round, current!.jobs, current!.request);
           const outcome = getAgentRoundStatus(round, summary);
           const imageProgress = getAgentImageProgress(round, current!.jobs, current!.request);
@@ -1125,6 +1157,7 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
             <div className="agent-assistant-message" aria-label={`Agent，第 ${roundIndex + 1} 轮`}>
               {round.kind === 'prompt_execution' && round.directRecipe && <section className="agent-confirmed-recipe-card" aria-label="已确认配方生成记录"><strong>按已确认配方生成，未经过额外文字规划</strong><p>{round.directRecipe.mode === 'native' ? '使用原生 Responses 图片协议，本次仍有图片请求。' : '通过已选 Images 图片接口生成。'}</p><p>{round.directRecipe.imageCount} 张 · {String(round.directRecipe.params.model || '供应商默认图片模型')} · {String(round.directRecipe.params.size || 'auto')} · {String(round.directRecipe.params.quality || 'auto')} · {String(round.directRecipe.params.output_format || 'png')}</p><p>Prompt 来源：{round.directRecipe.promptSource.kind === 'model' ? 'Agent 回答，由你明确选择' : '你明确选择的原文'} · 配方参考图 {round.directRecipe.references.length} 张</p>{round.directRecipe.references.length > 0 && <ol>{round.directRecipe.references.map(reference => <li key={reference.assetId}>{reference.order + 1}. {referenceRoleText[reference.role] || reference.role}</li>)}</ol>}</section>}
               {blocks.map(block => {
+                if (block.type === 'commentary') return <p key={block.key} className="agent-round-outcome">过程说明 · {block.content}</p>;
                 if (block.type === 'text') {
                   const choiceSource = { kind: 'model' as const, roundId: round.id, ...(assistant?.id ? { messageId: assistant.id } : {}) };
                   const sourceId = `${round.id}:${assistant?.id || 'answer'}:${block.key === 'text:fallback' && assistant?.id ? `text:${assistant.id}` : block.key}`;
@@ -1151,7 +1184,7 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
               {!localRequestRecovery && !requestFailure && showOutcome && <p className="agent-round-outcome" role="status">{summary.imageJobsSucceeded > 0 && requestAttention ? '已保留成功图片；后续请求未正常完成，请查看回答详情。' : outcome}</p>}
               {Boolean(round.retryTaskIds?.length) && <section className="agent-retry-results" aria-label="本轮图片的重试结果"><h4>重试结果</h4>{retryProgress && <ImageResultProgress round={{ ...round, outputTaskIds: round.retryTaskIds!, responseOutput: [], resultSummary: undefined, failure: null }} jobs={current!.jobs} progress={retryProgress} />}{round.retryTaskIds!.map(id => { const job = current!.jobs.find(row => row.id === id); return job ? renderResult(job) : <p key={id} className="agent-missing-image">重试任务记录不可用。</p>; })}</section>}
               <div className="agent-answer-actions">
-                {assistant?.content && <button className="agent-text-button" aria-label="复制回答" title="复制回答" onClick={() => void copyTextToClipboard(assistant.content).then(ok => setNotice(ok ? '已复制回答' : '复制失败'))}><Copy size={15} /></button>}
+                {copyAnswer && <button className="agent-text-button" aria-label="复制回答" title="复制回答" onClick={() => void copyTextToClipboard(copyAnswer).then(ok => setNotice(ok ? '已复制回答' : '复制失败'))}><Copy size={15} /></button>}
                 {!localRequestRecovery && !requestFailure && !round.outputTaskIds.length && !round.retryTaskIds?.length
                   && !(summary.outcomeUnknown && summary.maxImageJobs)
                   && <button className="agent-text-button" aria-label="重试回答" title="重试回答，保留当前草稿" disabled={inFlight || busy || Boolean(uncertain) || uploading || handoffBusy} onClick={() => void retryText(round)}><RotateCcw size={15} /></button>}
@@ -1173,6 +1206,10 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
         {unconfirmedSubmission && <div className="agent-uncertain"><strong>上次提交结果尚未确认</strong><p>冻结的内容与请求 ID 已保留，重载不会自动重新收费提交。</p><button aria-label="检查原请求状态" disabled={busy} onClick={() => void reconcile(unconfirmedSubmission)}>检查原请求状态</button><button aria-label="用同一请求恢复" disabled={busy} onClick={() => void reconcile(unconfirmedSubmission, true)}>用同一请求恢复</button></div>}
         {unconfirmedPromptExecution && <div className="agent-uncertain" aria-label="直接生成回执待确认"><strong>直接生成回执待确认</strong><p>本次冻结：{unconfirmedPromptExecution.payload.imageCount} 张 · {unconfirmedPromptExecution.payload.imageConfig.model || '供应商默认图片模型'} · {unconfirmedPromptExecution.payload.params.size} · {unconfirmedPromptExecution.payload.params.quality}。原请求 ID 与配方已保存；刷新仅检查原回执。</p><button type="button" aria-label="检查本次直接生成状态" disabled={busy} onClick={() => void checkPromptExecution(unconfirmedPromptExecution)}>检查本次生成状态</button></div>}
         {config && !config.ready && <p className="agent-help">{config.issues.map(issue => issue.message).join('；')} <button className="agent-text-button" aria-label="打开 Agent 设置" onClick={onOpenSettings}>打开设置</button></p>}
+        {config?.ready && profileIssue && <p className="agent-help">
+          {followsWorkspace ? <>请为「本轮 API 配置」选择可用的 Responses 连接。 <button className="agent-text-button" aria-label="选择本轮 API 配置" onClick={event => openPanel('model', event.currentTarget)}>选择连接</button></>
+            : <>当前文字连接不可用，请改选支持 Responses 的连接。 <button className="agent-text-button" aria-label="打开 Agent 设置" onClick={onOpenSettings}>打开设置</button></>}
+        </p>}
         {draft.editId && <div className="agent-edit-notice">{draft.origin === 'regenerate' ? '重新生成' : '编辑重发'}会建立新分支，原记录保留。<button aria-label="取消分支编辑" disabled={draftLocked} onClick={() => updateDraft({ editId: null, origin: 'send' })}>取消分支编辑</button></div>}
         <div className="agent-composer" onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }} onDrop={event => { if (!event.dataTransfer.files.length) return; event.preventDefault(); void addFiles(Array.from(event.dataTransfer.files)); }}>
           {draft.refs.length > 0 && <div className="agent-reference-strip">{draft.refs.map((choice, index) => <div key={referenceKey(choice.reference)} className={choice.missing ? 'missing' : ''}>{choice.url ? <img src={sameOriginImage(choice.url)} alt={choice.label} /> : <span>{choice.missing ? '图片缺失' : '已选择图片'}</span>}<button title="插入图片引用" aria-label={`插入图片 ${index + 1} 引用`} disabled={draftLocked} onClick={() => mention(`@图${index + 1}`)}>{index + 1}</button><button className="agent-remove-ref" title="移除参考图" aria-label={`移除参考图 ${index + 1}`} disabled={draftLocked} onClick={() => updateDraft({ refs: draft.refs.filter((_, i) => i !== index) })}><X size={12} /></button></div>)}</div>}
@@ -1182,7 +1219,7 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
             <div><button className="agent-add-trigger" aria-label="添加图片或引用" title="添加图片或引用" disabled={draftLocked} aria-haspopup="dialog" aria-expanded={panel === 'add'} onClick={event => openPanel('add', event.currentTarget)}><Plus size={20} /></button><button className="agent-options-trigger" aria-label="生图设置" aria-haspopup="dialog" aria-expanded={panel === 'options'} onClick={event => openPanel('options', event.currentTarget)}><SlidersHorizontal size={17} /><span>生图设置</span></button>{uploading && <LoaderCircle size={17} className="spin" aria-label="正在上传图片" />}</div>
             <button type="button" className="agent-image-mode" aria-label="持续生图模式" aria-pressed={imageMode} disabled={draftLocked || (!imageMode && !imageReady)} title={imageMode ? '已为本会话开启，刷新后保留；关闭后只进行对话和提示词创作' : '已关闭：只进行对话和提示词创作；开启后为本会话记住选择'} onClick={() => { if (activeId) rememberImageMode(activeId, !imageMode); else setNewImageMode(!imageMode); setRequestAuthorization('images', false); }}><ImagePlus size={16} />{imageMode ? '生图模式 · 开' : '生图模式 · 关'}</button>
             <span className="agent-reference-count">{draft.refs.length > 0 ? `${draft.refs.length} / ${inputLimit} 张参考` : ''}</span>
-            <button className="agent-send" title={inFlight ? '停止后续调用' : '发送本轮'} aria-label={inFlight ? '停止后续调用' : '发送 Agent 消息'} disabled={inFlight ? busy : busy || handoffBusy || uploading || conversationUnavailable || !draft.text.trim() || Boolean(uncertain) || !config || (!config.ready && config.config.apiConfigMode !== 'off')} onClick={() => void (inFlight ? stop() : submit())}>{busy ? <LoaderCircle className="spin" size={18} /> : inFlight ? <Square size={17} /> : <ArrowUp size={19} />}</button>
+            <button className="agent-send" title={inFlight ? '停止后续调用' : '发送本轮'} aria-label={inFlight ? '停止后续调用' : '发送 Agent 消息'} disabled={inFlight ? busy : busy || handoffBusy || uploading || conversationUnavailable || !draft.text.trim() || Boolean(uncertain) || !textReady} onClick={() => void (inFlight ? stop() : submit())}>{busy ? <LoaderCircle className="spin" size={18} /> : inFlight ? <Square size={17} /> : <ArrowUp size={19} />}</button>
           </div>
           {allowWebSearch && <div className="agent-authorization-chips"><button aria-label="取消本轮搜索授权" disabled={inFlight || draftLocked} onClick={() => setRequestAuthorization('search', false)}><Search size={13} />网络搜索<X size={12} /></button></div>}
         </div>
@@ -1235,15 +1272,15 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
           <button type="button" aria-label="沿用提示词原参考图生成图片" disabled={draftLocked || inFlight} onClick={() => { const choice = recipeChoice; closePanel(); void executeConfirmedPrompt(choice); }}>沿用已有参考图生成</button>
           <p className="agent-help">仅授权本次图片请求，持续生图模式保持原样。</p>
         </section>}
-        {panel === 'model' && <div className="agent-model-panel-content"><dl><dt>当前模型</dt><dd>{config?.config.textModel || '未设置模型'}</dd><dt>供应商</dt><dd>{currentProfile?.display_name || '未选择供应商'}</dd><dt>调用方式</dt><dd>{config?.config.apiConfigMode === 'hybrid' ? '混合工具模式' : config?.config.apiConfigMode === 'native' ? 'Responses 原生模式' : '跟随当前 API 配置'}</dd></dl>{config?.config.apiConfigMode === 'off' && <label className="agent-profile-select">本轮 API 配置<select aria-label="本轮 API 配置" disabled={draftLocked} value={activeProfileId} onChange={event => setActiveProfileId(event.target.value)}><option value="">选择配置</option>{config.profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.display_name}</option>)}</select></label>}<button className="agent-panel-action" aria-label="修改 Agent 模型配置" onClick={openSettings}>修改模型配置</button></div>}
+        {panel === 'model' && <div className="agent-model-panel-content"><dl><dt>当前模型</dt><dd>{config?.config.textModel || '未设置模型'}</dd><dt>供应商</dt><dd>{currentProfile?.display_name || '未选择供应商'}</dd><dt>调用方式</dt><dd>{config?.config.apiConfigMode === 'hybrid' ? '混合工具模式' : config?.config.apiConfigMode === 'native' ? 'Responses 原生模式' : '跟随当前 API 配置'}</dd></dl>{workspaceSelector}<button className="agent-panel-action" aria-label="修改 Agent 模型配置" onClick={openSettings}>修改模型配置</button></div>}
         {panel === 'add' && <div className="agent-add-actions"><button aria-label="上传图片文件" title="上传图片文件" disabled={draftLocked || uploading || draft.refs.length >= inputLimit} onClick={() => { closePanel(); fileInput.current?.click(); }}><Plus size={18} />上传图片</button><button aria-label="从 Library 或画廊选择图片" title="从 Library 或画廊选择图片" disabled={draftLocked || uploading || draft.refs.length >= inputLimit} onClick={() => { closePanel(); setPicker(true); }}><ImagePlus size={18} />从 Library / 画廊选择</button><button aria-label="引用已有图片" disabled={draftLocked} onClick={() => { panelRef.current?.querySelector<HTMLButtonElement>('[data-agent-panel-close]')?.focus({ preventScroll: true }); setPanel('mentions'); }}>＠ 引用已有图片</button><p className="agent-help">也可直接拖入或粘贴图片。</p></div>}
         {panel === 'mentions' && <div className="agent-mention-menu">{mentionChoices()}</div>}
         {panel === 'options' && <div className="agent-options-content">
         {config?.config.webSearch && config.capabilities.webSearch && <label className="agent-authorization"><input type="checkbox" aria-label="本轮允许网络搜索" checked={allowWebSearch} disabled={inFlight || draftLocked} onChange={event => setRequestAuthorization('search', event.target.checked)} />本轮允许网络搜索</label>}
         {config?.config.apiConfigMode === 'hybrid' && !imageReady && <p className="agent-help">图片调用暂不可用：{config.imageIssues.map(issue => issue.message).join('；')}。文字讨论仍可使用。<button className="agent-text-button" aria-label="检查图片配置" onClick={openSettings}>检查图片配置</button></p>}
-        {config?.config.apiConfigMode === 'off' && <label className="agent-profile-select">本轮 API 配置<select aria-label="本轮 API 配置" disabled={draftLocked} value={activeProfileId} onChange={event => setActiveProfileId(event.target.value)}><option value="">选择配置</option>{config.profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.display_name}</option>)}</select></label>}
+        {workspaceSelector}
         {incompatibleImageSelection && <p className="agent-error" role="alert">生图方式已改变，请恢复 Agent 默认模型或重新选择生图模型后发送。草稿和附件保持不变。</p>}
-        {config && <AgentImageOptions config={config} activeProfileId={activeProfileId} selection={draft.imageConfig} params={draft.params} sizeMode={draft.sizeMode} count={imageCount} shared={sharedImages} sharedUnavailable={sharedUnavailable} disabled={draftLocked} onChange={updateImageSettings} onChooseSize={() => {closePanel();setSizeOpen(true);}} />}
+        {config && <AgentImageOptions config={config} activeProfileId={profileIssue ? '' : activeProfileId} selection={draft.imageConfig} params={draft.params} sizeMode={draft.sizeMode} count={imageCount} shared={sharedImages} sharedUnavailable={sharedUnavailable} disabled={draftLocked} onChange={updateImageSettings} onChooseSize={() => {closePanel();setSizeOpen(true);}} />}
 
           <p className="agent-help">{imageMode ? '生图模式已开启，本会话后续发送持续允许生图；可在输入框关闭。网络搜索仍仅授权本轮。' : '生图模式关闭时只进行对话与提示词创作；在输入框开启后可通过对话指挥生图。'}只有发送后才调用接口，可能产生费用。</p>
         </div>}

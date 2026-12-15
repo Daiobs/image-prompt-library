@@ -58,6 +58,56 @@ def test_backup_rejects_extra_secret_in_native_recovery_envelope(repo,monkeypatc
     assert receipt.is_file() and len(calls)==1
 
 
+def test_native_receipt_repair_before_first_job_only_restores_the_marker(repo, monkeypatch, tmp_path):
+    from backend.services import library_archives as archives
+
+    calls, marker = pending_native(repo, monkeypatch)
+    job_id = marker.parent.name
+    original = marker.read_bytes()
+    backup = backup_library(repo.library, tmp_path / 'trusted.tar.gz')
+    marker.write_bytes(b'{broken')
+    with pytest.raises(LibraryArchiveError) as caught:
+        backup_library(repo.library, tmp_path / 'blocked.tar.gz')
+    assert job_id in str(caught.value) and 'native-final.json' in str(caught.value)
+    assert not (tmp_path / 'blocked.tar.gz').exists()
+    archives.repair_receipt(backup, repo.library, job_id, 'native', confirm=True)
+    assert marker.read_bytes() == original and not repo.request('request')['round']['outputTaskIds']
+    assert verify_backup(backup_library(repo.library, tmp_path / 'valid.tar.gz'))
+    result = repo.jobs.recover_local_result(job_id)
+    assert result.id == job_id and (repo.library / result.result_path).read_bytes() == image_bytes()
+    assert repo.request('request')['round']['outputTaskIds'] == [job_id]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("terminal", ["failed", "incomplete"])
+def test_native_repair_never_replaces_a_conflicting_terminal(repo, monkeypatch, tmp_path, terminal):
+    from backend.services import library_archives as archives
+
+    calls, marker = pending_native(repo, monkeypatch)
+    backup = backup_library(repo.library, tmp_path / 'trusted.tar.gz')
+    changed = json.dumps({**json.loads(marker.read_bytes()), 'terminal': terminal}).encode()
+    marker.write_bytes(changed)
+    with pytest.raises(LibraryArchiveError):
+        archives.repair_receipt(backup, repo.library, marker.parent.name, 'native', confirm=True)
+    assert marker.read_bytes() == changed and not list(tmp_path.glob('.receipt-original-*'))
+    assert not repo.request('request')['round']['outputTaskIds'] and len(calls) == 1
+
+
+def test_native_repair_respects_stop(repo, monkeypatch, tmp_path):
+    from backend.db import connect
+    from backend.services import library_archives as archives
+
+    calls, marker = pending_native(repo, monkeypatch)
+    backup = backup_library(repo.library, tmp_path / 'trusted.tar.gz')
+    marker.write_bytes(b'{broken')
+    with connect(repo.library) as conn:
+        conn.execute("UPDATE agent_requests SET stop_requested=1 WHERE id='request'")
+    with pytest.raises(LibraryArchiveError):
+        archives.repair_receipt(backup, repo.library, marker.parent.name, 'native', confirm=True)
+    assert marker.read_bytes() == b'{broken' and len(calls) == 1
+    assert not repo.request('request')['round']['outputTaskIds']
+
+
 def test_native_original_request_http_recovery_is_visible_and_idempotent(repo,monkeypatch):
     calls,_=pending_native(repo,monkeypatch)
     before=repo.request('request')

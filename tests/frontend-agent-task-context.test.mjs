@@ -18,6 +18,7 @@ const imageReferences = await utility('playground/agentImageReferences');
 const conversationState = await utility('playground/agentConversationState');
 const assistantBlocks = await utility('playground/agentAssistantBlocks');
 const compatibleRecipe = await utility('compatibleRecipe');
+const profileSettings = await utility('profileSettings');
 const bridge = await utility('agentGalleryBridge');
 const inputPreferences = await utility('agentInputPreferences');
 const progress = evaluate(await compile('../frontend/src/api/agentProgress.ts'), {});
@@ -67,6 +68,7 @@ function harness(t, options = {}) {
   const runState = evaluate(runStateJs, baseDeps, globalMocks);
   const deps = { ...baseDeps, 'react-dom': { createPortal: value => value }, 'lucide-react': new Proxy({}, { get: (_, key) => key }),
     '../../hooks/useModalFocus': { useModalFocus: () => ({ containerRef: {}, handleModalKeyDown() {} }) }, './useAgentConversations': { useAgentConversations: () => ({ rows: [], upsert() {}, refresh() {}, remove() {} }) }, './useAgentScroll': { useAgentScroll: () => () => {} }, './useAgentRunState': runState,
+    '../../utils/profileSettings': profileSettings,
     '../../api/client': { api: {}, mediaUrl: path => `/media/${path}` }, '../../utils/playground/agentConversationState': conversationState, '../../utils/playground/agentImageReferences': { ...imageReferences, resolveAgentPromptImageReferences: (...args) => { if (insideMemo) scopeReads++; return imageReferences.resolveAgentPromptImageReferences(...args); } }, '../../utils/compatibleRecipe': compatibleRecipe, '../../utils/agentGalleryBridge': bridge, '../../utils/agentInputPreferences': inputPreferences, '../../utils/clipboard': { copyTextToClipboard: async () => true }, '../../utils/imageClipboard': { copyFinalImageToClipboard: async () => { throw Error('Unexpected image copy in this harness'); } },
     './AgentMarkdown': { AgentMarkdown: 'markdown' }, './AgentReferencePicker': { AgentReferencePicker: 'picker' }, './AgentImageOptions': { __esModule: true, default: 'image-options' }, '../gallery/SizeDialog': { __esModule: true, default: 'size-dialog' }, './AgentWorkspace.css': {}, './AgentResponseDetails': { AgentResponseDetails: 'details' }, './AgentImageRetryButton': { __esModule: true, default: 'retry' },
   };

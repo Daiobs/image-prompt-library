@@ -292,6 +292,28 @@ def test_inline_task_update_recovers_after_job_creation_without_a_second_cas_or_
     assert stored_rows(library, old_ids) == archived and not plans
 
 
+def test_consecutive_chat_reuses_verified_task_lists_in_actual_wire_only(preview, monkeypatch):
+    client, provider, seeds, library = preview
+    plans, wires = scripted(provider, monkeypatch)
+    parent, old_ids, prompts, _ = old_chat(client, provider, seeds, library, plans, retain_target=False)
+    archived, before = stored_rows(library, old_ids), provider.counts.copy()
+    turn(client, plans, 'ordinary-followup', 'Keep discussing the existing details.', parent=parent)
+    wire = wires[-1]
+    items = wire['body']['input']
+    current = provider.task_context(wire['body'])
+    users = [m['content'][0]['text'] for m in items if m.get('role') == 'user']
+    for dependency in current['historyDependencies']:
+        assert prompts[dependency['roundId']] in users
+    outputs = {m['call_id']: json.loads(m['output']) for m in items if m.get('type') == 'function_call_output'}
+    assert outputs['old-state-3']['listPrefixes']['branchRoundId'] == parent
+    for index in (4, 5):
+        assert 'listPrefixes' not in outputs[f'old-state-{index}']
+    assert not pixels(wire)
+    assert stored_rows(library, old_ids) == archived
+    assert provider.counts['responses'] - before['responses'] == 1 and provider.counts['images'] == 0
+    assert not plans
+
+
 def test_candidate_reconciles_each_exact_source_and_later_chat_omits_its_old_transcript(preview, monkeypatch):
     client, provider, seeds, library = preview
     plans, wires = scripted(provider, monkeypatch)

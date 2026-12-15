@@ -64,6 +64,11 @@ Native uses the Responses image tool. Hybrid uses the chosen text Responses prof
 
 Before the first save, **Settings → Agent** suggests `gpt-6.1-terra` and **Provider default**. Select a configured Responses connection before sending. Existing choices, including custom names and explicitly empty fields, stay as saved. Changing the text model leaves the image model and image permissions alone.
 
+Settings and the conversation picker use the same connection checks. If the
+saved connection no longer supports Agent text requests, select a configured
+Responses connection. Your draft and attachments stay in place. Hybrid image
+generation keeps its separate image connection.
+
 | Exact text model ID | Explicit reasoning efforts |
 | --- | --- |
 | [gpt-6.1-terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) | none, low, medium, high, xhigh, max |
@@ -72,6 +77,10 @@ Before the first save, **Settings → Agent** suggests `gpt-6.1-terra` and **Pro
 **Provider default** omits the effort parameter. If switching models leaves an incompatible value, choose a supported effort or the default before saving. The app keeps the draft and blocks incompatible text requests locally. Other model IDs, including gateway aliases, retain the existing choices. The provider determines access and actual capabilities.
 
 For follow-ups the Agent preserves explicit assistant phases, including intermediate commentary, when the provider supplies them. Historical reasoning items are eligible for replay only within the selected context and with the same frozen model, connection and configuration fingerprint. Changing providers or credentials can therefore omit reasoning while retaining relevant conversation text. Opaque reasoning stays out of browser snapshots and progress updates.
+
+When a provider returns only intermediate commentary and ends the turn without
+a final answer or a successful image, the Agent reports the missing answer.
+It keeps the progress record and does not send a second request automatically.
 
 ## Correctness and recovery boundaries
 

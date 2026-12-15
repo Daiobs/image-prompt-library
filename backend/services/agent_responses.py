@@ -158,7 +158,7 @@ def merge_output(previous, updates):
 def output_text(items):
     parts = []
     for item in items:
-        if item.get("type") != "message":
+        if item.get("type") != "message" or item.get("phase") == "commentary":
             continue
         for part in item.get("content", []):
             if not isinstance(part, dict):

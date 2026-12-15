@@ -143,6 +143,92 @@ def test_cancelled_result_is_archived_without_silent_revival(obtained_result,tmp
     assert len(calls)==1
 
 
+def test_receipt_repair_cli_checks_first_preserves_evidence_and_recovers_locally(obtained_result, tmp_path, capsys):
+    import runpy
+    from pathlib import Path
+
+    library, repository, job, data, calls = obtained_result
+    command = runpy.run_path(str(Path(__file__).parents[1] / 'scripts/library-archive.py'))['main']
+    archive = backup_library(library, tmp_path / 'original.tar.gz')
+    marker = library / 'generation-results' / job.id / 'local-result.json'
+    original = marker.read_bytes()
+    broken = b'{"token":"private-canary"'
+    marker.write_bytes(broken)
+    with pytest.raises(LibraryArchiveError) as caught:
+        backup_library(library, tmp_path / 'blocked.tar.gz')
+    message = str(caught.value)
+    assert job.id in message and 'local-result.json' in message and 'repair-receipt' in message
+    assert str(library) not in message and 'private-canary' not in message
+    assert not (tmp_path / 'blocked.tar.gz').exists()
+    args = ['repair-receipt', str(archive), '--library', str(library), '--job', job.id, '--kind', 'local']
+    assert command(args) == 0
+    assert marker.read_bytes() == broken and not list(tmp_path.glob('.receipt-original-*'))
+    assert command([*args, '--yes']) == 0
+    assert 'private-canary' not in str(capsys.readouterr())
+    assert marker.read_bytes() == original
+    saved, = tmp_path.glob('.receipt-original-*')
+    assert saved.read_bytes() == broken
+    assert command([*args, '--yes']) == 0
+    assert list(tmp_path.glob('.receipt-original-*')) == [saved]
+    assert not repository.get_job(job.id).result_path
+    repaired = backup_library(library, tmp_path / 'repaired.tar.gz')
+    assert verify_backup(repaired)
+    with tarfile.open(repaired, 'r:gz') as tar:
+        assert not any(b'private-canary' in tar.extractfile(m).read() for m in tar.getmembers() if m.isfile())
+    result = repository.recover_local_result(job.id)
+    assert result.status == 'succeeded' and (library / result.result_path).read_bytes() == data
+    assert len(calls) == repository.list_jobs().total == 1
+
+
+@pytest.mark.parametrize('case', ['changed-image', 'wrong-task', 'cancelled', 'missing', 'another-image',
+                                 'conflicting-marker', 'duplicate-key',
+                                 'invalid-backup', 'traversal', 'busy', 'publish-failed'])
+def test_repair_fails_closed_without_touching_paid_result(obtained_result, tmp_path, monkeypatch, case):
+    from contextlib import nullcontext
+    from backend.services import library_archives as archives
+    from backend.services import image_store
+
+    library, repository, job, data, calls = obtained_result
+    archive = backup_library(library, tmp_path / 'original.tar.gz')
+    marker = library / 'generation-results' / job.id / 'local-result.json'
+    image = next(marker.parent.glob('result-*'))
+    broken = b'{cannot-parse'
+    if case == 'conflicting-marker':
+        broken = json.dumps({**json.loads(marker.read_bytes()), 'terminal': 'failed'}).encode()
+    if case == 'duplicate-key':
+        broken = b'{"provider":"private-canary",' + marker.read_bytes()[1:]
+    marker.write_bytes(broken)
+    if case == 'duplicate-key':
+        with pytest.raises(LibraryArchiveError) as caught:
+            backup_library(library, tmp_path / 'untrusted.tar.gz')
+        assert 'private-canary' not in str(caught.value)
+    if case == 'changed-image':
+        image.write_bytes(data + b'changed')
+    elif case == 'wrong-task':
+        with connect(library) as conn:
+            conn.execute("UPDATE generation_jobs SET prompt_text='Other request' WHERE id=?", (job.id,))
+    elif case == 'cancelled':
+        repository.cancel_job(job.id)
+    elif case == 'missing':
+        marker.unlink()
+    elif case == 'another-image':
+        (marker.parent / 'result-aaaaaaaaaaaa.png').write_bytes(data)
+    elif case == 'invalid-backup':
+        archive.write_bytes(b'not a portable archive')
+    elif case == 'publish-failed':
+        def fail_publish(*args):
+            raise OSError('simulated write failure')
+        monkeypatch.setattr(image_store, '_atomic_write_bytes', fail_publish)
+    before = image.read_bytes()
+    identity = '../' + job.id if case == 'traversal' else job.id
+    with archives.LibraryOperationLock(library) if case == 'busy' else nullcontext():
+        with pytest.raises(LibraryArchiveError):
+            archives.repair_receipt(archive, library, identity, 'local', confirm=True)
+    assert (not marker.exists()) if case == 'missing' else marker.read_bytes() == broken
+    assert image.read_bytes() == before and not repository.get_job(job.id).result_path
+    assert len(calls) == repository.list_jobs().total == 1
+
+
 def test_wal_checkpoint_during_enumeration_uses_consistent_sqlite_snapshot(obtained_result,tmp_path,monkeypatch):
     from backend.services import library_archives as archives
     library,_,job,data,calls=obtained_result

@@ -26,7 +26,7 @@ from backend.services import agent_editing_task as editing
 from backend.services.credential_safety import contains_embedded_credential, sanitize_structured_credentials
 from backend.services.generation_result_recovery import (
     BLOCKED_MESSAGE, MAX_RESULT_BYTES, RecoveryConflict, _image_details,
-    _read_regular, job_directory, write_receipt,
+    _read_regular, _receipt_json, job_directory, write_receipt,
 )
 from backend.services.image_store import _atomic_write_bytes
 
@@ -245,7 +245,7 @@ def _read_native_file(library,job_id,*,receipt_data=None):
     directory = job_directory(library,job_id)
     receipt = directory/NATIVE_RECEIPT_NAME
     try:
-        value = json.loads(_read_regular(receipt,MAX_NATIVE_RECEIPT_BYTES) if receipt_data is None else receipt_data)
+        value = _receipt_json(_read_regular(receipt,MAX_NATIVE_RECEIPT_BYTES) if receipt_data is None else receipt_data)
         if set(value) != {'schema','terminal','jobId','requestId','requestFingerprint','roundId',
                           'conversationId','step','callId','outputIndex','prompt','nativeReferenceSnapshot','response','result'}:
             raise ValueError()

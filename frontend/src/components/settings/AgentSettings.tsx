@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { AgentApiError, getAgentConfig, saveAgentConfig, type AgentConfig, type AgentConfigResponse } from '../../api/agentClient';
 import type { UiLanguage } from '../../types';
+import { agentTextProfileIssue } from '../../utils/profileSettings';
 import AgentModelPicker from './AgentModelPicker';
 
 function reasoningOptions(model: string) {
@@ -25,6 +26,13 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
   const dirty = Boolean(saved && form && JSON.stringify(saved.config) !== JSON.stringify(form));
   const efforts = reasoningOptions(form?.textModel ?? '');
   const invalidEffort = Boolean(form?.reasoningEffort && !efforts.includes(form.reasoningEffort));
+  const selectedTextProfile = (value?: AgentConfig) => saved?.profiles.find(profile =>
+    profile.id === (value?.apiConfigMode === 'off' ? workspaceProfileId : value?.textProfileId));
+  const selectedText = selectedTextProfile(form);
+  const textProfile = selectedText && !agentTextProfileIssue(selectedText) ? selectedText : undefined;
+  const savedText = selectedTextProfile(saved?.config);
+  const textReady = saved?.ready && savedText && !agentTextProfileIssue(savedText);
+  const invalidTextProfile = form?.apiConfigMode !== 'off' && Boolean(selectedText && !textProfile);
   const load = async () => {
     if (inFlight.current || dirty) return;
     inFlight.current = true;
@@ -47,7 +55,7 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
   };
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    if (inFlight.current || !form || !saved || invalidEffort) return;
+    if (inFlight.current || !form || !saved || invalidEffort || invalidTextProfile) return;
     inFlight.current = true;
     const request = ++epoch.current;
     setBusy(true); setMessage('');
@@ -70,8 +78,13 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
   const profileField = (key: 'textProfileId' | 'imageProfileId', label: string) => <label className="settings-field">
     <span>{label}</span><select value={form?.[key] || ''} onChange={event => change(key, event.target.value || null)}>
       <option value="">{en ? 'Choose an API profile' : '请选择 API 配置'}</option>
-      {form?.[key] && !saved?.profiles.some(profile => profile.id === form[key]) && <option value={form[key] || ''}>{en ? 'Previously selected profile is unavailable' : '原先选择的配置已不可用'}</option>}
-      {saved?.profiles.map(profile => <option key={profile.id} value={profile.id} disabled={key === 'textProfileId' && Boolean(profile.service_preset==='muse'||profile.protocol && profile.protocol !== 'openai_compatible')}>{profile.display_name}{key === 'textProfileId' && (profile.service_preset==='muse'||profile.protocol && profile.protocol !== 'openai_compatible') ? profile.service_preset==='muse' ? en?' · Agent tools unsupported':' · 不支持 Agent 工具主控' : en ? ' · image protocol only' : ' · 仅图片协议' : ''}{!profile.configured ? en ? ' · incomplete' : ' · 待完善' : ''}</option>)}
+      {form?.[key] && !saved?.profiles.some(profile => profile.id === form[key]) && <option disabled value={form[key] || ''}>{en ? 'Previously selected profile is unavailable' : '原先选择的配置已不可用'}</option>}
+      {saved?.profiles.map(profile => {
+        const issue = key === 'textProfileId' ? agentTextProfileIssue(profile, en) : '';
+        return <option key={profile.id} value={profile.id} disabled={Boolean(issue)}>
+          {profile.display_name}{issue ? ` · ${issue}` : !profile.configured ? en ? ' · incomplete' : ' · 待完善' : ''}
+        </option>;
+      })}
     </select>
   </label>;
   const imageIssueHint = (field: string | null) => field === 'imageProfileId'
@@ -79,19 +92,18 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
     : field === 'imageModel'
       ? en ? 'Enter an image model, or set the image profile’s default model.' : '请填写图片模型，或设置图片配置的默认模型。'
       : en ? 'Check the selected image API profile and model.' : '请检查所选图片接口和模型。';
-  const textProfile = saved?.profiles.find(profile => profile.id === (form?.apiConfigMode === 'off' ? workspaceProfileId : form?.textProfileId));
   const imageProfile = form?.apiConfigMode === 'hybrid' ? saved?.profiles.find(profile => profile.id === form.imageProfileId) : textProfile;
   return <section className="setting-group agent-settings">
     <h3>{en ? 'Agent configuration' : 'Agent 配置'}</h3>
     <p className="muted">{en ? 'Use the API profiles registered in API settings. Keys remain on the server. Saving settings does not run the Agent.' : '使用「API 配置」中的接口，密钥保留在服务端。保存配置不会运行 Agent。'}</p>
     {saved && <div className="settings-status" role="status">
       <p>{en ? 'Saved configuration' : '已保存配置'}{dirty && (en ? ' · Changes below are not applied yet.' : ' · 下方未保存的修改尚未应用。')}</p>
-      <strong>{saved.ready ? en ? 'Text configuration available' : '文字配置可用' : en ? 'Text configuration needs attention' : '文字配置待完善'}</strong>
+      <strong>{textReady ? en ? 'Text configuration available' : '文字配置可用' : en ? 'Text configuration needs attention' : '文字配置待完善'}</strong>
       {saved.config.apiConfigMode === 'hybrid' && <>
         <p><strong>{saved.imageReady ? en ? 'Image configuration available' : '图片配置可用' : en ? 'Image configuration needs attention' : '图片配置待完善'}</strong></p>
         {(saved.imageIssues || []).map((issue, index) => <p key={`${issue.field}-${index}`}>{imageIssueHint(issue.field)}</p>)}
         {!saved.imageReady && !saved.imageIssues?.length && <p>{en ? 'Complete the text configuration before using image tools.' : '使用生图工具前请先完善文字配置。'}</p>}
-        {saved.ready && !saved.imageReady && <p>{en ? 'Text-only conversations remain available.' : '仍可进行纯文字对话。'}</p>}
+        {textReady && !saved.imageReady && <p>{en ? 'Text-only conversations remain available.' : '仍可进行纯文字对话。'}</p>}
       </>}
       <p>{en ? 'Configuration is not proof of a successful provider call.' : '配置完整不代表实际调用已验证成功。'}</p>
       {saved.issues.length > 0 && <p>{en ? 'Check the selected API profiles and model names before starting a conversation.' : '开始对话前请检查所选接口、模型名称及运行方式。'}</p>}
@@ -106,6 +118,7 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
       </label>
       <p className="settings-help">{en ? 'Current API follows the profile selected in the workspace. Native uses Responses with image generation. Hybrid uses a text model and a separate image API.' : '关闭时跟随工作区当前接口。原生通过 Responses 的生图工具生成图片；混合由文本模型调用独立图片接口。'}</p>
       {form.apiConfigMode !== 'off' && profileField('textProfileId', en ? 'Text model API profile' : '文本模型 API 配置')}
+      {invalidTextProfile && <p className="settings-help" role="alert">{en ? 'Choose an available Responses profile before saving.' : '当前文字连接不可用，请改选支持 Responses 的连接后保存。'}</p>}
       <AgentModelPicker label={en ? 'Text / reasoning model' : '文本 / 推理模型'} value={form.textModel} onChange={value => change('textModel', value)} profile={textProfile} active={active} en={en} disabled={busy} unavailableHint={form.apiConfigMode === 'off' ? en ? 'This mode follows the API profile selected in the Agent workspace. Enter the full model ID supported by that profile.' : '此模式跟随 Agent 工作区选择的接口，请填写该接口支持的完整模型 ID。' : undefined} />
       <p className="settings-help">{en ? 'The selected endpoint must support the Responses API. Model names are never silently replaced.' : '所选接口必须支持 Responses API；模型名称不会自动替换。'}</p>
       {form.apiConfigMode === 'hybrid' && profileField('imageProfileId', en ? 'Image model API profile' : '图片模型 API 配置')}
@@ -132,7 +145,7 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
       <label className="settings-field settings-field-row"><span>{en ? 'Partial image previews' : '生成中预览图数量'}</span><select value={form.partialImages} onChange={event => change('partialImages', Number(event.target.value) as AgentConfig['partialImages'])}>{[0, 1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}</select></label>
       <div className="settings-preference"><label className="settings-switch-row"><span>{en ? 'Web search' : '网络搜索'}</span><input type="checkbox" role="switch" disabled={!saved.capabilities.webSearch} checked={form.webSearch} onChange={event => change('webSearch', event.target.checked)} /></label><p className="settings-help">{en ? 'Allow web search when you explicitly authorize a conversation request. Provider charges may apply.' : '在你明确授权的对话请求中允许网络搜索，可能消耗接口额度。'}</p></div>
       <div className="settings-preference"><label className="settings-switch-row"><span>{en ? 'Math formatting instructions' : '公式格式提示'}</span><input type="checkbox" role="switch" checked={form.mathFormattingPrompt} onChange={event => change('mathFormattingPrompt', event.target.checked)} /></label><p className="settings-help">{en ? 'Ask the text model to format mathematical expressions consistently.' : '提示文本模型使用统一的数学公式格式。'}</p></div>
-      <div className="agent-settings-actions"><button type="submit" className="primary" disabled={invalidEffort}>{busy ? en ? 'Saving…' : '保存中…' : en ? 'Save Agent settings' : '保存 Agent 配置'}</button>
+      <div className="agent-settings-actions"><button type="submit" className="primary" disabled={invalidEffort || invalidTextProfile}>{busy ? en ? 'Saving…' : '保存中…' : en ? 'Save Agent settings' : '保存 Agent 配置'}</button>
         {dirty && <button type="button" className="secondary" onClick={() => { setForm({ ...saved.config }); setMessage(''); }}>{en ? 'Discard changes' : '放弃修改'}</button>}
       </div>
     </fieldset></form>}

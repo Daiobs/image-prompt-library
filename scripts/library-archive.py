@@ -38,6 +38,13 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("archive", type=Path)
     _common_library(verify)
 
+    repair = commands.add_parser("repair-receipt", help="check a damaged result receipt against a trusted backup")
+    repair.add_argument("archive", type=Path)
+    repair.add_argument("--job", required=True, help="exact generation job ID from the backup error")
+    repair.add_argument("--kind", required=True, choices=("local", "native"))
+    repair.add_argument("--yes", action="store_true", help="preserve the damaged original and replace only this receipt")
+    _common_library(repair)
+
     restore = commands.add_parser("restore", help="replace the active library from an archive")
     restore.add_argument("archive", type=Path)
     _common_library(restore)
@@ -57,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"Backup verified: {args.archive} "
                 f"({len(manifest.get('files', []))} files, app {manifest.get('app_version', 'unknown')})"
             )
+        elif args.command == "repair-receipt":
+            print(archive_service.repair_receipt(args.archive, args.library, args.job, args.kind, confirm=args.yes))
         elif args.command == "restore":
             path = restore_library(args.archive, args.library, confirm=args.yes)
             print(f"Restore completed; active library: {path}")

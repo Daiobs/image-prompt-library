@@ -98,6 +98,10 @@ integrity; it refuses unexpected or credential-shaped receipt data instead of
 publishing it. A valid receipt can remain archived after cancellation, without
 granting permission to restore the cancelled task to success.
 
+If an invalid receipt blocks backup, use the reported job ID to
+[check a single receipt against a trusted backup](BACKUP_AND_RESTORE.md#repair-one-damaged-result-receipt)
+before attempting local registration.
+
 The database payload comes from SQLite's consistent backup API, including committed
 WAL content. `db.sqlite-wal` and `db.sqlite-shm` are not independent database backups
 and are not archived as such. Physical checkpoints during enumeration do not replace

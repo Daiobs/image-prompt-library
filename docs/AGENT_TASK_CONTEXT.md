@@ -131,6 +131,18 @@ and called complete. These tasks can therefore grow until normal dialogue
 reconciles the necessary evidence or the user explicitly chooses a
 self-contained Prompt/new task; manual state maintenance is not a prerequisite.
 
+In ordinary task context each old text supplement keeps its exact message,
+assistant answer and paired tool calls. Replaying every successful
+`update_task_context` snapshot in full can repeat growing lists on every turn.
+An older receipt matching its frozen task state can refer to an identical
+prefix of `sourceRoundIds`, `historyDependencies` or `promptVersions` in a
+later complete receipt in the same request. The outgoing `listPrefixes` marker
+identifies the source round, call and entry counts. The latest two task turns
+and current turn stay intact. Explicit history requests, unresolved questions,
+errors and unverified receipts keep their original data. Stored receipts and
+image selection are unchanged. This reduces duplicate input bytes without
+guaranteeing a fixed request size or a provider cache hit.
+
 Affected older conversations are coordinated on their next normal operation,
 using validated bindings and local execution evidence. Historical requests are
 not rewritten. Unknown dependencies remain conservative; a fabricated provider

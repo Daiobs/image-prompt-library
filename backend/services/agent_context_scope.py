@@ -19,6 +19,7 @@ class ContextScope:
     scope: str
     reason: str | None = None
     image_refs: set | None = None
+    text_supplement_ids: frozenset = frozenset()
 
 
 def numeric_sources(prompt):
@@ -255,7 +256,15 @@ def choose_context(request, refs):
         binding = next((ref for ref, value in reversed(list(refs.items())) if value == aid), None)
         if binding:
             image_refs.add(binding)
-    return ContextScope([r for r in history if r['id'] in relevant], assets, scope, reason, image_refs)
+    # Only old text supplements may reuse identical tool snapshot lists. Keep
+    # recent turns, requested sources and ambiguous evidence verbatim.
+    supplements = frozenset()
+    if (scope == 'task' and task and task.get('taskId') and not task.get('unresolvedItems')
+            and not numbers and reference and not reference[2] and not reference[4]
+            and not current.get('contextEvidenceRoundIds')):
+        supplements = frozenset(r['id'] for r in task_rows[:-2]
+                                if r['id'] in dependent_ids and r['id'] not in visual_ids)
+    return ContextScope([r for r in history if r['id'] in relevant], assets, scope, reason, image_refs, supplements)
 
 
 def task_data(task, refs, *, visible_refs=None):

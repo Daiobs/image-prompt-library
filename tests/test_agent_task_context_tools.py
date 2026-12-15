@@ -8,8 +8,8 @@ import pytest
 from backend.agent_schemas import AgentRef, AgentTaskContextPatch
 from backend.services import agent_execution as execution
 from backend.services.agent_repository import AgentError, encoded
-from test_agent_image_selection import repo, body
-from test_agent_execution_correctness import ScriptedStream, delta, terminal, text_result
+from test_agent_image_selection import repo, body, set_mode
+from test_agent_execution_correctness import ScriptedStream, delta, image_result, terminal, text_result, transport
 from test_agent_workspaces import image_bytes
 
 
@@ -106,6 +106,94 @@ def test_normal_answer_and_state_tool_share_one_model_post_and_receipt_is_idempo
 
 
 @pytest.mark.parametrize('sse', [False, True])
+def test_commentary_alone_is_not_a_final_answer_and_never_replays(repo, monkeypatch, sse):
+    start(repo)
+    progress = dict(text_result('Preparing the revision.', 'progress'), phase='commentary')
+    calls = provider(monkeypatch, [reply(progress)], sse=sse)
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    assert current['state'] == 'failed' and current['upstream_outcome'] == 'known'
+    assert current['error']['code'] == 'missing_final_answer'
+    assert current['steps'][-1]['state'] == 'completed'  # The provider's receipt is still valid.
+    assert current['round']['responseOutput'] == [progress] and current['round']['assistantContent'] == ''
+    snapshot = repo.snapshot('conversation')['conversation']['rounds'][0]
+    for row in (snapshot, repo.progress_view('current')['round']):
+        assert row['status'] == 'error' and '未收到最终回答' in row['failure']['detail']
+        assert row['resultSummary']['outcome'] == 'failed' and not row['resultSummary']['textCompleted']
+        assert not row['resultSummary']['outcomeUnknown']
+    execution.run_request(repo.library, 'current')
+    assert len(calls) == 1 and not current['round']['outputTaskIds']
+
+
+def test_final_answer_uses_last_step_and_last_version_of_each_message(repo, monkeypatch):
+    start(repo)
+    skill = call('read_agent_skill', {'skill': 'gpt-image', 'section': 'composition'})
+    earlier = dict(text_result('Earlier step.', 'earlier'), phase='final_answer')
+    provisional = dict(text_result('Superseded text.', 'progress'), phase='final_answer')
+    progress = dict(text_result('Still preparing.', 'progress'), phase='commentary')
+    empty = dict(text_result('  ', 'empty'), phase='final_answer')
+    calls = provider(monkeypatch, [reply(earlier, skill), reply(provisional, progress, empty)])
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    assert current['state'] == 'failed' and current['error']['code'] == 'missing_final_answer'
+    assert len(calls) == 2 and current['round']['responseOutput'][-2:] == [progress, empty]
+
+
+@pytest.mark.parametrize('status', ['failed', 'incomplete', None])
+def test_commentary_never_replaces_a_failure_or_unknown_outcome(repo, monkeypatch, status):
+    start(repo)
+    progress = dict(text_result('Thinking.', 'progress'), phase='commentary')
+    events = [{'type': 'response.output_item.done', 'item': progress, 'output_index': 0}]
+    if status:
+        events.append(terminal([progress], status=status))
+    calls = transport(monkeypatch, events=events)
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    assert current['state'] == ('failed' if status else 'unknown')
+    assert current['error']['code'] == ('upstream_error' if status else 'upstream_outcome_unknown')
+    assert current['round']['assistantContent'] == '' and len(calls) == 1
+
+
+def test_sparse_stream_receipt_keeps_the_commentary_phase(repo, monkeypatch):
+    start(repo)
+    progress = dict(text_result('Thinking.', 'progress'), phase='commentary')
+    calls = transport(monkeypatch, events=[
+        {'type': 'response.output_item.added', 'item': {**progress, 'content': []}, 'output_index': 0},
+        delta('Thinking.', identity='progress'), terminal([text_result('Thinking.', 'progress')])])
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    assert current['state'] == 'failed' and current['error']['code'] == 'missing_final_answer'
+    assert current['round']['responseOutput'] == [progress] and len(calls) == 1
+
+
+@pytest.mark.parametrize('phase', [None, 'final_answer'])
+def test_commentary_does_not_contaminate_visible_final_text(repo, monkeypatch, phase):
+    start(repo)
+    progress = dict(text_result('Preparing.', 'progress'), phase='commentary')
+    final = text_result('  Exact answer.\n', 'answer')
+    if phase:
+        final['phase'] = phase
+    calls = provider(monkeypatch, [reply(progress, final)])
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    assert current['state'] == 'completed' and len(calls) == 1
+    assert current['round']['assistantContent'] == '  Exact answer.\n'
+    assert current['round']['responseOutput'] == [progress, final]
+
+
+def test_commentary_with_successful_native_image_needs_no_final_text(repo, monkeypatch):
+    set_mode(repo, 'native')
+    repo.create_round('conversation', body(repo, 'current'))
+    progress = dict(text_result('Rendering.', 'progress'), phase='commentary')
+    calls = provider(monkeypatch, [reply(progress, image_result())])
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    assert current['state'] == 'completed' and len(calls) == 1
+    [job] = current['round']['outputTaskIds']
+    assert repo.jobs.get_job(job).status == 'succeeded' and current['round']['assistantContent'] == ''
+
+
+@pytest.mark.parametrize('sse', [False, True])
 def test_commentary_with_state_update_is_not_a_final_answer(repo, monkeypatch, sse):
     start(repo)
     update = state_call(repo, [{'op': 'set_task_type', 'taskType': 'prompt_optimization'}])
@@ -116,6 +204,7 @@ def test_commentary_with_state_update_is_not_a_final_answer(repo, monkeypatch, s
     current = repo.request('current')
     assert current['state'] == 'completed' and len(calls) == 2
     assert current['round']['responseOutput'][-1] == final
+    assert current['round']['assistantContent'] == 'Final revised prompt.'
     assert [i.get('phase') for i in calls[1]['input'] if i.get('role') == 'assistant'] == ['commentary']
     assert current['usage']['imageJobsCreated'] == 0
 
