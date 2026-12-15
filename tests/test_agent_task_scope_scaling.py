@@ -60,12 +60,18 @@ def test_long_chat_projects_recent_pixels_and_new_task_drops_only_old_evidence(r
     assert after.diagnostics['includedHistoryRoundCount'] == 0
     assert after.diagnostics['uniqueAssetCount'] == 0
     assert projected_request['history'] == frozen['history'] and request == frozen
-    before_body = response_body(request, before.input, None, 'synthetic-only')
-    after_body = response_body(projected_request, after.input, None, 'synthetic-only')
-    before_bytes = len(json.dumps(before_body, ensure_ascii=False).encode())
-    after_bytes = len(json.dumps(after_body, ensure_ascii=False).encode())
-    assert after_bytes < before_bytes
-    print(json.dumps({'turns': count, 'before_images': 2, 'after_images': 0,
-                      'before_json_bytes': before_bytes, 'after_json_bytes': after_bytes,
-                      'before_prepare_ms': round(before_ms, 3), 'after_prepare_ms': round(after_ms, 3),
-                      'real_provider_latency': 'not measured'}))
+    for model in (request['frozen']['textModel'], 'gpt-6.1-terra', 'gpt-6.3-astra'):
+        config = {**request['frozen'], 'textModel': model}
+        before_body, *_ = response_body({**request, 'frozen': config}, before.input, None, 'synthetic-only')
+        after_body, *_ = response_body({**projected_request, 'frozen': config}, after.input, None, 'synthetic-only')
+        assert pixels(before_body) == pixels({'input': before.input}) and not pixels(after_body)
+        assert before_body['input'][-len(before.input):] == before.input
+        assert after_body['input'][-len(after.input):] == after.input
+        before_bytes = before.summary(before_body)['requestJsonBytes']
+        after_bytes = after.summary(after_body)['requestJsonBytes']
+        assert after_bytes < before_bytes
+        print(json.dumps({'model': model, 'turns': count, 'before_images': 2, 'after_images': 0,
+                          'before_json_bytes': before_bytes, 'after_json_bytes': after_bytes,
+                          'before_prepare_ms': round(before_ms, 3), 'after_prepare_ms': round(after_ms, 3),
+                          'real_provider_latency': 'not measured'}))
+    assert request == frozen

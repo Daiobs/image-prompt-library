@@ -3,6 +3,19 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+TERRA_MODEL = "gpt-6.1-terra"
+ASTRA_MODEL = "gpt-6.3-astra"
+
+
+def reasoning_effort_issue(model: str, effort: str | None) -> str | None:
+    # Aliases are provider-defined. Do not infer capabilities from substrings.
+    model = model.strip()
+    if ((model == ASTRA_MODEL and effort in ("none", "minimal"))
+            or (model == TERRA_MODEL and effort == "minimal")):
+        return f"{model} 不支持推理强度 {effort}。请选择其他强度或「接口默认」后再发送。"
+    return None
+
+
 class AgentModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

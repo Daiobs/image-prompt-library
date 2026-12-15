@@ -99,6 +99,43 @@ test('only reported input and output appear by default and a reported zero is pr
   assert.match(partial, /缓存输入 token<\/dt><dd>未知（接口未提供）/);
 });
 
+test('cache writes and removed reasoning are distinct, reported per call and kept in advanced details', () => {
+  const data = details();
+  data.usage = { ...data.usage, inputTokens: 500, cachedInputTokens: 31, cacheWriteTokens: 47, totalSteps: 2 };
+  data.steps = [
+    { id: 'model:1', step: 1, kind: 'model', summaries: [], usage: { ...missing, cachedInputTokens: 31, cacheWriteTokens: 0 },
+      reasoningRemoved: 3, prefixMismatch: 2, input_transformations: [{ id: 'PRIVATE_REASONING_ID' }] },
+    { id: 'model:2', step: 2, kind: 'model', summaries: [], usage: { ...missing, cachedInputTokens: 0, cacheWriteTokens: 47 },
+      reasoningRemoved: 0, prefixMismatch: 0 },
+  ];
+  const html = render(data);
+  assert.doesNotMatch(html, /PRIVATE_REASONING_ID|缓存未命中|<details[^>]* open/);
+  assert.doesNotMatch(html.split('<details')[0], /缓存写入|缓存输入|移除的推理项|前缀不匹配/);
+  const [total, first, second] = html.split(/模型步骤 [12]/);
+  assert.match(total, /缓存写入 token<\/dt><dd>47</);
+  assert.match(first, /缓存输入 token<\/dt><dd>31</);
+  assert.match(first, /缓存写入 token<\/dt><dd>0</);
+  assert.match(first, /移除的推理项<\/dt><dd>3</);
+  assert.match(first, /其中前缀不匹配<\/dt><dd>2</);
+  assert.match(second, /缓存写入 token<\/dt><dd>47</);
+  assert.match(second, /移除的推理项<\/dt><dd>0</);
+  assert.match(second, /其中前缀不匹配<\/dt><dd>0</);
+});
+
+test('empty transformation receipts remain visible without token reports and missing metrics never become zero', () => {
+  const data = details();
+  const step = { id: 'model:1', step: 1, kind: 'model', summaries: [], usage: missing, reasoningRemoved: 0, prefixMismatch: 0 };
+  data.steps = [step];
+  assert.match(render(data), /移除的推理项<\/dt><dd>0</);
+  step.model = 'legacy';
+  for (const absent of [undefined, null, -1, 2.3, 'PRIVATE', Number.MAX_SAFE_INTEGER + 1]) {
+    step.prefixMismatch = step.reasoningRemoved = data.usage.cacheWriteTokens = absent;
+    const html = render(data);
+    assert.match(html, /缓存写入 token<\/dt><dd>未知（接口未提供）/);
+    assert.doesNotMatch(html, /移除的推理项|前缀不匹配|PRIVATE|<dd>0<\/dd>/);
+  }
+});
+
 test('returned model and call budgets stay in collapsed advanced information', () => {
   const html = render(undefined, {
     modelInfo: { providerName: 'QA provider', requestedModel: 'requested-model', returnedModels: ['returned-model'] },

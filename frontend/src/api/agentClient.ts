@@ -47,6 +47,7 @@ export interface AgentTokenUsage {
   outputTokens: number | null;
   totalTokens: number | null;
   cachedInputTokens: number | null;
+  cacheWriteTokens?: number | null;
   reasoningTokens: number | null;
 }
 export interface AgentResponseDetails {
@@ -55,6 +56,7 @@ export interface AgentResponseDetails {
     id: string; step: number; kind: 'model' | 'native_image';
     responseId: string | null; model: string | null;
     usage: AgentTokenUsage; summaries: string[];
+    reasoningRemoved?: number; prefixMismatch?: number;
   }>;
   usage: AgentTokenUsage & { reportedSteps: number; totalSteps: number; complete: boolean };
   skills: Array<{ skill: string; section: string; title: string; source: string; revision: string; license: string }>;

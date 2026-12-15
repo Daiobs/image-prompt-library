@@ -311,6 +311,57 @@ const settings = (t, config = agentConfig, status = {}) => {
   return { ...h, saves, fields: () => h.find(marker) };
 };
 
+test('switching Terra to Astra preserves the draft and requires an explicit effort choice before saving', async t => {
+  const h = settings(t, { ...agentConfig, textModel: 'gpt-6.1-terra', reasoningEffort: 'none' });
+  await h.flush();
+  const effort = () => h.find('select', props => nodes({ props }).some(node => node.type === 'option' && node.props.value === 'xhigh'))[0];
+  const choices = () => nodes({ props: effort() }).filter(node => node.type === 'option' && !node.props.disabled).map(node => node.props.value);
+  const submit = () => h.find('form')[0].onSubmit({ preventDefault() {} });
+  const saveButton = () => h.find('button', props => props.type === 'submit')[0];
+  assert.deepEqual(choices(), ['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
+  h.fields()[1].onChange('edited-image');
+  h.fields()[0].onChange(' gpt-6.3-astra '); await h.flush();
+  assert.deepEqual(choices(), ['', 'low', 'medium', 'high', 'xhigh', 'max']);
+  assert.equal(effort().value, 'none');
+  assert.ok(nodes({ props: effort() }).some(node => node.type === 'option' && node.props.value === 'none' && node.props.disabled));
+  assert.equal(effort()['aria-invalid'], true);
+  assert.match(h.text(), /不支持.*none/);
+  assert.equal(saveButton().disabled, true);
+  await submit(); await h.flush();
+  assert.deepEqual(h.saves, []);
+  assert.deepEqual(h.events, []);
+  h.fields()[0].onChange('gpt-6.1-terra'); await h.flush();
+  assert.equal(effort().value, 'none');
+  assert.equal(saveButton().disabled, false);
+  h.fields()[0].onChange('gpt-6.3-astra'); await h.flush();
+  effort().onChange({ target: { value: '' } }); await h.flush();
+  assert.equal(saveButton().disabled, false);
+  assert.equal(h.find('p', props => props.role === 'alert').length, 0);
+  await submit(); await h.flush();
+  assert.deepEqual(h.saves, [{ revision: 5, config: { ...agentConfig, textModel: 'gpt-6.3-astra', imageModel: 'edited-image', reasoningEffort: null } }]);
+});
+
+test('legacy effort conflicts stay editable and custom model aliases retain the full effort list', async t => {
+  for (const textModel of ['gpt-6.3-astra', 'gpt-6.1-terra']) {
+    const config = { ...agentConfig, textModel, reasoningEffort: 'minimal' };
+    const h = settings(t, config, { ready: false, issues: [{ field: 'reasoningEffort' }] });
+    h.update({ uiLanguage: 'en' }); await h.flush();
+    assert.equal(h.find('fieldset')[0].disabled, false);
+    assert.match(h.text(), /does not support.*minimal/);
+    const effort = () => h.find('select', props => props.value === 'minimal')[0];
+    assert.equal(effort()['aria-invalid'], true);
+    await h.find('form')[0].onSubmit({ preventDefault() {} }); await h.flush();
+    assert.deepEqual(h.saves, []);
+    const alias = textModel + '-custom';
+    h.fields()[0].onChange(alias); await h.flush();
+    assert.deepEqual(nodes({ props: effort() }).filter(node => node.type === 'option' && !node.props.disabled).map(node => node.props.value),
+      ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    assert.equal(h.find('p', props => props.role === 'alert').length, 0);
+    await h.find('form')[0].onSubmit({ preventDefault() {} }); await h.flush();
+    assert.deepEqual(h.saves, [{ revision: 5, config: { ...config, textModel: alias } }]);
+  }
+});
+
 test('actual Agent settings binds text and image candidates separately and changing profile never overwrites models or other unsaved settings', async t => {
   const h = settings(t); await h.flush(); assert.deepEqual(h.fields().map(field => field.profile.id), ['a', 'b']);
   assert.deepEqual(h.fields().map(field => Boolean(field.imageRecommendations)), [false,true]);

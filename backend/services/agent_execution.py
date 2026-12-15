@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import httpx
 
+from backend.agent_schemas import reasoning_effort_issue
 from backend.db import connect
 from backend.schemas import GenerationJobCreate
 from backend.services.agent_repository import (
@@ -330,6 +331,11 @@ def native_image(repo, request_id, step, item, refs, secrets=(), *, native_conte
 
 def call_responses(repo, request_id, step, refs, *, body_override=None, native_call_id=None):
     request = check_active(repo, request_id)
+    config = request["frozen"]
+    # A queued/resumed request can predate validation at save and admission.
+    if problem := reasoning_effort_issue(config["textModel"], config.get("reasoningEffort")):
+        repo.update(request_id, outcome="known")
+        raise AgentError("invalid_reasoning_effort", problem, 400, diagnostics={"category": "local_validation"})
     profile = repo.verified_profile(request)
     try:
         measured = timing.ModelTiming(repo, request_id, step)
@@ -337,7 +343,6 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
         # No HTTP submission has begun; retain that fact even without timings.
         repo.update(request_id, outcome='known')
         raise AgentError('local_validation', '请求准备失败，尚未提交。', diagnostics={'category': 'local_validation'}) from None
-    config = request["frozen"]
     secret = profile["api_key"]
     foundations = default_skill_sections() if config.get('professionalPromptWorkflows', True) else []
     reused_skills = []
@@ -859,7 +864,8 @@ def run_request(library, request_id):
                     execute_calls(repo, request_id, pending["step"], output, refs_for_request(repo, request))
                     request = check_active(repo, request_id)
                 state_answer_complete = (calls and all(c.get('name') == 'update_task_context' for c in calls)
-                    and bool(output_text(output).strip()) and all('error' not in json.loads(o.get('output', '{}'))
+                    and bool(output_text([item for item in output if item.get('phase') != 'commentary']).strip())
+                    and all('error' not in json.loads(o.get('output', '{}'))
                         for o in request['round']['responseOutput'] if o.get('type') == 'function_call_output' and o.get('call_id') in {c.get('call_id') for c in calls}))
                 if not calls or state_answer_complete or generation_finishes_request(repo, request, calls):
                     current_jobs = [repo.jobs.get_job(jid) for jid in request['round']['outputTaskIds']]

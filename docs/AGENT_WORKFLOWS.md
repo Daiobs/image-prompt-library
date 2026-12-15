@@ -60,6 +60,19 @@ Original user input remains available in history. Original, reverse-derived and 
 
 Native uses the Responses image tool. Hybrid uses the chosen text Responses profile and the existing Images API queue. Current API continues to follow the workspace profile. The selected configuration is frozen for each request. Generated results retain their conversation, round, execution prompt, references, model and Gallery job; Gallery and Library selections can be brought back into the same workspace for further editing.
 
+### Choose a text model
+
+Before the first save, **Settings → Agent** suggests `gpt-6.1-terra` and **Provider default**. Select a configured Responses connection before sending. Existing choices, including custom names and explicitly empty fields, stay as saved. Changing the text model leaves the image model and image permissions alone.
+
+| Exact text model ID | Explicit reasoning efforts |
+| --- | --- |
+| [gpt-6.1-terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) | none, low, medium, high, xhigh, max |
+| [gpt-6.3-astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) | low, medium, high, xhigh, max |
+
+**Provider default** omits the effort parameter. If switching models leaves an incompatible value, choose a supported effort or the default before saving. The app keeps the draft and blocks incompatible text requests locally. Other model IDs, including gateway aliases, retain the existing choices. The provider determines access and actual capabilities.
+
+For follow-ups the Agent preserves explicit assistant phases, including intermediate commentary, when the provider supplies them. Historical reasoning items are eligible for replay only within the selected context and with the same frozen model, connection and configuration fingerprint. Changing providers or credentials can therefore omit reasoning while retaining relevant conversation text. Opaque reasoning stays out of browser snapshots and progress updates.
+
 ## Correctness and recovery boundaries
 
 ### Continue an image edit
@@ -100,7 +113,7 @@ retry, route changes or a switch to another provider.
 
 Advanced details contain measured monotonic durations. Headers and first-event milestones start at the same HTTP request and must not be added together. Tool execution includes image queue/call time. Direct Native Responses can combine text and image execution, so its separately observed image-tool interval is not a separate pure-provider latency measurement. Missing historical or post-restart measurements show as unrecorded. Browser send-to-terminal observation includes backend work and transport, and is only available in the page that observed it. Optional timing-storage failures emit a safe warning and cannot overturn a paid-request receipt or trigger another request.
 
-Missing usage values remain unknown; an explicitly reported zero stays zero. These measurements do not estimate actual tokens, money, provider capacity or cache eligibility.
+Answer details → **高级信息** separates cached input tokens from cache writes. Each step can also show how many reasoning items the API removed and how many removals were due to a prefix mismatch. A removal count measures items, not tokens. Missing values remain unknown and explicit zeros stay zero. The app only totals a counter when every step reported it. These measurements cannot establish total cost or cache eligibility.
 
 - Ambiguous image instructions retain their source wording and locators on the current branch. An unresolved flag does not attach all historical images. Required visual evidence and selected/read source rounds include their inherited target and auxiliaries; a model must read omitted evidence or clarify its source before judging it. A new attachment alone does not make earlier images irrelevant. Missing or deleted required references fail rather than silently substitute an image.
 - Native results require a valid completed Responses receipt and a complete image. Failed or incomplete responses containing images are not successful tasks. Previously confirmed sibling tasks remain saved.
@@ -184,7 +197,9 @@ Creation itself took 89.303 / 450.914 / 946.936 / 1,778.339 ms; `run_request` to
 
 ### Skill content and cache prefixes
 
-The measurements below describe the earlier task-selected preload implementation. The current implementation supplies both overview bodies at a fixed position in instructions on every enabled request, without moving them from instructions into history on the next turn. This is a bounded request-size change, not evidence of provider cache hits or a repeat of the historical timing measurements.
+The measurements below describe the earlier task-selected preload implementation. Today, normal Agent requests include both enabled skill overviews once in fixed application guidance. For `gpt-6.3-astra` the first developer message in `input` carries that guidance. Top-level `instructions` carries turn-specific metadata, permissions and remaining image limits. Terra and gateway aliases retain the existing instructions layout. Changing a task, available tools or evidence can still change the [input prefix](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged). A local guidance hash cannot confirm a provider cache hit.
+
+For an offline comparison run `uv run --locked --extra dev pytest -q -s tests/test_agent_astra.py tests/test_agent_task_scope_scaling.py` in an isolated checkout. These tests exercise synthetic images, mock HTTP and local queue receipts. Their byte and call counts do not measure supplier latency, cache hits, quality or cost.
 
 The full execution fixture uses `gpt-image/overview` and `gpt-image/editing`, totalling 3,292 UTF-8 bytes. After the initial load, their bodies appear once each in the reusable input guidance and not again in instructions. They still travel in the full-context HTTP request; local reuse does not mean the supplier has cached them or that no bytes are transmitted.
 
