@@ -427,7 +427,7 @@ function liveSettings(t, config = agentConfig, profiles = [profile('a'), profile
     },
     async saveAgentConfig(expectedRevision, draft) {
       saves.push({ expectedRevision, draft });
-      if (saveReply) return saveReply.promise;
+      if (saveReply) { const reply = saveReply; saveReply = undefined; return reply.promise; }
       if (expectedRevision !== stored.revision) throw Object.assign(Error('conflict'), { status: 409 });
       stored.config = draft; stored.revision++;
       return structuredClone(stored);
@@ -518,6 +518,63 @@ test('connection changes during a pending save refresh once after its receipt wi
   assert.equal(h.saves.length, 1); assert.equal(h.reads.length, 2);
   assert.equal(h.fields()[0].value, 'saved-text'); assert.equal(h.blocked(), true);
 });
+
+test('a delayed successful save followed by another window’s update adopts the latest form and revision', async t => {
+  const h = liveSettings(t); await h.flush();
+  h.fields()[0].onChange('local-v6'); await h.flush();
+  const pending = h.deferSave();
+  const saving = h.save(); await h.flush();
+  const receipt = { ...structuredClone(h.stored), config: h.saves[0].draft, revision: 6 };
+  h.stored.config = { ...agentConfig, textModel: 'remote-v7', imageModel: 'remote-image' };
+  h.stored.revision = 7;
+  h.notify('focus'); await h.flush();
+  pending.resolve(receipt); await saving; await h.flush();
+  assert.equal(h.reads.length, 2); assert.equal(h.saves.length, 1);
+  assert.deepEqual(h.fields().map(f => f.value), ['remote-v7', 'remote-image']);
+  assert.doesNotMatch(h.text(), /已保存本地配置|放弃修改/);
+  h.fields()[0].onChange('local-v8'); await h.flush();
+  await h.save(); await h.flush();
+  assert.deepEqual(h.saves[1], { expectedRevision: 7, draft: { ...agentConfig, textModel: 'local-v8', imageModel: 'remote-image' } });
+  assert.equal(h.stored.revision, 8);
+});
+
+test('a failed save preserves the unsaved form and original revision across a deferred profile refresh', async t => {
+  const h = liveSettings(t); await h.flush();
+  h.fields()[0].onChange('local-draft'); await h.flush();
+  const pending = h.deferSave();
+  const saving = h.save(); await h.flush();
+  h.stored.config = { ...agentConfig, textModel: 'remote' }; h.stored.revision = 6;
+  h.stored.profiles[1].display_name = 'Current profile';
+  h.notify('focus'); await h.flush();
+  pending.reject(Object.assign(Error('conflict'), { status: 409 })); await saving; await h.flush();
+  assert.equal(h.reads.length, 2); assert.equal(h.saves.length, 1); assert.equal(h.events.length, 0);
+  assert.equal(h.fields()[0].value, 'local-draft'); assert.equal(h.fields()[1].profile.display_name, 'Current profile');
+  assert.match(h.text(), /其他窗口更新/);
+  await h.save(); await h.flush();
+  assert.equal(h.saves[1].expectedRevision, 5); assert.equal(h.stored.config.textModel, 'remote');
+});
+
+for (const when of ['before receipt', 'during refresh']) {
+  test('edits ' + when + ' survive the save and later refresh without silent rebasing', async t => {
+    const h = liveSettings(t); await h.flush();
+    h.fields()[0].onChange('submitted'); await h.flush();
+    const pending = h.deferSave(), read = h.deferRead();
+    const saving = h.save(); await h.flush();
+    h.notify('focus'); await h.flush();
+    const edit = async () => { h.fields()[0].onChange('new draft'); await h.flush(); };
+    if (when === 'before receipt') await edit();
+    pending.resolve({ ...structuredClone(h.stored), config: h.saves[0].draft, revision: 6 });
+    await saving; await h.flush();
+    if (when === 'during refresh') await edit();
+    h.stored.config = { ...agentConfig, textModel: 'remote' }; h.stored.revision = 7;
+    read.resolve(structuredClone(h.stored)); await h.flush();
+    assert.equal(h.fields()[0].value, 'new draft');
+    assert.equal(h.saves.length, 1); assert.equal(h.reads.length, 2);
+    await h.save(); await h.flush();
+    assert.equal(h.saves[1].expectedRevision, 6);
+    assert.equal(h.stored.config.textModel, 'remote'); assert.match(h.text(), /其他窗口更新/);
+  });
+}
 
 test('a failed connections read blocks stale saves but allows a draft-preserving refresh', async t => {
   const h = liveSettings(t); await h.flush();

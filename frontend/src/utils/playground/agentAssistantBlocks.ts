@@ -257,7 +257,8 @@ export function getAgentAssistantBlocks(round: AgentRound, tasks: GenerationJobR
   for (const [index, item] of output.entries()) {
     if (item.type === 'message') {
       const text = (item.content || []).map(messagePartText).filter(Boolean).join('\n');
-      if (text.trim()) blocks.push({ type: missingAnswer || item.phase === 'commentary' ? 'commentary' : 'text', key: `text:${item.id || index}:${index}`, content: text });
+      const progress = missingAnswer || item.phase === 'commentary' || item.unverifiedCommentary;
+      if (text.trim()) blocks.push({ type: progress ? 'commentary' : 'text', key: `text:${item.id || index}:${index}`, content: text });
     }
     if (item.type !== 'image_generation_call' && item.type !== 'function_call' && item.type !== 'web_search_call') continue;
     const id = item.call_id || item.id || `call-${index}`;

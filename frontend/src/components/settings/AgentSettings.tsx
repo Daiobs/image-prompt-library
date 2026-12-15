@@ -26,6 +26,7 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
   const refreshAfterSave = useRef(false);
   const saveNotice = useRef<Event | null>(null);
   const epoch = useRef(0);
+  const edits = useRef(0);
   const controller = useRef<AbortController | undefined>(undefined);
   const dirty = Boolean(saved && form && JSON.stringify(saved.config) !== JSON.stringify(form));
   const efforts = reasoningOptions(form?.textModel ?? '');
@@ -41,6 +42,7 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
     if (inFlight.current === 'save') { refreshAfterSave.current = true; return; }
     inFlight.current = 'read';
     const request = ++epoch.current;
+    const atRead = edits.current;
     controller.current?.abort();
     controller.current = new AbortController();
     setOperation('read');
@@ -51,9 +53,10 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
       setRefreshFailed(false);
       // A profile edit can leave the Agent revision unchanged. A concurrent
       // Agent edit must never silently rebase a pending save onto its revision.
-      setSaved(previous => keepForm && previous && previous.revision !== value.revision
+      const preserve = keepForm || edits.current !== atRead;
+      setSaved(previous => preserve && previous && previous.revision !== value.revision
         ? { ...previous, profiles: value.profiles } : value);
-      if (!keepForm) setForm({ ...value.config });
+      if (!preserve) setForm({ ...value.config });
     } catch {
       if (request === epoch.current) setRefreshFailed(true);
     } finally {
@@ -73,6 +76,7 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
   }, [active, dirty]);
   useEffect(() => () => { epoch.current += 1; controller.current?.abort(); inFlight.current = null; }, []);
   const change = <K extends keyof AgentConfig>(key: K, value: AgentConfig[K]) => {
+    edits.current++;
     setForm(current => current ? { ...current, [key]: value } : current); setMessage('');
   };
   const save = async (event: FormEvent) => {
@@ -80,6 +84,8 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
     if (inFlight.current || !form || !saved || refreshFailed || invalidEffort || invalidTextProfile) return;
     inFlight.current = 'save';
     const request = ++epoch.current;
+    const atSubmit = edits.current;
+    let keepDraft = true;
     setOperation('save'); setMessage('');
     try {
       // A started save can commit after the settings dialog closes. Keep its
@@ -89,8 +95,12 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
       window.dispatchEvent(saveNotice.current);
       saveNotice.current = null;
       if (request !== epoch.current) return;
-      setSaved(value); setForm({ ...value.config });
-      setMessage(en ? 'Settings saved locally. No model request was sent.' : '已保存本地配置，没有发送模型请求。');
+      setSaved(value);
+      keepDraft = edits.current !== atSubmit;
+      if (!keepDraft) {
+        setForm({ ...value.config });
+        setMessage(en ? 'Settings saved locally. No model request was sent.' : '已保存本地配置，没有发送模型请求。');
+      }
     } catch (error) {
       if (request === epoch.current) setMessage(error instanceof AgentApiError && error.status === 409
         ? en ? 'Settings changed in another window. Discard these edits and reload before saving.' : '配置已在其他窗口更新。请放弃本次修改并重新读取后再保存。'
@@ -100,7 +110,8 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
         inFlight.current = null;
         if (refreshAfterSave.current) {
           refreshAfterSave.current = false;
-          void load(true);
+          // Only an acknowledged save with no newer edits can adopt a later revision.
+          void load(keepDraft);
         } else setOperation(null);
       }
     }

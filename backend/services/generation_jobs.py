@@ -1724,11 +1724,13 @@ class GenerationJobRepository:
     def local_result_recovery(self, job_id: str) -> dict | None:
         from backend.services.generation_result_recovery import (
             BLOCKED_MESSAGE, PENDING_MESSAGE, RecoveryConflict, evidence, validate_receipt,
+            require_native_success_compatible,
         )
         job = self.get_job(job_id)
         if not evidence(self.library_path, job):
             return None
         try:
+            require_native_success_compatible(job.provider, job.id, job.metadata)
             receipt = validate_receipt(self.library_path, job)
             if job.status in {'succeeded','accepted'} and job.result_sha256 == receipt['result']['sha256']:
                 return None
@@ -1863,7 +1865,7 @@ class GenerationJobRepository:
                     _RESULT_STAGING_EPOCH += 1
 
     def _register_local_result(self, job_id: str, receipt: dict, metadata: dict | None = None, *, recovery=False) -> GenerationJobRecord:
-        from backend.services.generation_result_recovery import identity, clear_receipt
+        from backend.services.generation_result_recovery import identity, clear_receipt, require_native_success_compatible
         result = receipt['result']
         timestamp = now()
         try:
@@ -1875,6 +1877,7 @@ class GenerationJobRepository:
                 current = self._record_from_row(row)
                 if identity(current) != receipt['identity_sha256']:
                     raise GenerationJobConflict('Local result identity no longer matches this task')
+                require_native_success_compatible(current.provider, current.id, current.metadata)
                 raw_metadata = _from_json(row['metadata'],{})
                 if isinstance(raw_metadata,dict) and raw_metadata.get(_ACCEPT_CLAIM_METADATA_KEY):
                     raise GenerationJobConflict('Generation job is currently being accepted')

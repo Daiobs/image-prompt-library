@@ -359,12 +359,150 @@ def test_sparse_terminal_never_moves_phase_between_anonymous_messages(repo, monk
     execution.run_request(repo.library, 'current')
     current = repo.request('current')
     assert current['state'] == 'completed' and len(calls) == 1
+    assert current['round']['assistantContent'] == 'Final.'
     final = json.loads(current['steps'][-1]['output'])
     if reverse:
         assert all('phase' not in item and not item['id'].startswith('id-') for item in final)
     else:
         assert [item['phase'] for item in final] == ['commentary', 'final_answer']
         assert current['round']['assistantContent'] == 'Final.'
+
+
+@pytest.mark.parametrize('variant', ['no_annotations', 'empty_annotations', 'known_id', 'late_id',
+                                     'two_messages', 'reordered', 'candidate', 'citations', 'explicit_final', 'plain'])
+def test_sparse_sse_only_the_answer_can_be_copied_or_selected(repo, monkeypatch, variant):
+    start(repo)
+    draft = '```prompt\nDraft only\n```'
+    final = '```prompt\nFinal only\n```'
+    added = dict(text_result('', 'm'), phase='commentary', content=[])
+    if variant == 'late_id':
+        added.pop('id')
+    if variant == 'plain':
+        added.pop('phase')
+    events = [{'type': 'response.output_item.added', 'output_index': 0, 'item': added},
+              delta(draft, identity=None if variant == 'late_id' else 'm')]
+    item = text_result(draft, 'm')
+    if variant not in ('known_id', 'late_id'):
+        item.pop('id')
+    if variant == 'explicit_final':
+        item['phase'] = 'final_answer'
+    output = [item]
+    if variant in ('two_messages', 'reordered', 'candidate'):
+        events += [{'type': 'response.output_item.added', 'output_index': 1,
+                    'item': dict(text_result('', 'end'), phase='final_answer', content=[])},
+                   delta(final, identity='end', slot=1)]
+        answer = text_result(final)
+        answer.pop('id')
+        output.append(answer)
+    if variant != 'no_annotations':
+        output[-1]['content'][0]['annotations'] = []
+    if variant == 'citations':
+        output[0]['content'][0]['annotations'] = [{'type': 'url_citation', 'url': 'https://example.invalid/'}]
+    if variant in ('reordered', 'candidate'):
+        output.reverse()
+    if variant == 'candidate':
+        output.append(state_call(repo, [{'op': 'set_prompt', 'kind': 'candidate', 'text': 'Draft only\n'}]))
+    calls = transport(monkeypatch, events=[*events, terminal(output)])
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    row = current['round']
+    explicit = variant in ('plain', 'explicit_final')
+    expected = draft if explicit else final if len(output) > 1 else ''
+    assert row['assistantContent'] == expected
+    if not expected:
+        assert current['state'] == 'failed' and current['error']['code'] == 'missing_final_answer'
+    else:
+        assert current['state'] == 'completed'
+    if variant == 'citations':
+        assert row['responseOutput'][0]['content'] == output[0]['content']
+    if variant == 'reordered':
+        assert all('phase' not in m and m['id'] not in ('m', 'end') for m in row['responseOutput'])
+        assert row['responseOutput'][1]['content'][0]['text'] == draft
+        assert row['responseOutput'][1]['unverifiedCommentary'] is True
+        assert 'Draft only' not in encoded(execution.history_items(row['responseOutput']))
+    snapshot = repo.snapshot('conversation')
+    assert snapshot['conversation']['messages'][-1]['content'] == expected
+    op = {'op': 'set_prompt', 'text': 'Draft only\n', 'kind': 'selected',
+          'source': {'kind': 'model', 'roundId': row['id'], 'messageId': row['assistantMessageId']}}
+    if not explicit:
+        with pytest.raises(AgentError) as invalid:
+            select_and_queue(repo, op)
+        assert invalid.value.code == 'invalid_task_source'
+        assert snapshot == repo.snapshot('conversation')
+    if variant == 'candidate':
+        candidate = snapshot['taskContext']['promptVersions'][-1]
+        assert candidate['text'] == 'Draft only\n'
+        with pytest.raises(AgentError) as invalid:
+            select_and_queue(repo, {'op': 'restore_prompt', 'id': candidate['id']})
+        assert invalid.value.code == 'invalid_task_source'
+    if expected:
+        chosen = 'Draft only\n' if explicit else 'Final only\n'
+        assert select_and_queue(repo, dict(op, text=chosen))['prompt'] == chosen
+    with connect(repo.library) as conn:
+        assert conn.execute('SELECT count(*) FROM generation_jobs').fetchone()[0] == int(bool(expected))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('ending', ['commentary', 'empty', 'answer', 'no_receipt', 'bad_receipt', 'later_attempt'])
+def test_old_completed_round_without_error_code_is_checked_read_only(repo, monkeypatch, ending):
+    start(repo)
+    draft = '```prompt\nUnfinished version\n```'
+    early = dict(text_result(draft, 'early'), phase='final_answer')
+    skill = call('read_agent_skill', {'skill': 'gpt-image', 'section': 'composition'})
+    update = state_call(repo, [{'op': 'set_prompt', 'kind': 'candidate', 'text': 'Unfinished version'}])
+    last = (reply() if ending == 'empty' else reply(dict(text_result('Continuing.', 'progress'), phase='commentary'))
+            if ending == 'commentary' else reply(text_result('Valid final answer.', 'end')))
+    # Reconstruct main@50400f5 through the real worker. It accepted a no-call
+    # completion unconditionally and stored all phases in assistantContent.
+    with monkeypatch.context() as old:
+        old_text = execution.output_text
+        old.setattr(execution, 'has_answer_text', lambda messages: True)
+        old.setattr(execution, 'output_text', lambda items: old_text([dict(m, phase=None) for m in items]))
+        calls = provider(old, [reply(early, skill, update), last])
+        execution.run_request(repo.library, 'current')
+    if ending in ('no_receipt', 'bad_receipt', 'later_attempt'):
+        with connect(repo.library) as conn:
+            if ending == 'no_receipt':
+                conn.execute("DELETE FROM agent_steps WHERE request_id='current' AND step=2")
+            elif ending == 'bad_receipt':
+                conn.execute("UPDATE agent_steps SET output=? WHERE request_id='current' AND step=2",
+                             (encoded([{'type': 'message', 'content': 'invalid'}]),))
+            else:
+                conn.execute("UPDATE agent_steps SET output='[]' WHERE request_id='current' AND step=2")
+                conn.execute("INSERT INTO agent_steps(request_id,step,state) VALUES('current',3,'sending')")
+    if ending == 'empty':
+        with connect(repo.library) as conn:
+            conn.execute("UPDATE agent_requests SET error='null' WHERE id='current'")
+    stored = repo.request('current')
+    assert stored['state'] == 'completed' and stored['error'] is None
+    assert stored['round']['status'] == 'done' and draft in stored['round']['assistantContent']
+    assert len(calls) == 2 and stored['usage']['responseStepsStarted'] == 2
+    assert 'error' not in receipt(stored, 'state-call') and 'error' not in receipt(stored, 'tool-call')
+    reopened = type(repo)(repo.library)
+    snapshot, progress = reopened.snapshot('conversation'), reopened.progress_view('current')
+    row = snapshot['conversation']['rounds'][0]
+    assert progress['round'] == row and snapshot['request'] == progress['request']
+    assert row['responseOutput'] == stored['round']['responseOutput']
+    candidate = snapshot['taskContext']['promptVersions'][-1]
+    assert candidate['confirmedBy'] is None and candidate['source']['kind'] == 'model'
+    missing = ending in ('commentary', 'empty')
+    if missing:
+        assert snapshot['request']['state'] == 'failed' and row['failure']['kind'] == 'missing_final_answer'
+        assert not row['resultSummary']['textCompleted'] and row['resultSummary']['outcome'] == 'failed'
+        assert progress['messages'][-1]['content'] == ''
+        for op in ({'op': 'set_prompt', 'text': 'Unfinished version', 'kind': 'selected',
+                    'source': {'kind': 'model', 'roundId': row['id'], 'messageId': row['assistantMessageId']}},
+                   {'op': 'select_prompt', 'id': candidate['id']}, {'op': 'restore_prompt', 'id': candidate['id']}):
+            with pytest.raises(AgentError) as invalid:
+                select_and_queue(reopened, op)
+            assert invalid.value.code == 'invalid_task_source'
+        assert reopened.snapshot('conversation') == snapshot
+    else:
+        assert snapshot['request']['state'] == 'completed' and row['resultSummary']['textCompleted']
+        assert row['failure'] is None and 'Valid final answer.' in progress['messages'][-1]['content']
+    assert reopened.request('current') == stored
+    with connect(repo.library) as conn:
+        assert conn.execute('SELECT count(*) FROM generation_jobs').fetchone()[0] == 0
 
 
 @pytest.mark.parametrize('omit_output', [True, False])

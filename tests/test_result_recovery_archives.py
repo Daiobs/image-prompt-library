@@ -319,6 +319,94 @@ def test_repair_independent_retry_observes_root_ownership(retry_source, tmp_path
     assert len(calls) == 1 and repo.jobs.get_job(original.id).status == 'failed'
 
 
+def check_native_local_receipt(repo, job_id, field, tmp_path, terminal, action):
+    from backend.services.generation_jobs import GenerationJobConflict
+    from backend.services.library_archives import repair_receipt
+
+    marker = repo.library / 'generation-results' / job_id / 'local-result.json'
+    intact = marker.read_bytes()
+    photo = next(marker.parent.glob('result-*'))
+    assert photo.read_bytes() == image_bytes()
+    backup = backup_library(repo.library, tmp_path / 'source.tar.gz')
+    if terminal in ('failed', 'incomplete'):
+        with connect(repo.library) as conn:
+            conn.execute("UPDATE generation_jobs SET metadata=json_set(metadata,?,?) WHERE id=?",
+                         (f'$.{field}.nativeTerminalStatus', terminal, job_id))
+    if action == 'repair':
+        marker.write_bytes(b'{broken')
+        for confirm in (False, True):
+            with pytest.raises(LibraryArchiveError):
+                repair_receipt(backup, repo.library, job_id, 'local', confirm=confirm)
+            assert marker.read_bytes() == b'{broken' and not list(tmp_path.glob('.receipt-original-*'))
+    elif action == 'late':
+        marker.write_bytes(b'{broken')
+        repair_receipt(backup, repo.library, job_id, 'local', confirm=True)
+        assert marker.read_bytes() == intact
+        with connect(repo.library) as conn:
+            conn.execute("UPDATE generation_jobs SET metadata=json_set(metadata,?,'failed') WHERE id=?",
+                         (f'$.{field}.nativeTerminalStatus', job_id))
+    if action == 'allow':
+        # A timeout/local write failure is not an explicit image-tool terminal.
+        with connect(repo.library) as conn:
+            conn.execute("UPDATE generation_jobs SET status='failed',error='timeout' WHERE id=?", (job_id,))
+        marker.write_bytes(b'{broken')
+        repair_receipt(backup, repo.library, job_id, 'local', confirm=True)
+        assert repo.jobs.recover_local_result(job_id).status == 'succeeded'
+        assert repo.jobs.recover_local_result(job_id).status == 'succeeded'
+    else:
+        before = repo.jobs.get_job(job_id)
+        with pytest.raises(GenerationJobConflict):
+            repo.jobs.recover_local_result(job_id)
+        assert not repo.jobs.local_result_recovery(job_id)['can_recover']
+        assert before.metadata['local_result_recovery']['state'] == 'blocked'
+        assert repo.jobs.get_job(job_id) == before and not before.result_path
+        assert marker.read_bytes() == (b'{broken' if action == 'repair' else intact)
+    assert photo.read_bytes() == image_bytes()
+
+
+@pytest.mark.parametrize('terminal,action', [('failed', 'repair'), ('incomplete', 'register'),
+                                             ('failed', 'register'),
+                                             ('after', 'late'), (None, 'allow')])
+def test_native_batch_explicit_terminal_conflict(agent_repo, monkeypatch, tmp_path, terminal, action):
+    from backend.services.agent_execution import NativeAgentImageProvider
+    from test_agent_execution_correctness import start, new_child, transport, image_result
+
+    start(agent_repo, native=True)
+    job = new_child(agent_repo)
+    calls = transport(monkeypatch, payload={'status': 'completed', 'output': [image_result()]})
+    with fail_result_database(monkeypatch, 'update'):
+        NativeAgentImageProvider().run_job(agent_repo.library, job.id)
+    check_native_local_receipt(agent_repo, job.id, 'agent', tmp_path, terminal, action)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('retry_source', ['native'], indirect=True)
+@pytest.mark.parametrize('terminal,action', [('failed', 'repair'), ('incomplete', 'register'),
+                                             ('failed', 'register'),
+                                             ('after', 'late'), (None, 'allow')])
+def test_native_retry_must_check_own_terminal_only(retry_source, monkeypatch, tmp_path, terminal, action):
+    from backend.services.agent_execution import record_native_failed_terminal
+    from backend.services.generation_queue import _run_provider_job
+    from test_agent_execution_correctness import image_result
+    from test_agent_image_retry import mock_native_client
+
+    _, repo, original, _, compatible_calls = retry_source
+    record_native_failed_terminal(repo, original.id)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json={'status': 'completed', 'output': [image_result()]})
+
+    mock_native_client(monkeypatch, handler)
+    created = retry_post(retry_source).json()['job']
+    with fail_result_database(monkeypatch, 'update'):
+        _run_provider_job(repo.library, created['id'], created['provider'])
+    check_native_local_receipt(repo, created['id'], 'agentRetry', tmp_path, terminal, action)
+    assert repo.jobs.get_job(original.id).status == 'failed'
+    assert calls == ['/v1/responses'] and not compatible_calls
+
+
 def test_repair_requires_full_confirmation(obtained_result, tmp_path):
     library, _, job, _, calls = obtained_result
     archive = backup_library(library, tmp_path / 'trusted.tar.gz')

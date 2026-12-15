@@ -59,6 +59,14 @@ images. Restoring an older round refreshes the current conversation without
 selecting the older branch or changing a new request, draft or attachments.
 This does not repeat Responses or continue the model loop.
 
+Native recovery rechecks ownership and terminal evidence under the database
+write lock. A previously counted output with missing rows is a conflict.
+Only a proven new slot in the original authorization can increment usage.
+Reopening a matching job consumes no additional slot. Reference snapshots
+accept only the recorded version, completeness, count and distinct references.
+An incomplete snapshot must explain either unavailable context (zero inputs)
+or the retry input limit (more than four). Unknown fields block validation.
+
 Receipt discovery reads at most 100 receipt headers per page, with explicit
 `complete` and `nextCursor` results. A page containing only unrelated requests is
 not evidence that the requested result is absent. Request recovery continues

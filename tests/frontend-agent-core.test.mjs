@@ -1083,6 +1083,29 @@ test('the Agent renders progress separately and only copies or offers actions on
   }
 });
 
+test('anonymous reordered SSE preserves process text without copying or enabling its Prompt actions', async t => {
+  const draft = '```prompt\nDraft only\n```', answer = '```prompt\nFinal only\n```';
+  const data = displaySnapshot('completed'), round = data.conversation.rounds[0], copied = [];
+  round.responseOutput = [
+    { type: 'message', id: 'terminal-0', content: [{ type: 'output_text', text: answer, annotations: [] }] },
+    { type: 'message', id: 'terminal-1', unverifiedCommentary: true, content: [{ type: 'output_text', text: draft }] },
+  ];
+  data.conversation.messages[0].content = answer + '\n\n' + draft;
+  const h = harness(t, { snapshot: data, clipboard: { copyTextToClipboard: async value => { copied.push(value); return true; } } });
+  await h.flush();
+  assert.deepEqual(h.find('markdown').map(p => p.text), [answer]);
+  const rendered = h.find('markdown').map(props => renderToStaticMarkup(React.createElement(AgentMarkdown, props))).join('');
+  assert.equal((rendered.match(/aria-label="使用此提示词生成图片"/g) || []).length, 1);
+  assert.equal((rendered.match(/aria-label="继续优化此提示词"/g) || []).length, 1);
+  assert.doesNotMatch(rendered, /Draft only/);
+  assert.equal(h.find('p', p => p.className === 'agent-round-outcome' && p.children.includes(draft)).length, 1);
+  h.find('button', p => p['aria-label'] === '复制回答')[0].onClick();
+  await h.flush();
+  assert.deepEqual(copied, [answer]);
+  assert.equal(h.submissions.length, 0); assert.equal(h.taskUpdates.length, 0);
+  h.unmount();
+});
+
 test('a missing final answer keeps earlier drafts readable but cannot copy or execute them, including old snapshots', async t => {
   const draft = '```prompt\nUnfinished draft.\n```';
   for (const history of ['structured', 'legacy', 'fallback']) {

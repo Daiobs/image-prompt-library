@@ -8,7 +8,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import create_app
+from backend.db import connect
 from backend.services import agent_execution as execution
+from backend.services import agent_native_result_recovery as native
+from backend.services.generation_jobs import GenerationJobConflict
 from backend.services.agent_repository import AgentRepository
 from backend.services.library_archives import LibraryArchiveError, backup_library, restore_library, verify_backup
 from test_agent_image_selection import repo
@@ -97,17 +100,7 @@ def test_native_receipt_repair_before_first_job_only_restores_the_marker(repo, m
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize('change', ['progress', 'name', 'lost'])
-def test_native_repair_accepts_only_proven_progress_since_backup(repo, monkeypatch, tmp_path, change):
-    from backend.db import connect
-    from backend.services import agent_native_result_recovery as native
-    from backend.services.library_archives import repair_receipt
-
-    calls, marker = pending_native(repo, monkeypatch)
-    job_id = marker.parent.name
-    original = marker.read_bytes()
-    archive = backup_library(repo.library, tmp_path / 'before.tar.gz')
-
+def interrupt_after_native_insert(repo, monkeypatch, job_id):
     def fail_local_receipt(*args):
         raise OSError('interrupted after materialization')
 
@@ -115,7 +108,21 @@ def test_native_repair_accepts_only_proven_progress_since_backup(repo, monkeypat
         patch.setattr(native, 'write_receipt', fail_local_receipt)
         with pytest.raises(OSError, match='interrupted'):
             native.ensure_native_job(repo.jobs, job_id)
-    assert repo.request('request')['round']['outputTaskIds'] == [job_id]
+    request = repo.request('request')
+    assert request['round']['outputTaskIds'] == [job_id]
+    assert request['usage']['imageJobsCreated'] == 1
+
+
+@pytest.mark.parametrize('change', ['progress', 'name', 'lost'])
+def test_native_repair_accepts_only_proven_progress_since_backup(repo, monkeypatch, tmp_path, change):
+    from backend.services.library_archives import repair_receipt
+
+    calls, marker = pending_native(repo, monkeypatch)
+    job_id = marker.parent.name
+    original = marker.read_bytes()
+    archive = backup_library(repo.library, tmp_path / 'before.tar.gz')
+
+    interrupt_after_native_insert(repo, monkeypatch, job_id)
     if change == 'lost':
         archive = backup_library(repo.library, tmp_path / 'after.tar.gz')
         with connect(repo.library) as conn:
@@ -137,6 +144,157 @@ def test_native_repair_accepts_only_proven_progress_since_backup(repo, monkeypat
             with pytest.raises(LibraryArchiveError):
                 repair_receipt(archive, repo.library, job_id, 'native', confirm=confirm)
         assert marker.read_bytes() == b'{broken' and not list(tmp_path.glob('.receipt-original-*'))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('limit,conflict,action', [
+    (1, 'lost', 'repair'), (2, 'lost', 'repair'), (2, 'lost', 'register'),
+    (2, 'counter', 'register'), (2, 'list', 'register'), (1, 'exhausted', 'repair'),
+    (2, 'terminal', 'register'), (2, 'terminal', 'repair'),
+    (2, 'none', 'repair'), (1, 'none', 'register'),
+])
+def test_preinsert_proof_cannot_recount_existing_output(repo, monkeypatch, tmp_path, limit, conflict, action):
+    from backend.services.library_archives import repair_receipt
+    from test_agent_image_selection import set_mode, body
+
+    set_mode(repo, 'native')
+    payload = body(repo)
+    payload.authorization.maxImageJobs = limit
+    repo.create_round('conversation', payload)
+    calls = transport(monkeypatch, payload={'status': 'completed', 'output': [image_result()]})
+    fail_job_inserts(repo)
+    execution.run_request(repo.library, 'request')
+    allow_job_inserts(repo)
+    marker, = (repo.library / 'generation-results').glob('*/native-final.json')
+    job_id, original = marker.parent.name, marker.read_bytes()
+    photo, = marker.parent.glob('result-*')
+    archive = backup_library(repo.library, tmp_path / 'pre-insert.tar.gz')
+    if conflict not in {'none', 'exhausted'}:
+        interrupt_after_native_insert(repo, monkeypatch, job_id)
+    with connect(repo.library) as conn:
+        if conflict in {'lost', 'counter', 'list'}:
+            conn.execute('DELETE FROM agent_tool_jobs WHERE job_id=?', (job_id,))
+            conn.execute('DELETE FROM generation_jobs WHERE id=?', (job_id,))
+        if conflict == 'counter':
+            conn.execute("UPDATE agent_rounds SET data=json_set(data,'$.outputTaskIds',json('[]'))")
+        if conflict in {'list', 'exhausted'}:
+            conn.execute("UPDATE agent_requests SET usage=json_set(usage,'$.imageJobsCreated',?)",
+                         (0 if conflict == 'list' else limit,))
+        if conflict == 'terminal':
+            conn.execute("UPDATE generation_jobs SET metadata=json_set(metadata,'$.agent.nativeTerminalStatus','incomplete')")
+    before = repo.request('request')
+    if action == 'repair':
+        marker.write_bytes(b'{broken')
+        if conflict == 'none':
+            repair_receipt(archive, repo.library, job_id, 'native', confirm=True)
+            assert marker.read_bytes() == original
+        else:
+            for confirm in (False, True):
+                with pytest.raises(LibraryArchiveError):
+                    repair_receipt(archive, repo.library, job_id, 'native', confirm=confirm)
+                assert marker.read_bytes() == b'{broken' and not list(tmp_path.glob('.receipt-original-*'))
+    if conflict == 'none':
+        for _ in range(2):
+            assert repo.jobs.recover_local_result(job_id).status == 'succeeded'
+        current = repo.request('request')
+        assert current['usage']['imageJobsCreated'] == 1 and current['round']['outputTaskIds'] == [job_id]
+    else:
+        if action == 'register':
+            with pytest.raises(GenerationJobConflict):
+                repo.jobs.recover_local_result(job_id)
+            assert marker.read_bytes() == original and not (marker.parent / 'local-result.json').exists()
+            assert repo.local_result_recovery_status('request')['state'] == 'blocked'
+        assert repo.request('request') == before
+        with connect(repo.library) as conn:
+            for table in ('generation_jobs', 'agent_tool_jobs'):
+                assert conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == int(conflict == 'terminal')
+    assert photo.read_bytes() == image_bytes() and len(calls) == 1
+
+
+def test_conflicting_archived_count_cannot_authorize_marker_repair(repo, monkeypatch, tmp_path):
+    from backend.services.library_archives import repair_receipt
+
+    calls, marker = pending_native(repo, monkeypatch)
+    job_id = marker.parent.name
+    with connect(repo.library) as conn:
+        conn.execute("UPDATE agent_requests SET usage=json_set(usage,'$.imageJobsCreated',1)")
+    # A portable backup may preserve a conflict. It cannot prove a fresh slot.
+    archive = backup_library(repo.library, tmp_path / 'conflict.tar.gz')
+    with connect(repo.library) as conn:
+        conn.execute("UPDATE agent_requests SET usage=json_set(usage,'$.imageJobsCreated',0)")
+    marker.write_bytes(b'{broken')
+    for confirm in (False, True):
+        with pytest.raises(LibraryArchiveError):
+            repair_receipt(archive, repo.library, job_id, 'native', confirm=confirm)
+        assert marker.read_bytes() == b'{broken' and not list(tmp_path.glob('.receipt-original-*'))
+    assert len(calls) == 1 and repo.request('request')['usage']['imageJobsCreated'] == 0
+
+
+def test_over_limit_native_snapshot_retains_all_references_during_repair(repo, monkeypatch, tmp_path):
+    from backend.agent_schemas import AgentRef
+    from backend.services.library_archives import repair_receipt
+    from test_agent_image_selection import set_mode, body
+
+    set_mode(repo, 'native')
+    parent, assets = None, []
+    for index, colors in enumerate((('red', 'green', 'blue'), ('orange', 'purple'))):
+        ids = [repo.store_asset(image_bytes(color), None)['id'] for color in colors]
+        assets.extend(ids)
+        rid = f'history-{index}'
+        repo.create_round('conversation', body(repo, rid, images=False).model_copy(update={
+            'prompt': 'Describe these colors', 'parentRoundId': parent,
+            'refs': [AgentRef(kind='upload', uploadId=aid) for aid in ids]}))
+        parent = repo.request(rid)['round_id']
+        repo.update(rid, state='completed', outcome='known')
+    repo.create_round('conversation', body(repo).model_copy(update={'parentRoundId': parent, 'contextScope': 'branch'}))
+    calls = transport(monkeypatch, payload={'status': 'completed', 'output': [image_result()]})
+    fail_job_inserts(repo)
+    execution.run_request(repo.library, 'request')
+    allow_job_inserts(repo)
+    marker, = (repo.library / 'generation-results').glob('*/native-final.json')
+    original = marker.read_bytes()
+    archive = backup_library(repo.library, tmp_path / 'references.tar.gz')
+    marker.write_bytes(b'{broken')
+    repair_receipt(archive, repo.library, marker.parent.name, 'native', confirm=True)
+    assert marker.read_bytes() == original
+    job = repo.jobs.recover_local_result(marker.parent.name)
+    snapshot = job.metadata['agent']['nativeReferenceSnapshot']
+    assert snapshot['reason'] == 'input_limit_exceeded' and snapshot['complete'] is False
+    assert [ref['assetId'] for ref in snapshot['references']] == assets
+    assert job.parameters['input_images'] == [] and job.status == 'succeeded' and len(calls) == 1
+
+
+@pytest.mark.parametrize('change', ['extra', 'unknown', 'complete_reason', 'inconsistent', 'unavailable'])
+def test_native_snapshot_envelope_is_closed(repo, monkeypatch, tmp_path, change):
+    from backend.services.library_archives import repair_receipt
+
+    calls, marker = pending_native(repo, monkeypatch)
+    job_id = marker.parent.name
+    value = json.loads(marker.read_bytes())
+    snapshot = value['nativeReferenceSnapshot']
+    if change == 'extra':
+        snapshot['unknown'] = 'private-test-canary'
+    elif change == 'complete_reason':
+        snapshot['reason'] = 'context_unavailable'
+    else:
+        snapshot.update(complete=False, reason={'unknown': 'unknown', 'inconsistent': 'input_limit_exceeded',
+                                               'unavailable': 'context_unavailable'}[change])
+    raw = json.dumps(value).encode()
+    marker.write_bytes(raw)
+    archive = tmp_path / 'original.tar.gz'
+    if change == 'unavailable':
+        backup_library(repo.library, archive)
+        assert verify_backup(archive)
+        marker.write_bytes(b'{broken')
+        repair_receipt(archive, repo.library, job_id, 'native', confirm=True)
+        assert marker.read_bytes() == raw
+        assert repo.jobs.recover_local_result(job_id).status == 'succeeded'
+    else:
+        with pytest.raises(LibraryArchiveError):
+            backup_library(repo.library, archive)
+        with pytest.raises(GenerationJobConflict):
+            repo.jobs.recover_local_result(job_id)
+        assert not archive.exists() and marker.read_bytes() == raw
     assert len(calls) == 1
 
 

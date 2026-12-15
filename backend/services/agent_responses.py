@@ -155,10 +155,27 @@ def merge_output(previous, updates):
     return result
 
 
+def _message_parts(item):
+    """Compare message bodies without changing the original receipt."""
+    return [{k: v for k, v in part.items() if k != 'annotations' or v != []}
+            if isinstance(part, dict) else part for part in item.get('content') or []]
+
+
+def _draft_body(item):
+    """Presentation metadata cannot turn known draft text into an answer."""
+    return ''.join(p['text'] for p in item.get('content') or []
+                   if isinstance(p, dict) and isinstance(p.get('text'), str)).strip()
+
+
+def _is_answer(item):
+    return (item.get("type") == "message" and item.get("phase") != "commentary"
+            and not item.get("unverifiedCommentary"))
+
+
 def has_answer_text(items):
     """Check actual message bodies before any citation Markdown is appended."""
     for item in items:
-        if item.get("type") != "message" or item.get("phase") == "commentary":
+        if not _is_answer(item):
             continue
         for part in item.get("content", []):
             if not isinstance(part, dict) or part.get("type") not in ("output_text", "text", "refusal"):
@@ -172,7 +189,7 @@ def has_answer_text(items):
 def output_text(items):
     parts = []
     for item in items:
-        if item.get("type") != "message" or item.get("phase") == "commentary":
+        if not _is_answer(item):
             continue
         for part in item.get("content", []):
             if not isinstance(part, dict):
@@ -213,7 +230,10 @@ class ResponseOutput:
         if any(isinstance(item, dict) and item.get('type') == 'function_call_output'
                for item in (items if isinstance(items, list) else [])):
             raise AgentError('upstream_error', '供应商返回了不受信任的工具回执；本轮已停止，不会自动执行或重发。')
-        return safe_output(items, self.secrets, error_secrets=self.error_secrets)
+        clean = safe_output(items, self.secrets, error_secrets=self.error_secrets)
+        for item in clean:
+            item.pop('unverifiedCommentary', None)  # Local review status, never a provider field.
+        return clean
 
     def _continue_item(self, item):
         # Some SSE gateways emit these fields only on added/done. Carry them
@@ -328,7 +348,7 @@ class ResponseOutput:
         if len(clean) == len(self.current_output) == 1:
             item, prior = clean[0], self.current_output[0]
             if (item["type"] == prior["type"] == "message" and prior.get("content")
-                    and prior["content"] == item.get("content") and prior.get("id") == self.stream_item_ids.get(0)):
+                    and _message_parts(prior) == _message_parts(item) and prior.get("id") == self.stream_item_ids.get(0)):
                 self._bind_message_id(0, item.get("id"))
         # A compacted or reordered terminal list invalidates positional
         # inference even if a missing ID happens to have the right type.
@@ -341,11 +361,16 @@ class ResponseOutput:
             if item["type"] == "message" and not item.get("id"):
                 # Same-type messages can also be reordered. Content may veto
                 # a slot match but must never identify a different slot.
-                body = encoded(item.get("content"))
-                if body in anonymous_messages or (prior.get("content") and prior["content"] != item.get("content")):
+                body = encoded(_message_parts(item))
+                if body in anonymous_messages or (prior.get("content") and _message_parts(prior) != _message_parts(item)):
                     aligned = False
                     break
                 anonymous_messages.add(body)
+        # With reordered anonymous messages a matching body can rule out
+        # publication, but cannot establish identity or a provider phase.
+        drafts = {_draft_body(m) for m in self.current_output
+                  if m['type'] == 'message' and m.get('phase') == 'commentary' and m.get('content')}
+        drafts.discard('')
         for i, item in enumerate(clean):
             if not item.get("id") and not item.get("call_id"):
                 candidate = self.current_output[i] if i < len(self.current_output) and self.current_output[i].get("type") == item.get("type") else None
@@ -353,6 +378,9 @@ class ResponseOutput:
                 if item["type"] in ("message", "reasoning") and (
                         not aligned or self.stream_item_ids.get(i) != identity):
                     identity = None
+                if (not identity and drafts and item["type"] == "message" and item.get("phase") is None
+                        and _draft_body(item) in drafts):
+                    item['unverifiedCommentary'] = True
                 item["id"] = identity or f"agent-output-{self.request_id}-{self.step}-{i}"
             self._continue_item(item)
         self.current_output = clean

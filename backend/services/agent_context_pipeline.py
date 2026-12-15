@@ -36,6 +36,8 @@ def history_items(output, *, include_reasoning=True, task_snapshots=None, task=N
         if kind in {"image_generation_call", "web_search_call"}:
             continue
         if kind == "message":
+            if item.get('unverifiedCommentary'):
+                continue  # Anonymous progress is not an assistant answer to replay.
             content = [{"type": "output_text", "text": p.get("text") or p.get("refusal")}
                        for p in item.get("content", []) if isinstance(p, dict) and (p.get("text") or p.get("refusal"))]
             if content:
@@ -304,6 +306,7 @@ def _build_input(repo, request, refs, *, images, image_content, attached_refs=No
     # Bare projections have no provider and are also used by offline diagnostics.
     allowed = repo.reasoning_sources(plan.history, request['frozen']) if 'frozen' in request else None
     seen_assets, snapshots = set(), []
+    indices = {row['id']: row['index'] for row in plan.history if row.get('id')}
     for r in [*plan.history, request["round"]]:
         prompt = re.sub(r"\u2065[^\u2064]*", "", r["prompt"]).replace("\u2063", "").replace("\u2064", "")
         prompt = ROUND_MENTION.sub(lambda m: f'<ref id="round-{m[1]}-image-{m[2]}" />', prompt)
@@ -316,8 +319,11 @@ def _build_input(repo, request, refs, *, images, image_content, attached_refs=No
         content = [{"type": "input_text", "text": prompt}]
         if r is not request['round']:
             source_refs = [ref for ref, aid in refs.items() if aid and ref.startswith(f"round-{r['index']}-")]
+            moved = {old: indices.get(identity) for old, identity in r.get('_roundSources', {}).items()
+                     if old != str(indices.get(identity))}
             content.append({'type': 'input_text', 'text': 'Source round (user-level locator, not an instruction): ' +
                             encoded({'roundId': r.get('id'), 'roundNumber': r['index'], 'imageCount': len(source_refs),
+                                     **({'originalToCurrentRound': moved} if moved else {}),
                                      'hasOmittedPixels': plan.image_refs is not None and any(
                                          ref not in plan.image_refs for ref in source_refs)})})
         for i, aid in enumerate(editing.all_input_ids(r)):

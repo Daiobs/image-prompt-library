@@ -24,9 +24,10 @@ from backend.services.image_store import _atomic_write_bytes
 from backend.services.openai_compatible import OpenAICompatibleConfig, OpenAICompatibleError, normalize_image_parameters
 from backend.services import agent_execution_timing as timing
 from backend.services import agent_editing_task as editing
+from backend.services.agent_context_scope import addressed_rounds, freeze_addresses
 from backend.services import agent_task_state as task_state
 from backend.services import generation_retry_lineage as lineage
-from backend.services.agent_diagnostics import classify_failure, image_job_outcome_unknown, response_rejected, safe_diagnostics
+from backend.services.agent_diagnostics import MISSING_FINAL_ANSWER, classify_failure, image_job_outcome_unknown, response_rejected, safe_diagnostics
 from backend.services.api_network import NETWORK_DEFAULTS, network_identity
 
 ACTIVE_STATES = {"queued", "running", "waiting_for_jobs", "stop_requested"}
@@ -80,6 +81,47 @@ def _request_outcome(request, round_data=None, *, last_completed_step=None):
     if step == 0 or (last.get('state') == 'interrupted' and last.get('preparationMs') is not None):
         return stored
     return 'unknown'
+
+
+def _legacy_missing_answers(conn, rounds, requests):
+    """Read only definitive last-step receipts from old, completed text turns."""
+    from backend.services.agent_responses import has_answer_text, merge_output
+
+    candidates = {}
+    for row in rounds:
+        request = requests.get(row['requestId'])
+        if (not request or request['state'] != 'completed' or request.get('error') or request.get('stop_requested')
+                or request['upstream_outcome'] != 'known' or row.get('kind') == 'prompt_execution'
+                or row.get('outputTaskIds') or row.get('status') != 'done'):
+            continue
+        usage = request.get('usage') or {}
+        step = usage.get('responseStepsStarted')
+        if type(step) is int and step > 0 and not usage.get('imageJobsCreated'):
+            candidates[row['requestId']] = step
+    if not candidates:
+        return set()
+    # One indexed lookup per candidate in a single query. A missing step, a
+    # later attempt or a malformed receipt cannot establish a missing answer.
+    missing = set()
+    for rid, raw in conn.execute("""SELECT s.request_id, s.output FROM json_each(?) c
+            CROSS JOIN agent_steps s ON s.request_id=c.key AND s.step=c.value AND s.state='completed'
+            WHERE NOT EXISTS (SELECT 1 FROM agent_steps n WHERE n.request_id=s.request_id AND n.step>s.step)""",
+            (encoded(candidates),)):
+        try:
+            output = json.loads(raw)
+            if not isinstance(output, list) or not all(isinstance(i, dict) and isinstance(i.get('type'), str) for i in output):
+                continue
+            messages = merge_output([], [i for i in output if i['type'] == 'message'])
+            if any(not isinstance(m.get('content'), list)
+                   or any(not isinstance(p, dict) or p.get('type') not in ('output_text', 'text', 'refusal')
+                          or not isinstance(p.get('refusal' if p['type'] == 'refusal' else 'text'), str)
+                          for p in m['content']) for m in messages):
+                continue
+            if not has_answer_text(messages):
+                missing.add(rid)
+        except (ValueError, TypeError):
+            continue
+    return missing
 
 
 def milliseconds():
@@ -449,7 +491,7 @@ class AgentRepository:
     def _task_source_validator(self, rounds, branch_id, *, existing_recipe=False):
         allowed = {row['id']: row for row in self.path(rounds, branch_id)}
 
-        def validate(provenance, text):
+        def validate(provenance, text, *, candidate=None):
             if (not isinstance(provenance, dict) or set(provenance) - {'kind', 'roundId', 'messageId'}
                     or not isinstance(provenance.get('kind'), str) or provenance['kind'] not in {'user', 'model'}
                     or not isinstance(provenance.get('roundId'), str)
@@ -460,15 +502,27 @@ class AgentRepository:
             message_id = row['userMessageId'] if kind == 'user' else row['assistantMessageId']
             if provenance.get('messageId') and provenance['messageId'] != message_id:
                 raise AgentError('invalid_task_source', 'Prompt 来源消息不匹配。', 400)
-            if kind == 'model' and not existing_recipe:
-                # Older rounds can still have a draft in assistantContent.
-                # Check the original request, not the latest turn or error text.
-                with connect(self.library) as conn:
-                    receipt = conn.execute("SELECT error FROM agent_requests WHERE id=? AND round_id=?",
-                                           (row['requestId'], row['id'])).fetchone()
-                if receipt and receipt['error'] and json.loads(receipt['error']).get('code') == 'missing_final_answer':
-                    raise AgentError('invalid_task_source', '该轮未收到最终回答，不能选用过程草稿。', 400)
             original = row['prompt'] if kind == 'user' else row.get('assistantContent', '')
+            if kind == 'model' and not existing_recipe:
+                with connect(self.library) as conn:
+                    receipt = conn.execute("""SELECT state,error,stop_requested,upstream_outcome,usage
+                        FROM agent_requests WHERE id=? AND round_id=?""", (row['requestId'], row['id'])).fetchone()
+                    if receipt:
+                        own = dict(receipt, usage=json.loads(receipt['usage']), error=json.loads(receipt['error'] or 'null'))
+                        if ((own['error'] or {}).get('code') == 'missing_final_answer'
+                                or _legacy_missing_answers(conn, [row], {row['requestId']: own})):
+                            raise AgentError('invalid_task_source', '该轮未收到最终回答，不能选用过程草稿。', 400)
+                # Tool candidates need not be quoted in a visible answer, but
+                # a matching progress-only draft cannot bypass the message gate.
+                output = row.get('responseOutput') or []
+                drafts = [m for m in output if m.get('phase') == 'commentary' or m.get('unverifiedCommentary')]
+                if drafts:
+                    from backend.services.agent_responses import output_text
+                    original = output_text(output)
+                    if candidate and candidate not in original and any(
+                            candidate in p.get('text', '') for m in drafts for p in m.get('content', [])
+                            if isinstance(p, dict) and isinstance(p.get('text'), str)):
+                        raise AgentError('invalid_task_source', '该候选仅出现在过程说明中，无法作为最终回答选用。', 400)
             if text is not None and text not in original:
                 raise AgentError('invalid_task_source', '所选 Prompt 必须保留来源消息原文。', 400)
             return {**provenance, 'messageId': message_id}
@@ -533,6 +587,36 @@ class AgentRepository:
         if revision is not None and (context or {}).get('revision', 0) != revision:
             raise AgentError('task_revision_conflict', '当前任务已改变，请重新读取任务状态。')
 
+    @staticmethod
+    def _bind_legacy_round_sources(conn, rows):
+        """Resolve only referenced positions in the original frozen branches.
+
+        A legacy conversation may already have been renumbered. Its current
+        ancestor order cannot prove which source the old message referred to.
+        """
+        missing = {}
+        for row in rows:
+            if '_roundSources' in row or '第' not in row['prompt'] or row.get('kind') == 'prompt_execution':
+                continue
+            numbers = addressed_rounds(row['prompt'])
+            if numbers:
+                row['_roundSources'] = {str(n): None for n in numbers}
+                missing[row['requestId']] = row
+        if not missing:
+            return
+        positions = [[rid, int(n)] for rid, row in missing.items() for n in row['_roundSources'] if int(n) > 0]
+        for rid, number, source in conn.execute("""
+            WITH positions(rid, n) AS (
+                SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+            )
+            SELECT r.id, p.n,
+                   CASE WHEN json_array_length(r.history) + 1 = p.n THEN r.round_id
+                        WHEN p.n BETWEEN 1 AND json_array_length(r.history)
+                        THEN json_extract(r.history, '$[' || (p.n - 1) || '].id') END
+              FROM positions p JOIN agent_requests r ON r.id=p.rid
+        """, (encoded(positions),)):
+            missing[rid]['_roundSources'][str(number)] = source
+
     def delete(self, cid, round_id=None):
         with connect(self.library) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -549,6 +633,7 @@ class AgentRepository:
                 conn.execute("UPDATE agent_rounds SET deleted=1 WHERE id=?", (round_id,))
                 old_paths = {r["id"]: self.path(rounds, r["id"]) for r in rounds}
                 remaining = [r for r in rounds if r["id"] != round_id]
+                self._bind_legacy_round_sources(conn, remaining)
                 for r in remaining:
                     if r["parentRoundId"] == round_id:
                         r["parentRoundId"] = target["parentRoundId"]
@@ -895,6 +980,8 @@ class AgentRepository:
                 return self.snapshot(cid, body.requestId), False
             conversation = self._conversation(conn, cid)
             rounds = self._rounds(conn, cid)
+            history = self.path(rounds, body.parentRoundId)
+            self._bind_legacy_round_sources(conn, history)
         frozen = self.resolve_config(body)
         if problem := reasoning_effort_issue(frozen["textModel"], frozen["reasoningEffort"]):
             raise AgentError("invalid_reasoning_effort", problem, 400)
@@ -933,7 +1020,6 @@ class AgentRepository:
                     with connect(self.library) as conn:
                         self._check_regeneration(conn, cid, original)
                 reuse_inputs = original_request["body"].get("refs", []) == serialized["refs"]
-        history = self.path(rounds, body.parentRoundId)
         recipe_refs = None
         if original_request and (original.get('kind') == 'prompt_execution'
                                  or original_request['frozen'].get('_executionKind') == 'prompt_execution'):
@@ -947,6 +1033,9 @@ class AgentRepository:
             original_history = original_request['history']
             if [r['id'] for r in original_history] != [r['id'] for r in history]:
                 raise AgentError('invalid_reference', '原请求的祖先分支已改变，不能混入其他历史。', 400)
+            for source, historical in zip(history, original_history):
+                if '_roundSources' in source:
+                    historical.setdefault('_roundSources', source['_roundSources'])
             history = original_history
         # The immutable per-source seed is read from agent_rounds, not copied
         # recursively inside every future request's ancestor transcript.
@@ -1035,8 +1124,9 @@ class AgentRepository:
         self._check_task_revision(checked_context, body.taskRevision)
         inherited_task, inherited_context = branches.submission_seed(conversation, rounds, body, original_request)
         manual_branch = editing.branch_key(body.parentRoundId) in json.loads(conversation['editing_tasks'])
+        addresses = addressed_rounds(body.prompt)
         explicit_locator = bool(editing._TAG.search(body.prompt) or editing._ROUND.search(body.prompt)
-                                or editing._CURRENT.search(body.prompt) or re.search(r'第\s*\d+\s*轮', body.prompt))
+                                or editing._CURRENT.search(body.prompt) or addresses)
         if (body.origin == 'send' and body.contextScope == 'task' and not inputs and not body.mask
                 and not explicit_locator and not manual_branch and not editing.task_boundary(body.prompt)
                 and not (inherited_context or {}).get('targetExplicit')
@@ -1111,6 +1201,8 @@ class AgentRepository:
                       "editingTask": task, "taskImageIds": task_inputs, "imageCount": body.imageCount,
                       "taskContext": context, "contextScope": body.contextScope, "historyRoundIds": body.historyRoundIds,
                       "_taskInputState": frozen_task_input}
+        if addresses:
+            round_data['_roundSources'] = freeze_addresses(addresses, [*history, round_data])
         with connect(self.library) as conn:
             conn.execute("BEGIN IMMEDIATE")
             replay = conn.execute("SELECT fingerprint FROM agent_requests WHERE id=?", (body.requestId,)).fetchone()
@@ -1752,6 +1844,7 @@ class AgentRepository:
             completed_text = dict(conn.execute(
                 "SELECT s.request_id, MAX(s.step) FROM agent_steps s JOIN agent_requests r ON r.id=s.request_id "
                 "WHERE r.conversation_id=? AND s.state='completed' GROUP BY s.request_id", (cid,)))
+            missing = _legacy_missing_answers(conn, rounds, historical_requests)
             task = editing.current_task(conversation, rounds, conversation['active_round_id'])
             for round_data in rounds:
                 own = historical_requests.get(round_data["requestId"], {})
@@ -1759,9 +1852,9 @@ class AgentRepository:
             if request is None and rounds:
                 current = next((r for r in rounds if r["id"] == conversation["active_round_id"]), rounds[-1])
                 request = self.request(current["requestId"])
-        return self._public_snapshot(conversation, rounds, request, historical_requests, completed_text, task)
+        return self._public_snapshot(conversation, rounds, request, historical_requests, completed_text, task, missing)
 
-    def _public_snapshot(self, conversation, rounds, request, historical_requests, completed_text, task):
+    def _public_snapshot(self, conversation, rounds, request, historical_requests, completed_text, task, missing):
         """Shared public projection for complete history and one observed round."""
         cid = conversation['id']
         context = task_state.current(conversation, rounds, conversation['active_round_id'])
@@ -1773,6 +1866,7 @@ class AgentRepository:
         for r in rounds:
             r['branchTaskRevision'] = branch_revision(task_drafts, r)
             r.pop('_taskInputState', None)
+            r.pop('_roundSources', None)
             r.pop('_taskUpdateReceipts', None)
             if r.get('taskContext'):
                 r['taskContext'] = {key: value for key, value in r['taskContext'].items() if not key.startswith('_')}
@@ -1796,8 +1890,18 @@ class AgentRepository:
                        for jid in r['outputTaskIds'] if (job := jobs.get(jid))):
                     outcome = 'unknown'
                 own_request = dict(own_request, upstream_outcome=outcome)
+                if r['requestId'] in missing:
+                    # View-only correction. Preserve the stored terminal, tool
+                    # receipts and draft, including already-confirmed recipes.
+                    error = {'code': 'missing_final_answer', 'message': MISSING_FINAL_ANSWER}
+                    own_request.update(state='failed', error=error)
+                    r.update(status='error', error=MISSING_FINAL_ANSWER, assistantContent='')
+                    if r.get('execution'):
+                        r['execution']['phase'] = 'failed'
                 if request and request['id'] == r['requestId']:
                     request = dict(request, upstream_outcome=outcome)
+                    if r['requestId'] in missing and request['state'] == 'completed':
+                        request.update(state='failed', error=own_request['error'])
             r['localRecovery'] = self._local_recovery_hint(r, own_request, jobs)
             r['resultSummary'] = timing.result_summary(r, own_request, jobs, r['requestId'] in completed_text)
             r['execution'] = r.get('execution')
@@ -1890,8 +1994,9 @@ class AgentRepository:
             completed_text = dict(conn.execute(
                 "SELECT request_id, MAX(step) FROM agent_steps WHERE request_id=? AND state='completed' GROUP BY request_id",
                 (request_id,)))
+            missing = _legacy_missing_answers(conn, [round_data], {request_id: request})
             task = editing.current_task(conversation, [round_data], request['round_id'])
-        return limited_view(self._public_snapshot(conversation, [round_data], request, {request_id: request}, completed_text, task))
+        return limited_view(self._public_snapshot(conversation, [round_data], request, {request_id: request}, completed_text, task, missing))
 
     def progress_structure(self, request_id):
         """Small structural marker, excluding text and current-round progress.

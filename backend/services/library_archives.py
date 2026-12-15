@@ -1383,14 +1383,14 @@ def _check_repair_target(conn, library, job_id, kind, raw, archived_owner):
     """A portable copy proves its own consistency, not ownership in this library."""
     from backend.services.agent_native_result_recovery import validate_native_receipt
     from backend.services.generation_jobs import GenerationJobRepository
-    from backend.services.generation_result_recovery import validate_receipt
+    from backend.services.generation_result_recovery import require_native_success_compatible, validate_receipt
 
     # A pre-INSERT Native backup can legitimately precede creation of the
     # job and mapping. The validated proof below binds the exact new slot.
     if (kind != "native" or archived_owner is not None) and _repair_owner(conn, job_id) != archived_owner:
         raise ValueError()
     if kind == "native":
-        proof = validate_native_receipt(library, job_id, connection=conn, _receipt_data=raw)
+        proof = validate_native_receipt(library, job_id, connection=conn, _receipt_data=raw, for_registration=True)
         owner = conn.execute(
             """SELECT r.stop_requested, r.state, a.deleted, c.deleted
                FROM agent_requests r JOIN agent_rounds a ON a.id=r.round_id
@@ -1400,26 +1400,16 @@ def _check_repair_target(conn, library, job_id, kind, raw, archived_owner):
         ).fetchone()
         if not owner or owner[0] or owner[1] == "stopped" or owner[2] or owner[3]:
             raise ValueError()
-        link = conn.execute(
-            """SELECT job_id,name FROM agent_tool_jobs
-               WHERE request_id=? AND step=? AND call_id=? AND item_id='single'""",
-            (proof["requestId"], proof["step"], proof["callId"]),
-        ).fetchone()
         if not conn.execute("SELECT 1 FROM generation_jobs WHERE id=?", (job_id,)).fetchone():
-            if link is not None:
-                raise ValueError()
             return proof  # Native may have stopped before the first job INSERT.
-        if not link or link[0] != job_id or link[1] != "image_generation":
-            raise ValueError()
 
     job = _archive_job(conn, job_id)
     if (job.status not in {"queued", "running", "failed", "succeeded", "accepted"}
             or job.metadata.get("_generation_accept_claim") or job.metadata.get("retried_by_generation_job_id")):
         raise ValueError()
     GenerationJobRepository._assert_result_owner_active(conn, job)
+    require_native_success_compatible(job.provider, job.id, job.metadata)
     agent = job.metadata.get("agent") or {}
-    if job.provider == "agent_native" and agent.get("nativeTerminalStatus") in {"failed", "incomplete"}:
-        raise ValueError()
     if kind == "local":
         proof = validate_receipt(library, job, _receipt_data=raw)
     else:
@@ -1467,9 +1457,11 @@ def _same_json(a, b):
 def repair_receipt(archive_path, library_path, job_id: str, kind: str, *, confirm=False) -> str:
     """Check or restore one damaged marker. Never import an image or mutate a job."""
     from backend.services import image_store
-    from backend.services.agent_native_result_recovery import NATIVE_RECEIPT_NAME, MAX_NATIVE_RECEIPT_BYTES
+    from backend.services.agent_native_result_recovery import (
+        NATIVE_RECEIPT_NAME, MAX_NATIVE_RECEIPT_BYTES, validate_native_registration,
+    )
     from backend.services.generation_result_recovery import (
-        RECEIPT_NAME, MAX_RECEIPT_BYTES, _read_regular, _receipt_json, job_directory,
+        RECEIPT_NAME, MAX_RECEIPT_BYTES, _read_regular, _receipt_json, job_directory, require_native_success_compatible,
     )
 
     if kind not in ("local", "native") or not _RECOVERY_JOB_ID.fullmatch(job_id):
@@ -1492,11 +1484,13 @@ def repair_receipt(archive_path, library_path, job_id: str, kind: str, *, confir
             try:
                 raw = _read_regular(job_directory(stage, job_id) / name, limit)
                 with closing(sqlite3.connect((stage / "db.sqlite").as_uri() + "?mode=ro", uri=True)) as stored:
+                    stored.row_factory = sqlite3.Row
                     archived_owner = _repair_owner(stored, job_id)
-                    if kind == "native" and archived_owner is None and stored.execute(
-                        "SELECT 1 FROM generation_jobs WHERE id=?", (job_id,)
-                    ).fetchone():
-                        raise ValueError()  # Existing job with a lost mapping, not a pre-INSERT receipt.
+                    if kind == "native":
+                        validate_native_registration(stored, _receipt_json(raw))
+                    else:
+                        source = _archive_job(stored, job_id)
+                        require_native_success_compatible(source.provider, job_id, source.metadata)
             except _RECEIPT_ERRORS:
                 raise _error(f"The backup has no usable {name} for {job_id}") from None
         database = library / "db.sqlite"

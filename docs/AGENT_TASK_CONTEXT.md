@@ -43,7 +43,7 @@ and missing bindings are rejected. If the source of a visual question is still
 unclear, the normal answer identifies/reads it or asks briefly before making a
 visual claim. It must not pretend that omitted pixels were observed.
 
-An exact ordinary round locator in retained text (for example, “第 3 轮”) also
+A clear request in retained text (for example, “参考第 3 轮的光线”) also
 recovers that source's necessary pixels. Selected sources retain their explicit
 visual and legacy dependency chains, even across tasks or when comparing two
 versions of the same task. Only resolved automatic image-role bookkeeping can
@@ -139,10 +139,18 @@ prefix of `sourceRoundIds`, `historyDependencies` or `promptVersions` in a
 later complete receipt in the same request. The outgoing `listPrefixes` marker
 identifies the source round, call and entry counts. The latest two task turns
 and current turn stay intact. Explicit history selections and reads, unresolved
-questions, errors and unverified receipts keep their original data. A numbered
-round such as `第三轮` or `第 3 轮` restores the same frozen branch evidence
-and keeps complete receipts. Ambiguous forms such as `第三四轮` do not select a
-round. An exact image mention such as `@第3轮图1` keeps its single-slot scope.
+questions, errors and unverified receipts keep their original data. A round
+number can preserve complete receipts for already selected turns. Only a
+clear reference such as `请查看第三轮` or `参考第 3 轮的光线` adds the addressed
+round and its required evidence. Quoted captions such as `“第一轮淘汰赛”`,
+negated references and ambiguous numbers do not add a round. An exact image
+mention such as `@第3轮图1` keeps its single-slot scope.
+
+The submitted turn records the original number and its branch-local round ID.
+Older turns can recover that binding from their own frozen request history.
+Removing an earlier turn leaves the original wording intact and continues to
+use the same source even if the displayed numbers shift. If the referenced
+round itself is gone, a request that needs it stops and asks for a new source.
 Stored receipts are unchanged. Reduced duplicate input bytes do not guarantee
 a fixed request size or a provider cache hit.
 

@@ -69,6 +69,12 @@ the current library. A missing or changed mapping blocks repair. A Native
 backup taken before the first job insert can still be used if the original
 request and any subsequently created job and mapping match the receipt.
 An independently authorized image retry retains its own stop boundary.
+For Native results, repair checks both the backup and the live library.
+An explicit failed or incomplete outcome on that execution blocks repair,
+including batch items and standalone retries. A failed source does not invalidate
+a separately authorized retry. A pre-insert receipt also requires agreement
+between the request's output IDs, job mappings and image count, with capacity
+for any missing job. Keep conflicting evidence for manual inspection.
 
 The command only replaces the marker. Run backup again and use
 [local result recovery](LOCAL_RESULT_RECOVERY.md) for the original task.

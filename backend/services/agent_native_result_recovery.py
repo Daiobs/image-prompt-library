@@ -26,7 +26,7 @@ from backend.services import agent_editing_task as editing
 from backend.services.credential_safety import contains_embedded_credential, sanitize_structured_credentials
 from backend.services.generation_result_recovery import (
     BLOCKED_MESSAGE, MAX_RESULT_BYTES, RecoveryConflict, _image_details,
-    _read_regular, _receipt_json, job_directory, write_receipt,
+    _read_regular, _receipt_json, job_directory, require_native_success_compatible, write_receipt,
 )
 from backend.services.image_store import _atomic_write_bytes
 
@@ -286,13 +286,15 @@ def _validate_request(conn,value):
     request = dict(row)
     for key in ('body','frozen','history','usage'):
         request[key] = json.loads(request[key])
-    round_row = conn.execute('SELECT data,deleted FROM agent_rounds WHERE id=? AND request_id=?',
-                             (value['roundId'],value['requestId'])).fetchone()
+    round_row = conn.execute('SELECT data,deleted FROM agent_rounds WHERE id=? AND request_id=? AND conversation_id=?',
+                             (value['roundId'],value['requestId'],value['conversationId'])).fetchone()
     if round_row is None:
         raise RecoveryConflict(BLOCKED_MESSAGE)
     request['round'] = json.loads(round_row['data'])
-    if (not request['body']['authorization']['allowImageGeneration']
+    if (request['round'].get('id') != value['roundId'] or request['round'].get('requestId') != value['requestId']
+            or request['body']['authorization']['allowImageGeneration'] is not True
             or request['frozen']['apiConfigMode'] == 'hybrid'
+            or type(request['usage']['responseStepsStarted']) is not int
             or value['step'] > request['usage']['responseStepsStarted']):
         raise RecoveryConflict(BLOCKED_MESSAGE)
     revised = value['response'].get('revised_prompt')
@@ -302,8 +304,15 @@ def _validate_request(conn,value):
     if (not isinstance(snapshot,dict) or type(snapshot.get('version')) is not int
             or snapshot['version'] != 1 or type(snapshot.get('complete')) is not bool
             or not isinstance(snapshot.get('references'),list) or type(snapshot.get('count')) is not int
-            or snapshot.get('count') != len(snapshot['references'])
-            or snapshot['complete'] and snapshot['count'] > 4):
+            or snapshot.get('count') != len(snapshot['references'])):
+        raise RecoveryConflict(BLOCKED_MESSAGE)
+    keys = {'version', 'complete', 'count', 'references'}
+    if snapshot['complete']:
+        if set(snapshot) != keys or snapshot['count'] > 4:
+            raise RecoveryConflict(BLOCKED_MESSAGE)
+    elif (set(snapshot) != keys | {'reason'} or not (
+            snapshot['count'] == 0 and snapshot['reason'] == 'context_unavailable'
+            or snapshot['count'] > 4 and snapshot['reason'] == 'input_limit_exceeded')):
         raise RecoveryConflict(BLOCKED_MESSAGE)
     allowed = {}
     for entry in [*request['history'],request['round']]:
@@ -311,29 +320,67 @@ def _validate_request(conn,value):
             allowed[f'round-{entry["index"]}-reference-{index+1}'] = asset
         for index,asset in enumerate(entry.get('frozenOutputImages',[])):
             allowed[f'round-{entry["index"]}-image-{index+1}'] = asset
+    seen = set()
     for entry in snapshot['references']:
         if (not isinstance(entry,dict) or set(entry) != {'ref','assetId','path','sha256'}
                 or not all(isinstance(entry[key],str) for key in entry)
-                or allowed.get(entry['ref']) != entry['assetId']):
+                or allowed.get(entry['ref']) != entry['assetId'] or entry['assetId'] in seen):
             raise RecoveryConflict(BLOCKED_MESSAGE)
+        seen.add(entry['assetId'])
         asset = conn.execute('SELECT path,sha256 FROM agent_assets WHERE id=?',(entry['assetId'],)).fetchone()
         if asset is None or asset['path'] != entry['path'] or asset['sha256'] != entry['sha256']:
             raise RecoveryConflict(BLOCKED_MESSAGE)
     return request,round_row
 
 
-def validate_native_receipt(library,job_id,*,connection=None,_receipt_data=None):
-    """Read-only archive validation; user-operation conflicts stay recoverable."""
+def _registration_target(conn, value, request):
+    """All three effects of a Native INSERT must agree before counting another output."""
+    job_id = value['jobId']
+    used = request['usage'].get('imageJobsCreated')
+    limit = request['body']['authorization'].get('maxImageJobs')
+    ids = request['round'].get('outputTaskIds')
+    if (type(used) is not int or type(limit) is not int or not 0 <= used <= limit
+            or not isinstance(ids, list) or len(ids) != used or not all(isinstance(i, str) for i in ids)
+            or len(set(ids)) != used):
+        raise RecoveryConflict(BLOCKED_MESSAGE)
+    links = conn.execute('''SELECT t.job_id,t.step,t.call_id,t.item_id,t.name,j.id AS existing
+                            FROM agent_tool_jobs t LEFT JOIN generation_jobs j ON j.id=t.job_id
+                            WHERE t.request_id=? LIMIT ?''', (value['requestId'], used + 1)).fetchall()
+    if len(links) != used or {link['existing'] for link in links} != set(ids):
+        raise RecoveryConflict(BLOCKED_MESSAGE)
+    slot = next((link for link in links if link['step'] == value['step']
+                 and link['call_id'] == value['callId'] and link['item_id'] == 'single'), None)
+    row = conn.execute('SELECT * FROM generation_jobs WHERE id=?', (job_id,)).fetchone()
+    if row is None:
+        if (slot is not None or job_id in ids or used >= limit
+                or conn.execute('SELECT 1 FROM agent_tool_jobs WHERE job_id=?', (job_id,)).fetchone()):
+            raise RecoveryConflict(BLOCKED_MESSAGE)
+    elif (slot is None or slot['job_id'] != job_id or slot['name'] != 'image_generation'
+          or row['provider'] != 'agent_native'):
+        raise RecoveryConflict(BLOCKED_MESSAGE)
+    else:
+        require_native_success_compatible(row['provider'], job_id, json.loads(row['metadata']))
+    return row
+
+
+def validate_native_registration(conn, value):
+    request, _ = _validate_request(conn, value)
+    _registration_target(conn, value, request)
+
+
+def validate_native_receipt(library,job_id,*,connection=None,_receipt_data=None,for_registration=False):
+    """Archival preserves conflicts. Repair and recovery also require a consistent job slot."""
     value,_ = _read_native_file(library,job_id,receipt_data=_receipt_data)
+    validate = validate_native_registration if for_registration else _validate_request
     if connection is not None:
-        _validate_request(connection,value)
+        validate(connection,value)
     else:
         database = (Path(library)/'db.sqlite').resolve()
         with closing(sqlite3.connect(database.as_uri()+'?mode=ro',uri=True,timeout=15)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute('PRAGMA query_only=ON')
             conn.execute('BEGIN')
-            _validate_request(conn,value)
+            validate(conn,value)
     return value
 
 
@@ -352,7 +399,8 @@ def native_receipts_for_request(jobs,request_id,*,limit=100,cursor=None):
             # A malformed file cannot establish ownership of any request.
             continue
         try:
-            value = validate_native_receipt(jobs.library_path,path.parent.name,_receipt_data=receipt_data)
+            value = validate_native_receipt(jobs.library_path,path.parent.name,_receipt_data=receipt_data,
+                                            for_registration=True)
             if value['requestId'] == request_id:
                 result['job_ids'].append(path.parent.name)
         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
@@ -388,17 +436,13 @@ def ensure_native_job(jobs,job_id):
             if (request['stop_requested'] or request['state'] == 'stopped' or round_row['deleted']
                     or conversation is None or conversation['deleted']):
                 raise RecoveryConflict(BLOCKED_MESSAGE)
-            link = conn.execute("SELECT job_id FROM agent_tool_jobs WHERE request_id=? AND step=? AND call_id=? AND item_id='single'",
-                                (value['requestId'],value['step'],value['callId'])).fetchone()
-            if link is not None and link[0] != job_id:
-                raise RecoveryConflict(BLOCKED_MESSAGE)
-            row = conn.execute('SELECT * FROM generation_jobs WHERE id=?',(job_id,)).fetchone()
+            row = _registration_target(conn, value, request)
             if row is not None:
                 job = jobs._record_from_row(row)
+                jobs._assert_result_owner_active(conn, job)
                 agent = job.metadata.get('agent',{})
                 if (job.provider != 'agent_native' or agent.get('requestId') != value['requestId']
                         or agent.get('toolCallId') != value['callId'] or agent.get('roundId') != value['roundId']
-                        or agent.get('nativeTerminalStatus') == 'failed'
                         or job.edited_prompt_text is not None
                         or job.metadata.get('retried_by_generation_job_id')
                         or job.metadata.get('_generation_accept_claim')
@@ -425,16 +469,11 @@ def ensure_native_job(jobs,job_id):
                     'nativeReferenceSnapshot':value['nativeReferenceSnapshot'],
                     'nativeOutputIndex':value['outputIndex']},'response':value['response'],
                     'provider':'agent_native','requested':_requested(request)}
-                if request['usage']['imageJobsCreated'] >= request['body']['authorization']['maxImageJobs']:
-                    raise RecoveryConflict(BLOCKED_MESSAGE)
                 conn.execute('''INSERT INTO generation_jobs(id,mode,provider,model,status,prompt_text,
                     reference_image_ids,parameters,metadata,created_at,updated_at,started_at)
                     VALUES(?,?,'agent_native',?,'running',?,'[]',?,?,?,?,?)''',
                     (job_id,'image_edit' if value['nativeReferenceSnapshot']['count'] else 'text_to_image',
                      request['frozen']['imageModel'] or None,value['prompt'],_encoded(parameters),_encoded(metadata),timestamp,timestamp,timestamp))
-            if link is None:
-                if row is not None:
-                    raise RecoveryConflict(BLOCKED_MESSAGE)
                 conn.execute("INSERT INTO agent_tool_jobs VALUES(?,?,?,'single','image_generation',?)",
                              (value['requestId'],value['step'],value['callId'],job_id))
                 usage = dict(request['usage'], imageJobsCreated=request['usage']['imageJobsCreated']+1)
@@ -442,8 +481,7 @@ def ensure_native_job(jobs,job_id):
                 conn.execute('UPDATE agent_requests SET usage=?,updated_at=MAX(updated_at+1,?) WHERE id=?',
                              (_encoded(usage),milliseconds,value['requestId']))
                 round_data = request['round']
-                if job_id not in round_data['outputTaskIds']:
-                    round_data['outputTaskIds'].append(job_id)
+                round_data['outputTaskIds'].append(job_id)
                 # A later scan page may discover an earlier provider output.
                 # Sort only proven Native slots; other jobs retain their slots.
                 native_slots = []

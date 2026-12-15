@@ -85,9 +85,16 @@ An empty final step after a tool call, whitespace or citations alone cannot
 complete an answer. Drafts from a turn missing its final answer stay in its
 history and cannot be selected as a model prompt for generation. Previously
 confirmed recipes retain their original receipts.
+Empty annotations on an SSE terminal packet do not turn commentary into an
+answer. When anonymous messages change order, a known draft remains in the
+receipt without becoming a copyable or executable Prompt. For older completed
+turns with a definitive final step but no error code, this check is read-only.
+The stored conversation, selected recipes and successful images are preserved.
 
 Agent settings refresh the available API connections while retaining unsaved
-edits and their original revision. A Native image retry rechecks Responses
+edits and their original revision. A refresh deferred during a successful save
+adopts the latest saved configuration only if no new edits have been made.
+A Native image retry rechecks Responses
 support before creating a job and before dispatch. Existing retry receipts
 remain readable even if the connection now uses a different protocol.
 

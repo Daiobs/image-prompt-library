@@ -33,6 +33,17 @@ class RecoveryConflict(ValueError):
     pass
 
 
+def require_native_success_compatible(provider, job_id, metadata):
+    """A local final receipt cannot supersede this execution's explicit failure."""
+    if provider not in {'agent_native', 'agent_native_batch'}:
+        return
+    # An independent retry has its own outcome. Its source may have failed.
+    key = 'agentRetry' if job_id.startswith('gen_retry_') else 'agent'
+    owner = metadata.get(key) if isinstance(metadata, dict) else None
+    if not isinstance(owner, dict) or owner.get('nativeTerminalStatus') not in (None, 'completed'):
+        raise RecoveryConflict(BLOCKED_MESSAGE)
+
+
 def _receipt_json(raw):
     # Backup preserves original bytes. Reject shadowed keys even when the
     # last value alone would pass identity and credential validation.
@@ -226,6 +237,7 @@ def describe_evidence(library, job):
         return None
     blocked = {'state':'blocked','message':BLOCKED_MESSAGE,'can_recover':False}
     try:
+        require_native_success_compatible(job.provider, job.id, job.metadata)
         directory = job_directory(library,job.id)
         value = _receipt_json(_read_regular(directory/RECEIPT_NAME,MAX_RECEIPT_BYTES))
         if (not isinstance(value,dict) or set(value) != {'schema','job_id','provider','identity_sha256','terminal','result'}

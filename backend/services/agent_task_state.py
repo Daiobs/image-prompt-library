@@ -372,7 +372,7 @@ def apply(context, operations, *, actor, branch_id, select_asset, validate_sourc
             if not found:
                 invalid('Prompt 版本不存在。')
             if found.get('confirmedBy') != 'user' and found['source'].get('kind') == 'model':
-                validate_source({'kind': 'model', 'roundId': found['source']['roundId']}, None)
+                validate_source({'kind': 'model', 'roundId': found['source']['roundId']}, None, candidate=found['text'])
             value['workingPromptVersionId'] = found['id']
             if op == 'restore_working_prompt':
                 value['workingPromptSource'] = {**provenance, 'restoredFrom': found['id']}

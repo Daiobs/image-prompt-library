@@ -48,17 +48,71 @@ def _chinese_ordinal(text):
     return value
 
 
-def numeric_sources(prompt):
+def _number_text(prompt):
     # A whole-round locator is broader than an exact image locator. Do not turn
     # @第N轮图M into a request for every picture of that round.
     visible = re.sub(r'\u2065[^\u2064]*', '', prompt).replace('\u2063', '').replace('\u2064', '')
-    text = _ROUND_MENTION.sub(' ', _REF_TAG.sub(' ', visible))
-    numbers = set()
-    for decimal, ordinal in _ROUND_NUMBER.findall(text):
-        number = int(decimal) if decimal else _chinese_ordinal(ordinal)
-        if number is not None:
-            numbers.add(number)
-    return numbers
+    return _ROUND_MENTION.sub(' ', _REF_TAG.sub(' ', visible))
+
+
+def _number(match):
+    if match[1]:
+        # A number outside SQLite's integer range cannot address this branch.
+        return int(match[1]) if len(match[1]) <= 18 else 0
+    return _chinese_ordinal(match[2])
+
+
+def numeric_sources(prompt):
+    """A hint to preserve receipts. An ordinal alone never grants a read."""
+    return {n for match in _ROUND_NUMBER.finditer(_number_text(prompt)) if (n := _number(match)) is not None}
+
+
+_QUOTED = re.compile(r"""“[^”]*(?:”|$)|‘[^’]*(?:’|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|《[^》]*(?:》|$)|"[^"]*(?:"|$)|(?<!\w)'[^']*(?:'|$)|`[^`]*(?:`|$)""")
+_READ = re.compile(r'(?:查看|看看|回看|参考|参照|借鉴|沿用|对照|对比|比较|调取|回到|'
+                   r'\b(?:use|keep|compare|check|refer to|lighting from))\s*$', re.I)
+_NON_READ = re.compile(r'不|别|勿|禁止|避免|无需|无须|'
+                       r'写(?!实)|印上|标题|文案|字样|标语|字幕|台词|'
+                       r"\b(?:not|never|don.t|caption|write|title)\b", re.I)
+_AFTER_ADDRESS = re.compile(r'\s*(?:$|[、和与及]|图\s*\d+|(?:的)?(?:图|照片|画面|光线|灯光|色调|风格|构图|'
+                            r'结果|提示词|要求|回答|内容|对话|文字|图片|素材|角色|背景|主体)|(?:as|for|while|and)\b)', re.I)
+
+
+def addressed_rounds(prompt):
+    """Recognize explicit requests only. Preserve the original wording on the wire."""
+    visible = _QUOTED.sub(' ', _number_text(prompt))
+    addresses = set()
+    for clause in re.split(r'[，,。.!！?？；;\n]', visible):
+        cursor, previous_read = 0, False
+        blocked = _NON_READ.search(clause)
+        for match in _ROUND_NUMBER.finditer(clause):
+            if blocked and blocked.start() < match.start():
+                break
+            joined = previous_read and clause[cursor:match.start()].strip() in {'、', '和', '与', '及', 'and'}
+            read = joined or _READ.search(clause, cursor, match.start())
+            cursor = match.end()
+            number = _number(match) if read and _AFTER_ADDRESS.match(clause, cursor) else None
+            previous_read = number is not None
+            if previous_read:
+                addresses.add(number)
+    return addresses
+
+
+def freeze_addresses(numbers, branch):
+    """Store only the requested number → branch identity, including invalid references."""
+    return {str(n): branch[n - 1]['id'] if 1 <= n <= len(branch) else None for n in numbers}
+
+
+def _addressed_sources(row, rounds):
+    from backend.services.agent_repository import AgentError
+    frozen = row.get('_roundSources')
+    if frozen is None:
+        sources = [rounds.get(n) for n in addressed_rounds(row['prompt'])]
+    else:
+        by_id = {part['id']: part for part in rounds.values()}
+        sources = [by_id.get(source) for source in frozen.values()]
+    if any(not source or source['index'] > row['index'] for source in sources):
+        raise AgentError('reference_missing', '指定轮次的历史来源已删除或不在当前授权分支中，请重新选择有效来源。', 400)
+    return sources
 
 
 def exact_text_locators(row, refs, rounds):
@@ -73,13 +127,7 @@ def exact_text_locators(row, refs, rounds):
         named.add(f'round-{row["index"]}-reference-{slot}')
     if any(not refs.get(ref) for ref in named):
         raise AgentError('reference_missing', '必要文字历史来源的图片引用缺失或不属于当前分支，请选择有效来源。', 400)
-    sources = []
-    for number in numeric_sources(row['prompt']):
-        ancestor = rounds.get(number)
-        if not ancestor or number > row['index']:
-            raise AgentError('reference_missing', '必要文字历史来源指向的图片轮次不可用，请选择有效历史来源。', 400)
-        sources.append(ancestor)
-    return {refs[ref] for ref in named}, named, sources
+    return {refs[ref] for ref in named}, named, _addressed_sources(row, rounds)
 
 
 def pending_candidate_assets(row, refs):
@@ -203,10 +251,7 @@ def choose_context(request, refs):
     # Keep every image of that exact authorized round if no slot is specified.
     rounds = {r['index']: r for r in [*history, current]}
     numbers = numeric_sources(current['prompt'])
-    if numbers - rounds.keys():
-        from backend.services.agent_repository import AgentError
-        raise AgentError('reference_missing', '指定轮次不在当前授权分支中，请选择有效历史来源。', 400)
-    numeric_rows = [r for r in history if r['index'] in numbers]
+    numeric_rows = [source for source in _addressed_sources(current, rounds) if source is not current]
     chosen_ids = {r['id'] for r in rows} | {r['id'] for r in numeric_rows}
     assets = set(current.get('inputImageIds', []))
     assets.update(pending_candidate_assets(current, refs))
