@@ -1957,9 +1957,15 @@ class GenerationJobRepository:
         historical source stop does not cancel a later user-created retry, but
         deleting its source round/conversation still invalidates ownership.
         """
-        mapping = conn.execute('SELECT request_id FROM agent_tool_jobs WHERE job_id=?',(job.id,)).fetchone()
-        is_retry = mapping is None and bool(re.fullmatch(r'gen_retry_[a-f0-9]{64}',job.id))
+        mapping = conn.execute('SELECT request_id,step,call_id,item_id FROM agent_tool_jobs WHERE job_id=?',
+                               (job.id,)).fetchone()
+        is_retry = bool(re.fullmatch(r'gen_retry_[a-f0-9]{64}',job.id))
         if mapping is None and not is_retry:
+            # Only Agent allocates UUID, Native and recipe child IDs. Losing a
+            # mapping cannot turn one into an independently owned Gallery job.
+            if (re.fullmatch(r'gen_(?:[a-f0-9]{32}|(?:native|recipe)_[a-f0-9]{64})', job.id)
+                    or job.provider in {'agent_native', 'agent_native_batch'}):
+                raise GenerationJobConflict('Missing Agent result mapping')
             # Metadata alone does not establish Agent ownership. Ordinary
             # imports/uploads may retain literal, untrusted provenance fields.
             return
@@ -1968,17 +1974,23 @@ class GenerationJobRepository:
             raise GenerationJobConflict('Agent result ownership is missing or changed')
         request_id = link.get('sourceRequestId') if is_retry else link.get('requestId')
         if is_retry:
+            if mapping is not None:
+                raise GenerationJobConflict('Unexpected Agent retry mapping')
             retry_id = link.get('retryId')
             mapping = conn.execute('SELECT request_id FROM agent_tool_jobs WHERE job_id=?',(link.get('rootSourceJobId'),)).fetchone()
             if (not isinstance(retry_id,str) or job.id != 'gen_retry_'+hashlib.sha256(retry_id.encode()).hexdigest()
                     or mapping is None):
                 raise GenerationJobConflict('Agent retry ownership is missing or changed')
+        elif (type(link.get('step')) is not int or link['step'] != mapping['step']
+              or link.get('toolCallId') != mapping['call_id'] or link.get('batchItemId') != mapping['item_id']):
+            raise GenerationJobConflict('Agent result mapping changed')
         if not request_id or request_id != mapping['request_id']:
             raise GenerationJobConflict('Agent result ownership is missing or changed')
         owner = conn.execute('''SELECT r.stop_requested,r.state,r.round_id,r.conversation_id,
             a.deleted AS round_deleted,c.deleted AS conversation_deleted
             FROM agent_requests r JOIN agent_rounds a ON a.id=r.round_id
-            JOIN agent_conversations c ON c.id=r.conversation_id WHERE r.id=?''',(request_id,)).fetchone()
+            JOIN agent_conversations c ON c.id=r.conversation_id
+            WHERE r.id=? AND a.request_id=r.id AND a.conversation_id=r.conversation_id''',(request_id,)).fetchone()
         if (owner is None or owner['round_deleted'] or owner['conversation_deleted']
                 or owner['round_id'] != link.get('roundId')
                 or owner['conversation_id'] != link.get('conversationId')

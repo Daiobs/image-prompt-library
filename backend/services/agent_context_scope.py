@@ -22,11 +22,43 @@ class ContextScope:
     text_supplement_ids: frozenset = frozenset()
 
 
+_DIGITS = '零一二三四五六七八九'
+_PLACE = {'千': 1000, '百': 100, '十': 10, '': 1}
+# Preserve the existing bare "第3轮图1" fallback. Only @-mentions are
+# exact slots; do not infer whole rounds from unsupported Chinese slots.
+_ROUND_NUMBER = re.compile(rf'第\s*(?:(\d+)\s*轮|([{_DIGITS}十百千]+)\s*轮(?!\s*图\s*[\d{_DIGITS}十百千]))')
+
+
+def _chinese_ordinal(text):
+    """Accept standard place values only. 三四 and 一百二 are ambiguous."""
+    if text.startswith('十'):
+        text = '一' + text
+    value, previous = 0, None
+    for part in re.finditer(r'(零?)([一二三四五六七八九])([千百十]?)|.', text):
+        gap, digit, unit = part.groups()
+        if not digit:
+            return None
+        place = _PLACE[unit]
+        if previous and previous <= place:
+            return None
+        if bool(gap) != bool(previous and previous > 10 * place):
+            return None
+        value += _DIGITS.index(digit) * place
+        previous = place
+    return value
+
+
 def numeric_sources(prompt):
     # A whole-round locator is broader than an exact image locator. Do not turn
     # @第N轮图M into a request for every picture of that round.
-    text = _ROUND_MENTION.sub(' ', _REF_TAG.sub(' ', prompt))
-    return {int(n) for n in re.findall(r'第\s*(\d+)\s*轮', text)}
+    visible = re.sub(r'\u2065[^\u2064]*', '', prompt).replace('\u2063', '').replace('\u2064', '')
+    text = _ROUND_MENTION.sub(' ', _REF_TAG.sub(' ', visible))
+    numbers = set()
+    for decimal, ordinal in _ROUND_NUMBER.findall(text):
+        number = int(decimal) if decimal else _chinese_ordinal(ordinal)
+        if number is not None:
+            numbers.add(number)
+    return numbers
 
 
 def exact_text_locators(row, refs, rounds):

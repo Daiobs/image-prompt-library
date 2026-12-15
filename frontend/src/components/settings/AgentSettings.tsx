@@ -18,9 +18,13 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
   const en = uiLanguage === 'en';
   const [saved, setSaved] = useState<AgentConfigResponse>();
   const [form, setForm] = useState<AgentConfig>();
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<'read' | 'save' | null>(null);
+  const busy = Boolean(operation);
   const [message, setMessage] = useState('');
-  const inFlight = useRef(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const inFlight = useRef<'read' | 'save' | null>(null);
+  const refreshAfterSave = useRef(false);
+  const saveNotice = useRef<Event | null>(null);
   const epoch = useRef(0);
   const controller = useRef<AbortController | undefined>(undefined);
   const dirty = Boolean(saved && form && JSON.stringify(saved.config) !== JSON.stringify(form));
@@ -32,38 +36,58 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
   const textProfile = selectedText && !agentTextProfileIssue(selectedText) ? selectedText : undefined;
   const savedText = selectedTextProfile(saved?.config);
   const textReady = saved?.ready && savedText && !agentTextProfileIssue(savedText);
-  const invalidTextProfile = form?.apiConfigMode !== 'off' && Boolean(selectedText && !textProfile);
-  const load = async () => {
-    if (inFlight.current || dirty) return;
-    inFlight.current = true;
+  const invalidTextProfile = form?.apiConfigMode !== 'off' && Boolean(form?.textProfileId && !textProfile);
+  const load = async (keepForm = dirty) => {
+    if (inFlight.current === 'save') { refreshAfterSave.current = true; return; }
+    inFlight.current = 'read';
     const request = ++epoch.current;
+    controller.current?.abort();
     controller.current = new AbortController();
-    setBusy(true); setMessage('');
+    setOperation('read');
+    if (!keepForm) setMessage('');
     try {
       const value = await getAgentConfig(controller.current.signal);
-      if (request === epoch.current) { setSaved(value); setForm({ ...value.config }); }
+      if (request !== epoch.current) return;
+      setRefreshFailed(false);
+      // A profile edit can leave the Agent revision unchanged. A concurrent
+      // Agent edit must never silently rebase a pending save onto its revision.
+      setSaved(previous => keepForm && previous && previous.revision !== value.revision
+        ? { ...previous, profiles: value.profiles } : value);
+      if (!keepForm) setForm({ ...value.config });
     } catch {
-      if (request === epoch.current) setMessage(en ? 'Could not load Agent settings. Check the local service and reload.' : '无法读取 Agent 配置，请检查本地服务后重新读取。');
+      if (request === epoch.current) setRefreshFailed(true);
     } finally {
-      if (request === epoch.current) { inFlight.current = false; setBusy(false); }
+      if (request === epoch.current) { inFlight.current = null; setOperation(null); }
     }
   };
   useEffect(() => { if (active) void load(); }, [active]);
-  useEffect(() => () => { epoch.current += 1; controller.current?.abort(); inFlight.current = false; }, []);
+  useEffect(() => {
+    if (!active) return;
+    const refresh = (event: Event) => { if (event !== saveNotice.current) void load(); };
+    window.addEventListener('ipl:agent-config-changed', refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      window.removeEventListener('ipl:agent-config-changed', refresh);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [active, dirty]);
+  useEffect(() => () => { epoch.current += 1; controller.current?.abort(); inFlight.current = null; }, []);
   const change = <K extends keyof AgentConfig>(key: K, value: AgentConfig[K]) => {
     setForm(current => current ? { ...current, [key]: value } : current); setMessage('');
   };
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    if (inFlight.current || !form || !saved || invalidEffort || invalidTextProfile) return;
-    inFlight.current = true;
+    if (inFlight.current || !form || !saved || refreshFailed || invalidEffort || invalidTextProfile) return;
+    inFlight.current = 'save';
     const request = ++epoch.current;
-    setBusy(true); setMessage('');
+    setOperation('save'); setMessage('');
     try {
       // A started save can commit after the settings dialog closes. Keep its
       // receipt alive so mounted workspaces can reload the saved revision.
       const value = await saveAgentConfig(saved.revision, form);
-      window.dispatchEvent(new Event('ipl:agent-config-changed'));
+      saveNotice.current = new Event('ipl:agent-config-changed');
+      window.dispatchEvent(saveNotice.current);
+      saveNotice.current = null;
       if (request !== epoch.current) return;
       setSaved(value); setForm({ ...value.config });
       setMessage(en ? 'Settings saved locally. No model request was sent.' : '已保存本地配置，没有发送模型请求。');
@@ -72,7 +96,13 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
         ? en ? 'Settings changed in another window. Discard these edits and reload before saving.' : '配置已在其他窗口更新。请放弃本次修改并重新读取后再保存。'
         : en ? 'Could not confirm the save. Keep your edits and check the local service.' : '暂时无法确认保存结果，请保留当前修改并检查本地服务。');
     } finally {
-      if (request === epoch.current) { inFlight.current = false; setBusy(false); }
+      if (request === epoch.current) {
+        inFlight.current = null;
+        if (refreshAfterSave.current) {
+          refreshAfterSave.current = false;
+          void load(true);
+        } else setOperation(null);
+      }
     }
   };
   const profileField = (key: 'textProfileId' | 'imageProfileId', label: string) => <label className="settings-field">
@@ -145,11 +175,12 @@ export default function AgentSettings({ uiLanguage, active, workspaceProfileId }
       <label className="settings-field settings-field-row"><span>{en ? 'Partial image previews' : '生成中预览图数量'}</span><select value={form.partialImages} onChange={event => change('partialImages', Number(event.target.value) as AgentConfig['partialImages'])}>{[0, 1, 2, 3].map(value => <option key={value} value={value}>{value}</option>)}</select></label>
       <div className="settings-preference"><label className="settings-switch-row"><span>{en ? 'Web search' : '网络搜索'}</span><input type="checkbox" role="switch" disabled={!saved.capabilities.webSearch} checked={form.webSearch} onChange={event => change('webSearch', event.target.checked)} /></label><p className="settings-help">{en ? 'Allow web search when you explicitly authorize a conversation request. Provider charges may apply.' : '在你明确授权的对话请求中允许网络搜索，可能消耗接口额度。'}</p></div>
       <div className="settings-preference"><label className="settings-switch-row"><span>{en ? 'Math formatting instructions' : '公式格式提示'}</span><input type="checkbox" role="switch" checked={form.mathFormattingPrompt} onChange={event => change('mathFormattingPrompt', event.target.checked)} /></label><p className="settings-help">{en ? 'Ask the text model to format mathematical expressions consistently.' : '提示文本模型使用统一的数学公式格式。'}</p></div>
-      <div className="agent-settings-actions"><button type="submit" className="primary" disabled={invalidEffort || invalidTextProfile}>{busy ? en ? 'Saving…' : '保存中…' : en ? 'Save Agent settings' : '保存 Agent 配置'}</button>
+      <div className="agent-settings-actions"><button type="submit" className="primary" disabled={busy || refreshFailed || invalidEffort || invalidTextProfile}>{operation === 'save' ? en ? 'Saving…' : '保存中…' : en ? 'Save Agent settings' : '保存 Agent 配置'}</button>
         {dirty && <button type="button" className="secondary" onClick={() => { setForm({ ...saved.config }); setMessage(''); }}>{en ? 'Discard changes' : '放弃修改'}</button>}
       </div>
     </fieldset></form>}
     {message && <p className="provider-message" role="status">{message}</p>}
-    <div className="agent-settings-actions"><button type="button" className="secondary" disabled={busy || dirty} onClick={() => void load()}>{busy && !saved ? en ? 'Loading…' : '读取中…' : en ? 'Reload settings' : '重新读取配置'}</button></div>
+    {refreshFailed && <p className="provider-message" role="alert">{en ? 'Could not load Agent settings. Check the local service and reload.' : '无法读取 Agent 配置，请检查本地服务后重新读取。'}</p>}
+    <div className="agent-settings-actions"><button type="button" className="secondary" disabled={busy} onClick={() => void load()}>{operation === 'read' ? en ? 'Loading…' : '读取中…' : dirty ? en ? 'Refresh connections' : '刷新连接' : en ? 'Reload settings' : '重新读取配置'}</button></div>
   </section>;
 }

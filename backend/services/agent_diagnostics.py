@@ -60,7 +60,7 @@ _MESSAGES = {
     'request_too_large': '请求内容超过接口或网关允许的大小，请减少本次发送内容后再提交。',
     'unknown': '本次图片请求未完成，原因未明确，请查看诊断信息。',
 }
-MISSING_FINAL_ANSWER = '模型只返回了过程说明，未收到最终回答。'
+MISSING_FINAL_ANSWER = '模型已结束本轮响应，但未收到最终回答。'
 UNVERIFIED_QUEUE_TARGET = '无法核实旧任务的原连接。请载入草稿，核对连接后重新提交。'
 _CONFIGURATION_REASONS = {
     'queued_target_unverified': UNVERIFIED_QUEUE_TARGET,

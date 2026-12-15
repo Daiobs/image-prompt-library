@@ -431,6 +431,8 @@ def _iter_payload_files(library: Path) -> list[tuple[str, Path, int, str]]:
             raise _error(f"Could not enumerate library storage root: {root}") from exc
         for child in children:
             _safe_component(child.name)
+            if child.name.casefold().startswith((".receipt-original-", ".receipt-check-")):
+                raise _error("Private repair evidence inside the library. Preserve it outside the library before backup.")
             relative = f"{rel_root}/{child.name}"
             if _is_reparse_or_link(child):
                 raise _error(f"Library payload contains a symlink/reparse point: {child}")
@@ -1352,24 +1354,54 @@ def verify_backup(archive_path: Path | str, library_path: Path | str | None = No
     return manifest
 
 
-def _check_repair_target(conn, library, job_id, kind, raw):
+def _repair_owner(conn, job_id):
+    """Capture stable ownership, not mutable execution state, before dropping the backup copy."""
+    retry = ()
+    if re.fullmatch(r"gen_retry_[a-f0-9]{64}", job_id):
+        link = _archive_job(conn, job_id).metadata["agentRetry"]
+        retry = tuple(link[key] for key in ("retryId", "sourceJobId", "rootSourceJobId",
+                                            "sourceRequestId", "payloadFingerprint"))
+        if not all(isinstance(value, str) and value for value in retry):
+            raise ValueError()
+        job_id = link["rootSourceJobId"]
+    mapping = conn.execute(
+        """SELECT t.request_id,t.step,t.call_id,t.item_id,t.name,t.job_id,
+                  r.round_id,r.conversation_id,r.fingerprint
+           FROM agent_tool_jobs t LEFT JOIN agent_requests r ON r.id=t.request_id
+           WHERE t.job_id=?""", (job_id,),
+    ).fetchone()
+    if mapping is None:
+        if retry:
+            raise ValueError()
+        return None
+    if None in tuple(mapping):
+        raise ValueError()
+    return tuple(mapping), retry
+
+
+def _check_repair_target(conn, library, job_id, kind, raw, archived_owner):
     """A portable copy proves its own consistency, not ownership in this library."""
     from backend.services.agent_native_result_recovery import validate_native_receipt
     from backend.services.generation_jobs import GenerationJobRepository
     from backend.services.generation_result_recovery import validate_receipt
 
+    # A pre-INSERT Native backup can legitimately precede creation of the
+    # job and mapping. The validated proof below binds the exact new slot.
+    if (kind != "native" or archived_owner is not None) and _repair_owner(conn, job_id) != archived_owner:
+        raise ValueError()
     if kind == "native":
         proof = validate_native_receipt(library, job_id, connection=conn, _receipt_data=raw)
         owner = conn.execute(
             """SELECT r.stop_requested, r.state, a.deleted, c.deleted
                FROM agent_requests r JOIN agent_rounds a ON a.id=r.round_id
-               JOIN agent_conversations c ON c.id=r.conversation_id WHERE r.id=?""",
+               JOIN agent_conversations c ON c.id=r.conversation_id
+               WHERE r.id=? AND a.request_id=r.id AND a.conversation_id=r.conversation_id""",
             (proof["requestId"],),
         ).fetchone()
         if not owner or owner[0] or owner[1] == "stopped" or owner[2] or owner[3]:
             raise ValueError()
         link = conn.execute(
-            """SELECT job_id FROM agent_tool_jobs
+            """SELECT job_id,name FROM agent_tool_jobs
                WHERE request_id=? AND step=? AND call_id=? AND item_id='single'""",
             (proof["requestId"], proof["step"], proof["callId"]),
         ).fetchone()
@@ -1377,7 +1409,7 @@ def _check_repair_target(conn, library, job_id, kind, raw):
             if link is not None:
                 raise ValueError()
             return proof  # Native may have stopped before the first job INSERT.
-        if not link or link[0] != job_id:
+        if not link or link[0] != job_id or link[1] != "image_generation":
             raise ValueError()
 
     job = _archive_job(conn, job_id)
@@ -1402,6 +1434,36 @@ def _check_repair_target(conn, library, job_id, kind, raw):
     return proof
 
 
+def _repair_root(library_path):
+    # Path.absolute() retains '..'. Validate the input before resolving it,
+    # then derive every sibling (including the lock) from the real root.
+    supplied = _resolve_library_arg(library_path, create_default=False)
+    _assert_active_library(supplied)
+    try:
+        library = supplied.resolve(strict=True)
+        lexical, resolved = _path_identities(supplied)
+        _assert_directory(lexical, label="Active library")
+        if resolved != library or any(p.name == ".." and _is_reparse_or_link(p.parent)
+                                      for p in (supplied, *supplied.parents)):
+            raise _error("Cannot use a redirected relative repair path")
+        _assert_active_library(library)
+        _assert_outside_library(library.parent, library, label="Repair staging directory")
+        return library
+    except (OSError, RuntimeError) as exc:
+        raise _error("Cannot verify the library root for receipt repair") from exc
+
+
+def _same_json(a, b):
+    # Python container equality otherwise treats True, 1 and 1.0 as equivalent.
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same_json(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def repair_receipt(archive_path, library_path, job_id: str, kind: str, *, confirm=False) -> str:
     """Check or restore one damaged marker. Never import an image or mutate a job."""
     from backend.services import image_store
@@ -1414,20 +1476,27 @@ def repair_receipt(archive_path, library_path, job_id: str, kind: str, *, confir
         raise _error("Expected a generated job ID and a local or native receipt")
     name, limit = ((RECEIPT_NAME, MAX_RECEIPT_BYTES) if kind == "local"
                    else (NATIVE_RECEIPT_NAME, MAX_NATIVE_RECEIPT_BYTES))
-    library = _resolve_library_arg(library_path, create_default=False)
+    library = _repair_root(library_path)
     archive = Path(archive_path).expanduser().absolute()
-    _assert_active_library(library)
     _assert_outside_library(archive, library, label="Backup archive")
     if not archive.is_file() or _is_reparse_or_link(archive):
         raise _error("Choose an existing, non-linked portable backup")
 
     with LibraryOperationLock(library):
         _assert_active_library(library)
+        _assert_outside_library(library.parent, library, label="Repair staging directory")
         # Validate the entire archive before taking bytes from the private staging copy.
         with tempfile.TemporaryDirectory(prefix=".receipt-check-", dir=library.parent) as tmp:
+            _assert_outside_library(Path(tmp), library, label="Repair staging directory")
             _, stage = _verify_to_temp(archive, Path(tmp))
             try:
                 raw = _read_regular(job_directory(stage, job_id) / name, limit)
+                with closing(sqlite3.connect((stage / "db.sqlite").as_uri() + "?mode=ro", uri=True)) as stored:
+                    archived_owner = _repair_owner(stored, job_id)
+                    if kind == "native" and archived_owner is None and stored.execute(
+                        "SELECT 1 FROM generation_jobs WHERE id=?", (job_id,)
+                    ).fetchone():
+                        raise ValueError()  # Existing job with a lost mapping, not a pre-INSERT receipt.
             except _RECEIPT_ERRORS:
                 raise _error(f"The backup has no usable {name} for {job_id}") from None
         database = library / "db.sqlite"
@@ -1441,7 +1510,7 @@ def repair_receipt(archive_path, library_path, job_id: str, kind: str, *, confir
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("BEGIN")
-                proof = _check_repair_target(conn, library, job_id, kind, raw)
+                proof = _check_repair_target(conn, library, job_id, kind, raw, archived_owner)
                 if before == raw:
                     return f"Matching {name} already present for {job_id}. No changes."
                 # Repair unreadable JSON or missing fields. Never choose between
@@ -1452,25 +1521,30 @@ def repair_receipt(archive_path, library_path, job_id: str, kind: str, *, confir
                     pass
                 else:
                     if not isinstance(existing, dict) or any(
-                        key not in proof or type(value) is not type(proof[key]) or value != proof[key]
+                        key not in proof or not _same_json(value, proof[key])
                         for key, value in existing.items()
                     ):
                         raise ValueError()
                     if existing.keys() == proof.keys():
+                        _check_repair_target(conn, library, job_id, kind, before, archived_owner)
                         return f"Matching {name} already present for {job_id}. No changes."
                 if not confirm:
                     return f"Verified {name} for {job_id}. No changes. Repeat with --yes to repair only this receipt."
                 # Keep untrusted bytes outside the library and out of future archives.
                 saved = library.parent / f".receipt-original-{job_id}-{uuid.uuid4().hex}"
+                _assert_outside_library(saved, library, label="Private receipt copy")
                 fd = os.open(saved, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(before)
                     stream.flush()
                     os.fsync(stream.fileno())
                 _sync_directory(saved.parent)
+                # Release the old WAL snapshot before the final ownership check.
+                conn.rollback()
+                conn.execute("BEGIN")
                 if (_read_regular(saved, limit) != before or job_directory(library, job_id) != marker.parent
                         or _read_regular(marker, limit) != before or _check_repair_target(
-                            conn, library, job_id, kind, raw) != proof):
+                            conn, library, job_id, kind, raw, archived_owner) != proof):
                     raise ValueError()
                 image_store._atomic_write_bytes(marker, raw)
         except _RECEIPT_ERRORS:

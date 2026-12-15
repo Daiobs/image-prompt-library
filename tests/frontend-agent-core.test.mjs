@@ -1083,6 +1083,28 @@ test('the Agent renders progress separately and only copies or offers actions on
   }
 });
 
+test('a missing final answer keeps earlier drafts readable but cannot copy or execute them, including old snapshots', async t => {
+  const draft = '```prompt\nUnfinished draft.\n```';
+  for (const history of ['structured', 'legacy', 'fallback']) {
+    const data = displaySnapshot('failed'), round = data.conversation.rounds[0];
+    round.failure = { kind: 'missing_final_answer', detail: '未收到最终回答。', outcomeUnknown: false };
+    data.conversation.messages[0].content = history === 'structured' ? '' : draft;
+    round.responseOutput = history === 'fallback' ? [] : [
+      { type: 'message', id: 'early', phase: 'final_answer', content: [{ type: 'output_text', text: draft }] },
+      { type: 'function_call', name: 'read_agent_skill', call_id: 'skill' },
+      { type: 'function_call_output', call_id: 'skill', output: '{}' },
+      { type: 'message', id: 'last', phase: 'final_answer', content: [{ type: 'output_text', text: '  ' }] },
+    ];
+    const h = harness(t, { snapshot: data }); await h.flush();
+    assert.equal(h.find('strong', p => p.children === '未收到最终回答').length, 1);
+    assert.equal(h.find('button', p => p['aria-label'] === '复制回答').length, 0);
+    assert.equal(h.find('markdown').length, 0, 'unconfirmed progress has no Prompt action handlers');
+    assert.equal(h.find('p', p => p.className === 'agent-round-outcome' && p.children.includes(draft)).length, 1);
+    assert.equal(h.submissions.length, 0); assert.equal(h.taskUpdates.length, 0);
+    h.unmount();
+  }
+});
+
 test('request rejected before an image job exists uses the real spacious failure card and keeps drafts', async t => {
   for (const [kind, label, detail] of [
     ['moderation', '供应商审核拒绝', '代码：moderation_blocked；供应商未提供更具体原因。'],

@@ -38,7 +38,8 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("archive", type=Path)
     _common_library(verify)
 
-    repair = commands.add_parser("repair-receipt", help="check a damaged result receipt against a trusted backup")
+    repair = commands.add_parser("repair-receipt", allow_abbrev=False,
+                                 help="check a damaged result receipt against a trusted backup")
     repair.add_argument("archive", type=Path)
     repair.add_argument("--job", required=True, help="exact generation job ID from the backup error")
     repair.add_argument("--kind", required=True, choices=("local", "native"))

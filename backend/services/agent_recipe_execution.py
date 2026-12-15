@@ -97,7 +97,7 @@ def recipe_fork(repo, cid, body, request, history):
         row['retryTaskIds'] = previous
     provenance = recipe['promptSource']
     if provenance.get('messageId'):
-        repo._task_source_validator(history, body.parentRoundId)(provenance, recipe['prompt'])
+        repo._task_source_validator(history, body.parentRoundId, existing_recipe=True)(provenance, recipe['prompt'])
     elif provenance.get('roundId') and not any(r['id'] == provenance['roundId'] for r in history):
         raise AgentError('invalid_task_source', 'Prompt 来源不属于当前分支。', 400)
     refs = recipe['references']

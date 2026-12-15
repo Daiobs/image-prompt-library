@@ -234,6 +234,7 @@ function messagePartText(part: NonNullable<AgentOutputItem['content']>[number]):
 
 export function getAgentAssistantBlocks(round: AgentRound, tasks: GenerationJobRecord[], fallback: string): AgentAssistantBlock[] {
   const blocks: AgentAssistantBlock[] = [];
+  const missingAnswer = round.failure?.kind === 'missing_final_answer';
   const rendered = new Set<string>();
   const calls = new Set<string>();
   const slots = [...new Set(round.outputTaskIds)].map(id => ({ id, task: tasks.find(task => task.id === id) }));
@@ -256,7 +257,7 @@ export function getAgentAssistantBlocks(round: AgentRound, tasks: GenerationJobR
   for (const [index, item] of output.entries()) {
     if (item.type === 'message') {
       const text = (item.content || []).map(messagePartText).filter(Boolean).join('\n');
-      if (text) blocks.push({ type: item.phase === 'commentary' ? 'commentary' : 'text', key: `text:${item.id || index}:${index}`, content: text });
+      if (text.trim()) blocks.push({ type: missingAnswer || item.phase === 'commentary' ? 'commentary' : 'text', key: `text:${item.id || index}:${index}`, content: text });
     }
     if (item.type !== 'image_generation_call' && item.type !== 'function_call' && item.type !== 'web_search_call') continue;
     const id = item.call_id || item.id || `call-${index}`;
@@ -274,7 +275,9 @@ export function getAgentAssistantBlocks(round: AgentRound, tasks: GenerationJobR
     if (firstIndex >= 0) slots.slice(0, firstIndex).filter(slot => !slot.task).forEach(pushSlot);
     matchingSlots.forEach(pushSlot);
   }
-  if (fallback && !blocks.some(block => block.type === 'text' || block.type === 'commentary')) blocks.unshift({ type: 'text', key: 'text:fallback', content: fallback });
+  if (fallback && !blocks.some(block => block.type === 'text' || block.type === 'commentary')) {
+    blocks.unshift({ type: missingAnswer ? 'commentary' : 'text', key: 'text:fallback', content: fallback });
+  }
   slots.forEach(pushSlot);
   return blocks;
 }

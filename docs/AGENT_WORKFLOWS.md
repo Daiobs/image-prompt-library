@@ -81,6 +81,15 @@ For follow-ups the Agent preserves explicit assistant phases, including intermed
 When a provider returns only intermediate commentary and ends the turn without
 a final answer or a successful image, the Agent reports the missing answer.
 It keeps the progress record and does not send a second request automatically.
+An empty final step after a tool call, whitespace or citations alone cannot
+complete an answer. Drafts from a turn missing its final answer stay in its
+history and cannot be selected as a model prompt for generation. Previously
+confirmed recipes retain their original receipts.
+
+Agent settings refresh the available API connections while retaining unsaved
+edits and their original revision. A Native image retry rechecks Responses
+support before creating a job and before dispatch. Existing retry receipts
+remain readable even if the connection now uses a different protocol.
 
 ## Correctness and recovery boundaries
 

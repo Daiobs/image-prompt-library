@@ -138,10 +138,13 @@ An older receipt matching its frozen task state can refer to an identical
 prefix of `sourceRoundIds`, `historyDependencies` or `promptVersions` in a
 later complete receipt in the same request. The outgoing `listPrefixes` marker
 identifies the source round, call and entry counts. The latest two task turns
-and current turn stay intact. Explicit history requests, unresolved questions,
-errors and unverified receipts keep their original data. Stored receipts and
-image selection are unchanged. This reduces duplicate input bytes without
-guaranteeing a fixed request size or a provider cache hit.
+and current turn stay intact. Explicit history selections and reads, unresolved
+questions, errors and unverified receipts keep their original data. A numbered
+round such as `第三轮` or `第 3 轮` restores the same frozen branch evidence
+and keeps complete receipts. Ambiguous forms such as `第三四轮` do not select a
+round. An exact image mention such as `@第3轮图1` keeps its single-slot scope.
+Stored receipts are unchanged. Reduced duplicate input bytes do not guarantee
+a fixed request size or a provider cache hit.
 
 Affected older conversations are coordinated on their next normal operation,
 using validated bindings and local execution evidence. Historical requests are

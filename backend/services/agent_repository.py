@@ -109,6 +109,14 @@ class AgentError(ValueError):
         super().__init__(message)
 
 
+def require_responses_profile(profile):
+    """Guard new Responses calls, including forced Native image retries."""
+    if profile.get('protocol', 'openai_compatible') != 'openai_compatible':
+        raise AgentError('capability_unsupported', 'Agent 文字主控需要 OpenAI Responses 连接；原生 Gemini/Seedream 连接仅用于 Hybrid 图片。', 400)
+    if profile.get('service_preset') == 'muse':
+        raise AgentError('capability_unsupported', 'Muse Spark 的 Responses 不支持本项目所需的视觉输入和工具调用；请为 Agent 文字主控选择其他 Responses 连接，Muse 用于 Hybrid 图片。', 400)
+
+
 def public_profile_digest(profile):
     values = {k: profile.get(k) for k in ("id", "base_url", "model", "timeout")}
     if profile.get('protocol', 'openai_compatible') != 'openai_compatible':
@@ -438,7 +446,7 @@ class AgentRepository:
             return editing.asset_selection(self, asset_id)
         return selected
 
-    def _task_source_validator(self, rounds, branch_id):
+    def _task_source_validator(self, rounds, branch_id, *, existing_recipe=False):
         allowed = {row['id']: row for row in self.path(rounds, branch_id)}
 
         def validate(provenance, text):
@@ -452,6 +460,14 @@ class AgentRepository:
             message_id = row['userMessageId'] if kind == 'user' else row['assistantMessageId']
             if provenance.get('messageId') and provenance['messageId'] != message_id:
                 raise AgentError('invalid_task_source', 'Prompt 来源消息不匹配。', 400)
+            if kind == 'model' and not existing_recipe:
+                # Older rounds can still have a draft in assistantContent.
+                # Check the original request, not the latest turn or error text.
+                with connect(self.library) as conn:
+                    receipt = conn.execute("SELECT error FROM agent_requests WHERE id=? AND round_id=?",
+                                           (row['requestId'], row['id'])).fetchone()
+                if receipt and receipt['error'] and json.loads(receipt['error']).get('code') == 'missing_final_answer':
+                    raise AgentError('invalid_task_source', '该轮未收到最终回答，不能选用过程草稿。', 400)
             original = row['prompt'] if kind == 'user' else row.get('assistantContent', '')
             if text is not None and text not in original:
                 raise AgentError('invalid_task_source', '所选 Prompt 必须保留来源消息原文。', 400)
@@ -780,10 +796,7 @@ class AgentRepository:
             text = store.read(text_id)
         except (ValueError, OpenAICompatibleError):
             raise AgentError("configuration_incomplete", "所选文本 API 配置不存在。", 400) from None
-        if text.get('protocol', 'openai_compatible') != 'openai_compatible':
-            raise AgentError('capability_unsupported', 'Agent 文字主控需要 OpenAI Responses 连接；原生 Gemini/Seedream 连接仅用于 Hybrid 图片。', 400)
-        if text.get('service_preset') == 'muse':
-            raise AgentError('capability_unsupported', 'Muse Spark 的 Responses 不支持本项目所需的视觉输入和工具调用；请为 Agent 文字主控选择其他 Responses 连接，Muse 用于 Hybrid 图片。', 400)
+        require_responses_profile(text)
         if not text["api_key"] or not text["base_url"]:
             raise AgentError("configuration_incomplete", "文本 API 配置不完整。", 400)
         auth = body.authorization

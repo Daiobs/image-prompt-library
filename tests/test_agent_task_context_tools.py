@@ -5,7 +5,8 @@ import json
 import httpx
 import pytest
 
-from backend.agent_schemas import AgentRef, AgentTaskContextPatch
+from backend.agent_schemas import AgentPromptExecutionCreate, AgentRef, AgentTaskContextPatch
+from backend.db import connect
 from backend.services import agent_execution as execution
 from backend.services.agent_repository import AgentError, encoded
 from test_agent_image_selection import repo, body, set_mode
@@ -137,6 +138,130 @@ def test_final_answer_uses_last_step_and_last_version_of_each_message(repo, monk
     current = repo.request('current')
     assert current['state'] == 'failed' and current['error']['code'] == 'missing_final_answer'
     assert len(calls) == 2 and current['round']['responseOutput'][-2:] == [progress, empty]
+    assert not current['round']['assistantContent'].strip()
+
+
+@pytest.mark.parametrize('sse', [False, True])
+@pytest.mark.parametrize('ending', ['empty_after_tool', 'citation', 'whitespace', 'refusal', 'answer'])
+def test_answer_completion_requires_actual_terminal_body_or_refusal(repo, monkeypatch, ending, sse):
+    start(repo)
+    progress = dict(text_result('Preparing.', 'progress'), phase='commentary')
+    final = dict(text_result('  \n', 'final'), phase='final_answer')
+    if ending == 'citation':
+        final['content'][0]['annotations'] = [{'type': 'url_citation', 'url': 'https://example.invalid/'}]
+    elif ending == 'refusal':
+        final['content'] = [{'type': 'refusal', 'refusal': 'Unable to assist.'}]
+    elif ending == 'answer':
+        final['content'][0]['text'] = 'A final answer.'
+        final['content'][0]['annotations'] = [{'type': 'url_citation', 'url': 'https://example.invalid/'}]
+    skill = call('read_agent_skill', {'skill': 'gpt-image', 'section': 'composition'})
+    replies = [reply(progress, skill), reply()] if ending == 'empty_after_tool' else [reply(progress, final)]
+    calls = provider(monkeypatch, replies, sse=sse)
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    if ending in ('answer', 'refusal'):
+        assert current['state'] == 'completed'
+        assert current['round']['assistantContent'] == ('Unable to assist.' if ending == 'refusal' else
+            'A final answer.\n\n[https://example.invalid/](https://example.invalid/)')
+    else:
+        assert current['state'] == 'failed' and current['error']['code'] == 'missing_final_answer'
+        assert current['round']['assistantContent'] == '' and current['upstream_outcome'] == 'known'
+        for row in (repo.snapshot('conversation')['conversation']['rounds'][0], repo.progress_view('current')['round']):
+            assert row['resultSummary']['outcome'] == 'failed' and not row['resultSummary']['textCompleted']
+            assert row['failure']['kind'] == 'missing_final_answer'
+        if ending == 'empty_after_tool':
+            assert 'error' not in receipt(current, 'tool-call')
+    execution.run_request(repo.library, 'current')
+    assert len(calls) == len(replies) and not current['round']['outputTaskIds']
+    assert repo.request('current') == current
+
+
+def select_and_queue(repo, operation):
+    snapshot = repo.snapshot('conversation')
+    branch = snapshot['conversation']['activeRoundId']
+    if operation:
+        snapshot = repo.patch_task_context('conversation', AgentTaskContextPatch(expectedRevision=snapshot['revision'],
+            branchRoundId=branch, taskRevision=snapshot['taskContext']['revision'], operations=[operation]))
+    state = snapshot['taskContext']
+    body = AgentPromptExecutionCreate(requestId='direct', expectedRevision=snapshot['revision'],
+        branchRoundId=branch, taskId=state['taskId'], taskRevision=state['revision'],
+        promptVersionId=state['selectedPromptVersionId'], configRevision=repo.config()['revision'], imageCount=1,
+        confirmed=True, params={'size': '1024x1024', 'quality': 'auto', 'output_format': 'png'})
+    queued, created = repo.create_prompt_execution('conversation', body)
+    assert created and queued['request']['state'] == 'queued'
+    assert not repo.create_prompt_execution('conversation', body)[1]
+    return queued['conversation']['rounds'][-1]['directRecipe']
+
+
+@pytest.mark.parametrize('source', ['missing', 'old_snapshot', 'user', 'answer', 'previously_selected'])
+def test_unfinished_prompt_block_cannot_be_newly_selected_or_queued(repo, monkeypatch, source):
+    raw = '  Original user wording.\n'
+    start(repo, prompt=raw)
+    draft = '  Earlier candidate.\n'
+    fenced = '```prompt\n' + draft + '\n```'
+    first = dict(text_result(fenced, 'earlier'), phase='final_answer')
+    skill = call('read_agent_skill', {'skill': 'gpt-image', 'section': 'composition'})
+    progress = dict(text_result('Still preparing.', 'progress'), phase='commentary')
+    final = dict(text_result('   ', 'final'), phase='final_answer')
+    if source in ('answer', 'previously_selected'):
+        final['content'][0]['text'] = fenced
+    calls = provider(monkeypatch, [reply(first, skill), reply(progress, final)])
+    execution.run_request(repo.library, 'current')
+    row = repo.request('current')['round']
+    assert row['responseOutput'][0] == first and 'error' not in receipt(repo.request('current'), 'tool-call')
+    operation = {'op': 'set_prompt', 'text': raw if source == 'user' else draft, 'kind': 'selected',
+                 'source': {'kind': 'user' if source == 'user' else 'model', 'roundId': row['id'],
+                            'messageId': row['userMessageId' if source == 'user' else 'assistantMessageId']}}
+    if source == 'old_snapshot':
+        # Before the fix, assistantContent still contained a draft after missing_final_answer.
+        repo.update('current', text=fenced)
+        execution.run_request(repo.library, 'current')
+    if source == 'previously_selected':
+        snapshot = repo.snapshot('conversation')
+        repo.patch_task_context('conversation', AgentTaskContextPatch(expectedRevision=snapshot['revision'],
+            branchRoundId=row['id'], taskRevision=snapshot['taskContext']['revision'], operations=[operation]))
+        repo.update('current', state='failed', error={'code': 'missing_final_answer', 'message': 'Incomplete.'})
+        operation = None
+    if source in ('missing', 'old_snapshot'):
+        before = repo.snapshot('conversation')
+        with pytest.raises(AgentError) as invalid:
+            select_and_queue(repo, operation)
+        assert invalid.value.code == 'invalid_task_source'
+        assert repo.snapshot('conversation') == before
+    else:
+        recipe = select_and_queue(repo, operation)
+        assert recipe['prompt'] == (raw if source == 'user' else draft)
+    with connect(repo.library) as conn:
+        assert conn.execute('SELECT count(*) FROM generation_jobs').fetchone()[0] == int(source not in ('missing', 'old_snapshot'))
+    assert len(calls) == 2
+    if source == 'previously_selected':
+        from test_agent_recipe_execution import mock_provider
+        images = mock_provider(monkeypatch)
+        execution.run_request(repo.library, 'direct')
+        direct = repo.request('direct')
+        assert direct['state'] == 'completed' and direct['usage']['responseStepsStarted'] == 0
+        edit = body(repo, 'edit', images=False).model_copy(update={'origin': 'edit', 'refs': [],
+            'parentRoundId': row['id'], 'derivedFromRoundId': direct['round_id'],
+            'taskRevision': direct['round']['taskContext']['revision'], 'prompt': 'Adjust composition.'})
+        assert repo.create_round('conversation', edit)[1]
+        assert not repo.request('edit')['body']['authorization']['allowImageGeneration']
+        assert [path for path, _ in images] == ['/v1/images/generations']
+
+
+@pytest.mark.parametrize('operation', ['select_prompt', 'restore_prompt'])
+def test_unfinished_model_candidate_id_cannot_bypass_source_guard(repo, monkeypatch, operation):
+    start(repo)
+    update = state_call(repo, [{'op': 'set_prompt', 'kind': 'candidate', 'text': 'Unfinished candidate.'}])
+    progress = dict(text_result('Preparing.', 'progress'), phase='commentary')
+    calls = provider(monkeypatch, [reply(progress, update), reply(progress)])
+    execution.run_request(repo.library, 'current')
+    before = repo.snapshot('conversation')
+    candidate = before['taskContext']['promptVersions'][-1]
+    assert candidate['source']['kind'] == 'model' and candidate['confirmedBy'] is None
+    with pytest.raises(AgentError) as invalid:
+        select_and_queue(repo, {'op': operation, 'id': candidate['id']})
+    assert invalid.value.code == 'invalid_task_source'
+    assert repo.snapshot('conversation') == before and len(calls) == 2
 
 
 @pytest.mark.parametrize('status', ['failed', 'incomplete', None])
@@ -151,6 +276,8 @@ def test_commentary_never_replaces_a_failure_or_unknown_outcome(repo, monkeypatc
     current = repo.request('current')
     assert current['state'] == ('failed' if status else 'unknown')
     assert current['error']['code'] == ('upstream_error' if status else 'upstream_outcome_unknown')
+    execution.run_request(repo.library, 'current')
+    assert repo.request('current') == current
     assert current['round']['assistantContent'] == '' and len(calls) == 1
 
 
@@ -164,6 +291,94 @@ def test_sparse_stream_receipt_keeps_the_commentary_phase(repo, monkeypatch):
     current = repo.request('current')
     assert current['state'] == 'failed' and current['error']['code'] == 'missing_final_answer'
     assert current['round']['responseOutput'] == [progress] and len(calls) == 1
+
+
+@pytest.mark.parametrize('late_id', ['delta', 'duplicate_delta', 'done', 'terminal', 'aligned_idless_terminal'])
+def test_sparse_commentary_without_initial_id_stays_on_its_stream_slot(repo, monkeypatch, late_id):
+    start(repo)
+    added = {'type': 'response.output_item.added', 'output_index': 0,
+             'item': {'type': 'message', 'role': 'assistant', 'phase': 'commentary', 'content': []}}
+    progress = text_result('Preparing.', 'progress')
+    events = [added, delta('Preparing.', identity='progress' if late_id == 'delta' else None)]
+    if late_id == 'duplicate_delta':
+        events.append(delta('Preparing.', identity='progress'))
+    if late_id == 'done':
+        events.append({'type': 'response.output_item.done', 'output_index': 0, 'item': progress})
+    if late_id == 'aligned_idless_terminal':
+        progress.pop('id')
+    calls = transport(monkeypatch, events=[*events, terminal([progress])])
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    assert current['state'] == 'failed' and current['error']['code'] == 'missing_final_answer'
+    [saved] = current['round']['responseOutput']
+    assert saved['phase'] == 'commentary' and saved['content'] == progress['content']
+    assert current['round']['assistantContent'] == '' and len(calls) == 1
+
+
+@pytest.mark.parametrize('receipt', ['reordered', 'compacted', 'new_step', 'explicit_final'])
+def test_sparse_phase_is_not_guessed_for_another_message_or_step(repo, monkeypatch, receipt):
+    start(repo)
+    progress = text_result('Preparing.', 'progress')
+    answer = text_result('Answer.', 'answer')
+    added = {'type': 'response.output_item.added', 'output_index': 0,
+             'item': {'type': 'message', 'role': 'assistant', 'phase': 'commentary', 'content': []}}
+    if receipt == 'new_step':
+        skill = call('read_agent_skill', {'skill': 'gpt-image', 'section': 'composition'})
+        calls = provider(monkeypatch, [reply(dict(progress, phase='commentary'), skill),
+                                      reply(dict(answer, id='progress'))], sse=True)
+    else:
+        events = [added, delta('Preparing.', identity='progress')]
+        if receipt == 'explicit_final':
+            output = [dict(answer, phase='final_answer', id='progress')]
+        else:
+            events.append(delta('Answer.', identity='answer', slot=1))
+            answer.pop('id')
+            output = [answer, progress] if receipt == 'reordered' else [answer]
+        calls = transport(monkeypatch, events=[*events, terminal(output)])
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    assert current['state'] == 'completed' and current['round']['assistantContent'] == 'Answer.'
+    assert len(calls) == (2 if receipt == 'new_step' else 1)
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_sparse_terminal_never_moves_phase_between_anonymous_messages(repo, monkeypatch, reverse):
+    start(repo)
+    events = []
+    output = []
+    for i, (phase, text) in enumerate([('commentary', 'Considering.'), ('final_answer', 'Final.')]):
+        events.append({'type': 'response.output_item.added', 'output_index': i,
+                       'item': {'type': 'message', 'role': 'assistant', 'phase': phase, 'content': []}})
+        events.append(delta(text, slot=i, identity=f'id-{i}'))
+        item = text_result(text)
+        item.pop('id')
+        output.append(item)
+    if reverse:
+        output.reverse()
+    calls = transport(monkeypatch, events=[*events, terminal(output)])
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    assert current['state'] == 'completed' and len(calls) == 1
+    final = json.loads(current['steps'][-1]['output'])
+    if reverse:
+        assert all('phase' not in item and not item['id'].startswith('id-') for item in final)
+    else:
+        assert [item['phase'] for item in final] == ['commentary', 'final_answer']
+        assert current['round']['assistantContent'] == 'Final.'
+
+
+@pytest.mark.parametrize('omit_output', [True, False])
+def test_explicit_empty_terminal_is_not_a_stream_preview(repo, monkeypatch, omit_output):
+    start(repo)
+    calls = transport(monkeypatch, events=[delta('Preview.'), terminal(None if omit_output else [])])
+    execution.run_request(repo.library, 'current')
+    current = repo.request('current')
+    if omit_output:
+        assert current['state'] == 'completed' and current['round']['assistantContent'] == 'Preview.'
+    else:
+        assert current['state'] == 'failed' and current['error']['code'] == 'missing_final_answer'
+        assert current['round']['assistantContent'] == ''
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize('phase', [None, 'final_answer'])

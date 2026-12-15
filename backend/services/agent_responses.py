@@ -155,6 +155,20 @@ def merge_output(previous, updates):
     return result
 
 
+def has_answer_text(items):
+    """Check actual message bodies before any citation Markdown is appended."""
+    for item in items:
+        if item.get("type") != "message" or item.get("phase") == "commentary":
+            continue
+        for part in item.get("content", []):
+            if not isinstance(part, dict) or part.get("type") not in ("output_text", "text", "refusal"):
+                continue
+            value = part.get("refusal" if part["type"] == "refusal" else "text")
+            if isinstance(value, str) and value.strip():
+                return True
+    return False
+
+
 def output_text(items):
     parts = []
     for item in items:
@@ -215,6 +229,20 @@ class ResponseOutput:
         elif value is None and key in self.continuation:
             item[field] = self.continuation[key]
 
+    def _bind_message_id(self, slot, identity):
+        provisional = self.stream_item_ids.get(slot)
+        if not identity or provisional not in self.provisional_message_ids or identity in self.stream_item_ids.values():
+            return
+        # A late ID may arrive even on a duplicate delta. Move only the phase
+        # of this slot's provisional message, never reasoning or another step.
+        phase = self.continuation.pop(("message", provisional), None)
+        if phase:
+            self.continuation.setdefault(("message", identity), phase)
+        self.current_output[:] = [{**o, "id": identity} if o["type"] == "message" and o.get("id") == provisional
+                                  else o for o in self.current_output]
+        self.provisional_message_ids.discard(provisional)
+        self.stream_item_ids[slot] = identity
+
     def publish(self, items):
         clean = self._provider_output(items)
         for i, item in enumerate(clean):
@@ -247,12 +275,8 @@ class ResponseOutput:
         duplicate = event_key is not None and event_key in self.seen_delta_events
         if event_key is not None:
             self.seen_delta_events.add(event_key)
-        previous_id = self.stream_item_ids.get(slot)
         identity = redact(event.get("item_id"), self.secrets) or self.stream_item_ids.get(slot)
-        if identity and previous_id in self.provisional_message_ids and identity != previous_id:
-            self.current_output[:] = [{**o, "id": identity} if o.get("id") == previous_id else o for o in self.current_output]
-            self.provisional_message_ids.discard(previous_id)
-            self.stream_item_ids[slot] = identity
+        self._bind_message_id(slot, identity)
         if duplicate:
             # A retransmission can still establish a late ID.
             return self.publish([])
@@ -280,21 +304,17 @@ class ResponseOutput:
             if provisional and any(o.get("id") == provisional and o.get("type") == item["type"] for o in self.current_output):
                 item["id"] = provisional
         if item.get("type") == "message" and kind == "response.output_item.added":
+            if not item.get("id") and not item.get("call_id") and "output_index" in event:
+                item["id"] = f"agent-output-{self.request_id}-{self.step}-text-{slot}"
+                self.provisional_message_ids.add(item["id"])
             prior_ids = {item.get("id")}
             if provisional in self.provisional_message_ids:
                 prior_ids.add(provisional)
             prior = next((o for o in self.current_output if o.get("id") in prior_ids and o.get("type") == "message"), {})
             if prior.get("content"):
                 item = {**item, "content": prior["content"]}
-        if item.get("type") == "message" and item.get("id") and provisional in self.provisional_message_ids and provisional != item["id"]:
-            # Some gateways omit IDs from deltas but supply
-            # them on done. Replace the provisional node in
-            # place, including when completion omits output.
-            if kind == "response.output_item.added" and not item.get("content"):
-                prior = next((o for o in self.current_output if o.get("id") == provisional), {})
-                item = {**item, "content": prior.get("content", [])}
-            self.current_output[:] = [item if o.get("id") == provisional and o.get("type") == "message" else o for o in self.current_output]
-            self.provisional_message_ids.discard(provisional)
+        if item.get("type") == "message":
+            self._bind_message_id(slot, item.get("id"))
         if item.get("id"):
             self.stream_item_ids[slot] = item["id"]
             if kind == "response.output_item.done" and item.get("type") == "message":
@@ -303,11 +323,29 @@ class ResponseOutput:
 
     def complete(self, output):
         clean = self._provider_output(output)
+        # Some streams withhold the message ID until response.completed.
+        # Only a single unchanged provisional message can be bound this way.
+        if len(clean) == len(self.current_output) == 1:
+            item, prior = clean[0], self.current_output[0]
+            if (item["type"] == prior["type"] == "message" and prior.get("content")
+                    and prior["content"] == item.get("content") and prior.get("id") == self.stream_item_ids.get(0)):
+                self._bind_message_id(0, item.get("id"))
         # A compacted or reordered terminal list invalidates positional
         # inference even if a missing ID happens to have the right type.
-        aligned = len(clean) == len(self.current_output) and all(
-            item["type"] == prior["type"] and (not item.get("id") or item["id"] == prior.get("id"))
-            for item, prior in zip(clean, self.current_output))
+        aligned = len(clean) == len(self.current_output)
+        anonymous_messages = set()
+        for item, prior in zip(clean, self.current_output):
+            if not aligned or item["type"] != prior["type"] or (item.get("id") and item["id"] != prior.get("id")):
+                aligned = False
+                break
+            if item["type"] == "message" and not item.get("id"):
+                # Same-type messages can also be reordered. Content may veto
+                # a slot match but must never identify a different slot.
+                body = encoded(item.get("content"))
+                if body in anonymous_messages or (prior.get("content") and prior["content"] != item.get("content")):
+                    aligned = False
+                    break
+                anonymous_messages.add(body)
         for i, item in enumerate(clean):
             if not item.get("id") and not item.get("call_id"):
                 candidate = self.current_output[i] if i < len(self.current_output) and self.current_output[i].get("type") == item.get("type") else None

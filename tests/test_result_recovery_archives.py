@@ -3,6 +3,9 @@ import base64
 import hashlib
 from io import BytesIO
 import json
+import os
+from pathlib import Path
+import runpy
 import sqlite3
 import tarfile
 
@@ -17,6 +20,10 @@ from backend.schemas import GenerationJobCreate
 from backend.services.generation_jobs import GenerationJobRepository
 from backend.services.library_archives import LibraryArchiveError, backup_library, restore_library, verify_backup
 from backend.services.openai_compatible import OpenAICompatibleConfig, OpenAICompatibleProvider
+from test_agent_image_selection import repo as agent_repo
+from test_agent_image_retry import source as retry_source, post as retry_post
+from test_agent_workspaces import isolated, image_bytes
+from test_generation_result_recovery import fail_result_database
 
 
 @pytest.fixture
@@ -143,9 +150,9 @@ def test_cancelled_result_is_archived_without_silent_revival(obtained_result,tmp
     assert len(calls)==1
 
 
-def test_receipt_repair_cli_checks_first_preserves_evidence_and_recovers_locally(obtained_result, tmp_path, capsys):
-    import runpy
-    from pathlib import Path
+@pytest.mark.parametrize('location', ['canonical', 'relative', 'environment'])
+def test_receipt_repair_cli_checks_first_preserves_evidence_and_recovers_locally(
+        obtained_result, tmp_path, capsys, monkeypatch, location):
 
     library, repository, job, data, calls = obtained_result
     command = runpy.run_path(str(Path(__file__).parents[1] / 'scripts/library-archive.py'))['main']
@@ -160,12 +167,20 @@ def test_receipt_repair_cli_checks_first_preserves_evidence_and_recovers_locally
     assert job.id in message and 'local-result.json' in message and 'repair-receipt' in message
     assert str(library) not in message and 'private-canary' not in message
     assert not (tmp_path / 'blocked.tar.gz').exists()
-    args = ['repair-receipt', str(archive), '--library', str(library), '--job', job.id, '--kind', 'local']
+    args = ['repair-receipt', str(archive), '--job', job.id, '--kind', 'local']
+    if location == 'environment':
+        monkeypatch.setenv('IMAGE_PROMPT_LIBRARY_PATH', str(library / 'generation-results' / '..'))
+    elif location == 'relative':
+        monkeypatch.chdir(library / 'generation-results')
+        args.extend(['--library', '..'])
+    else:
+        args.extend(['--library', str(library)])
     assert command(args) == 0
     assert marker.read_bytes() == broken and not list(tmp_path.glob('.receipt-original-*'))
     assert command([*args, '--yes']) == 0
     assert 'private-canary' not in str(capsys.readouterr())
     assert marker.read_bytes() == original
+    assert not list(library.rglob('.receipt-original-*'))
     saved, = tmp_path.glob('.receipt-original-*')
     assert saved.read_bytes() == broken
     assert command([*args, '--yes']) == 0
@@ -174,10 +189,214 @@ def test_receipt_repair_cli_checks_first_preserves_evidence_and_recovers_locally
     repaired = backup_library(library, tmp_path / 'repaired.tar.gz')
     assert verify_backup(repaired)
     with tarfile.open(repaired, 'r:gz') as tar:
+        assert not any('.receipt-original-' in m.name for m in tar.getmembers())
         assert not any(b'private-canary' in tar.extractfile(m).read() for m in tar.getmembers() if m.isfile())
     result = repository.recover_local_result(job.id)
     assert result.status == 'succeeded' and (library / result.result_path).read_bytes() == data
     assert len(calls) == repository.list_jobs().total == 1
+
+
+@pytest.fixture
+def pending_hybrid(agent_repo, monkeypatch, tmp_path):
+    from backend.services import agent_execution
+    from test_agent_execution_correctness import start
+
+    repo = agent_repo
+    start(repo)
+    job = agent_execution.create_image_job(repo, 'request', 1, 'create', 'single', 'Synthetic square', {})
+    calls = []
+    def respond(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json={'data': [{'b64_json': base64.b64encode(image_bytes()).decode()}]})
+    monkeypatch.setattr(httpx, 'HTTPTransport', lambda **kwargs: httpx.MockTransport(respond))
+    with fail_result_database(monkeypatch, 'update'):
+        agent_execution.run_compatible_agent_job(repo.library, job.id)
+    marker = repo.library / 'generation-results' / job.id / 'local-result.json'
+    assert marker.is_file() and calls == ['/v1/images/generations']
+    archive = backup_library(repo.library, tmp_path / 'trusted.tar.gz')
+    return repo, job, marker, archive, calls
+
+
+@pytest.mark.parametrize('change', ['stop', 'stop-missing', 'missing', 'step', 'item_id', 'call_id',
+                                    'name', 'rebound', 'fingerprint', 'none'])
+def test_repair_verifies_the_archived_hybrid_owner(pending_hybrid, tmp_path, change):
+    from backend.services.library_archives import repair_receipt
+    repo, job, marker, archive, calls = pending_hybrid
+    original = marker.read_bytes()
+    marker.write_bytes(b'{truncated')
+    with connect(repo.library) as conn:
+        if change.startswith('stop'):
+            conn.execute("UPDATE agent_requests SET state='stopped',stop_requested=1 WHERE id='request'")
+        if change.endswith('missing'):
+            conn.execute("DELETE FROM agent_tool_jobs WHERE job_id=?", (job.id,))
+        elif change in ('step', 'item_id', 'call_id', 'name'):
+            conn.execute(f"UPDATE agent_tool_jobs SET {change}=? WHERE job_id=?", (2 if change == 'step' else 'other', job.id))
+        elif change == 'rebound':
+            # Neither step nor batch item contributes to the existing local receipt hash.
+            conn.execute("UPDATE agent_tool_jobs SET step=2, item_id='other' WHERE job_id=?", (job.id,))
+            conn.execute("UPDATE generation_jobs SET metadata=json_set(metadata,'$.agent.step',2,'$.agent.batchItemId','other') WHERE id=?", (job.id,))
+        elif change == 'fingerprint':
+            conn.execute("UPDATE agent_requests SET fingerprint='different' WHERE id='request'")
+    prior = repo.request('request')
+    if change != 'none':
+        for confirm in (False, True):
+            with pytest.raises(LibraryArchiveError):
+                repair_receipt(archive, repo.library, job.id, 'local', confirm=confirm)
+            assert marker.read_bytes() == b'{truncated' and not list(tmp_path.glob('.receipt-original-*'))
+        assert not repo.jobs.get_job(job.id).result_path and repo.request('request') == prior
+    else:
+        repair_receipt(archive, repo.library, job.id, 'local', confirm=True)
+        assert marker.read_bytes() == original
+        assert repo.jobs.recover_local_result(job.id).status == 'succeeded'
+    assert next(marker.parent.glob('result-*')).read_bytes() == image_bytes()
+    assert calls == ['/v1/images/generations']
+
+
+def test_recheck_parent_after_saving_original(pending_hybrid, tmp_path, monkeypatch):
+    from backend.services import library_archives as archives
+
+    repo, job, marker, archive, calls = pending_hybrid
+    marker.write_bytes(b'{broken')
+    sync = archives._sync_directory
+
+    def stop_after_save(path):
+        sync(path)
+        if path == tmp_path and list(tmp_path.glob('.receipt-original-*')):
+            with connect(repo.library) as conn:
+                conn.execute("UPDATE agent_requests SET state='stopped',stop_requested=1 WHERE id='request'")
+
+    monkeypatch.setattr(archives, '_sync_directory', stop_after_save)
+    with pytest.raises(LibraryArchiveError):
+        archives.repair_receipt(archive, repo.library, job.id, 'local', confirm=True)
+    saved, = tmp_path.glob('.receipt-original-*')
+    assert saved.read_bytes() == marker.read_bytes() == b'{broken'
+    assert not repo.jobs.get_job(job.id).result_path and repo.request('request')['state'] == 'stopped'
+    assert len(calls) == 1
+
+
+def test_mapping_lost_after_marker_repair_cannot_revive_stopped_child(pending_hybrid):
+    from backend.services.generation_jobs import GenerationJobConflict
+    from backend.services.library_archives import repair_receipt
+    repo, job, marker, archive, calls = pending_hybrid
+    original = marker.read_bytes()
+    marker.write_bytes(b'{broken')
+    repair_receipt(archive, repo.library, job.id, 'local', confirm=True)
+    with connect(repo.library) as conn:
+        conn.execute("UPDATE agent_requests SET state='stopped',stop_requested=1 WHERE id='request'")
+        conn.execute("DELETE FROM agent_tool_jobs WHERE job_id=?", (job.id,))
+    with pytest.raises(GenerationJobConflict):
+        repo.jobs.recover_local_result(job.id)
+    assert marker.read_bytes() == original and not repo.jobs.get_job(job.id).result_path
+    assert len(calls) == 1 and repo.request('request')['state'] == 'stopped'
+
+
+@pytest.mark.parametrize('change', ['stopped', 'deleted', 'root-moved'])
+def test_repair_independent_retry_observes_root_ownership(retry_source, tmp_path, monkeypatch, change):
+    from backend.services.generation_queue import _run_provider_job
+    from backend.services.library_archives import repair_receipt
+    _, repo, original, _, calls = retry_source
+    job_id = retry_post(retry_source).json()['job']['id']
+    with fail_result_database(monkeypatch, 'update'):
+        _run_provider_job(repo.library, job_id, 'openai_compatible')
+    marker = repo.library / 'generation-results' / job_id / 'local-result.json'
+    assert marker.is_file() and len(calls) == 1
+    archive = backup_library(repo.library, tmp_path / 'trusted.tar.gz')
+    marker.write_bytes(b'{broken')
+    with connect(repo.library) as conn:
+        if change == 'stopped':
+            conn.execute("UPDATE agent_requests SET stop_requested=1,state='stopped' WHERE id='req_1'")
+        elif change == 'deleted':
+            conn.execute("UPDATE agent_conversations SET deleted=1 WHERE id='conv'")
+        else:
+            conn.execute("UPDATE agent_tool_jobs SET step=5 WHERE job_id=?", (original.id,))
+    if change == 'stopped':
+        repair_receipt(archive, repo.library, job_id, 'local', confirm=True)
+        assert repo.jobs.recover_local_result(job_id).status == 'succeeded'
+    else:
+        with pytest.raises(LibraryArchiveError):
+            repair_receipt(archive, repo.library, job_id, 'local', confirm=True)
+        assert marker.read_bytes() == b'{broken' and not repo.jobs.get_job(job_id).result_path
+    assert len(calls) == 1 and repo.jobs.get_job(original.id).status == 'failed'
+
+
+def test_repair_requires_full_confirmation(obtained_result, tmp_path):
+    library, _, job, _, calls = obtained_result
+    archive = backup_library(library, tmp_path / 'trusted.tar.gz')
+    marker = library / 'generation-results' / job.id / 'local-result.json'
+    marker.write_bytes(b'{truncated')
+    main = runpy.run_path(str(Path(__file__).parents[1] / 'scripts/library-archive.py'))['main']
+    args = ['repair-receipt', str(archive), '--library', str(library), '--job', job.id, '--kind', 'local']
+    for option in ['--y', '--ye']:
+        with pytest.raises(SystemExit) as exc:
+            main([*args, option])
+        assert exc.value.code == 2
+        assert marker.read_bytes() == b'{truncated' and not list(tmp_path.glob('.receipt-original-*'))
+    assert main(args) == 0 and marker.read_bytes() == b'{truncated'
+    assert main([*args, '--yes']) == 0 and len(calls) == 1
+
+
+@pytest.mark.parametrize('case', ['float', 'boolean', 'formatted', 'missing-field'])
+def test_repair_compares_exact_json_types(obtained_result, tmp_path, case):
+    from backend.services.library_archives import repair_receipt
+    library, _, job, _, calls = obtained_result
+    archive = backup_library(library, tmp_path / 'trusted.tar.gz')
+    marker = library / 'generation-results' / job.id / 'local-result.json'
+    original = marker.read_bytes()
+    value = json.loads(original)
+    if case == 'float':
+        value['result']['width'] = float(value['result']['width'])
+    elif case == 'boolean':
+        value['schema'] = True
+    elif case == 'missing-field':
+        del value['provider']
+    modified = json.dumps(value, indent=2).encode()
+    marker.write_bytes(modified)
+    for confirm in [False, True]:
+        if case in ('float', 'boolean'):
+            with pytest.raises(LibraryArchiveError):
+                repair_receipt(archive, library, job.id, 'local', confirm=confirm)
+        else:
+            message = repair_receipt(archive, library, job.id, 'local', confirm=confirm)
+            assert ('Matching' in message) == (case == 'formatted')
+        replaced = case == 'missing-field' and confirm
+        assert marker.read_bytes() == (original if replaced else modified)
+        assert len(list(tmp_path.glob('.receipt-original-*'))) == int(replaced)
+    if case in ('formatted', 'missing-field'):
+        assert verify_backup(backup_library(library, tmp_path / 'again.tar.gz'))
+    else:
+        with pytest.raises(LibraryArchiveError):
+            backup_library(library, tmp_path / 'blocked.tar.gz')
+    assert len(calls) == 1
+
+
+def test_backup_refuses_legacy_repair_artifacts_without_discarding_them(obtained_result, tmp_path):
+    library, _, job, _, calls = obtained_result
+    old = library / 'generation-results' / f'.receipt-original-{job.id}-{"a" * 32}'
+    old.write_bytes(b'synthetic-private-original')
+    target = tmp_path / 'blocked.tar.gz'
+    with pytest.raises(LibraryArchiveError, match='repair'):
+        backup_library(library, target)
+    assert not target.exists() and old.read_bytes() == b'synthetic-private-original' and len(calls) == 1
+
+
+def test_repair_rejects_linked_library_even_with_parent_segments(obtained_result, tmp_path):
+    import subprocess
+    from backend.services.library_archives import repair_receipt
+
+    library, _, job, _, calls = obtained_result
+    archive = backup_library(library, tmp_path / 'trusted.tar.gz')
+    marker = library / 'generation-results' / job.id / 'local-result.json'
+    marker.write_bytes(b'{truncated')
+    alias = tmp_path / 'alias'
+    if os.name == 'nt':
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(alias), str(library)], check=True, capture_output=True)
+    else:
+        alias.symlink_to(library, target_is_directory=True)
+    for path in (alias, alias / 'generation-results' / '..'):
+        with pytest.raises(LibraryArchiveError):
+            repair_receipt(archive, path, job.id, 'local', confirm=True)
+    assert marker.read_bytes() == b'{truncated' and not list(tmp_path.rglob('.receipt-original-*'))
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize('case', ['changed-image', 'wrong-task', 'cancelled', 'missing', 'another-image',

@@ -249,7 +249,8 @@ def _read_native_file(library,job_id,*,receipt_data=None):
         if set(value) != {'schema','terminal','jobId','requestId','requestFingerprint','roundId',
                           'conversationId','step','callId','outputIndex','prompt','nativeReferenceSnapshot','response','result'}:
             raise ValueError()
-        if (value['schema'] != 1 or value['terminal'] != 'completed' or value['jobId'] != job_id
+        if (type(value['schema']) is not int or value['schema'] != 1
+                or value['terminal'] != 'completed' or value['jobId'] != job_id
                 or type(value['step']) is not int or value['step'] < 1
                 or type(value['outputIndex']) is not int or value['outputIndex'] < 0
                 or not isinstance(value['callId'],str) or not value['callId']
@@ -260,6 +261,8 @@ def _read_native_file(library,job_id,*,receipt_data=None):
                 or _safe_response(value['response']) != value['response']):
             raise ValueError()
         result = value['result']
+        if any(type(result[key]) is not int or result[key] <= 0 for key in ('bytes', 'width', 'height')):
+            raise ValueError()
         suffix = {'PNG':'.png','JPEG':'.jpg','WEBP':'.webp','GIF':'.gif'}[result['format']]
         expected_path = f'generation-results/{job_id}/result-{result["sha256"]}{suffix}'
         if result['path'] != expected_path or len(result['sha256']) != 64:
@@ -296,7 +299,8 @@ def _validate_request(conn,value):
     if value['prompt'] != (revised if isinstance(revised,str) and revised.strip() else request['round']['prompt']):
         raise RecoveryConflict(BLOCKED_MESSAGE)
     snapshot = value['nativeReferenceSnapshot']
-    if (not isinstance(snapshot,dict) or snapshot.get('version') != 1 or type(snapshot.get('complete')) is not bool
+    if (not isinstance(snapshot,dict) or type(snapshot.get('version')) is not int
+            or snapshot['version'] != 1 or type(snapshot.get('complete')) is not bool
             or not isinstance(snapshot.get('references'),list) or type(snapshot.get('count')) is not int
             or snapshot.get('count') != len(snapshot['references'])
             or snapshot['complete'] and snapshot['count'] > 4):

@@ -1,5 +1,7 @@
 """Native results obtained before job insertion survive portable restore."""
 import json
+from pathlib import Path
+import runpy
 import tarfile
 
 import pytest
@@ -58,8 +60,8 @@ def test_backup_rejects_extra_secret_in_native_recovery_envelope(repo,monkeypatc
     assert receipt.is_file() and len(calls)==1
 
 
-def test_native_receipt_repair_before_first_job_only_restores_the_marker(repo, monkeypatch, tmp_path):
-    from backend.services import library_archives as archives
+@pytest.mark.parametrize('location', ['canonical', 'relative', 'environment'])
+def test_native_receipt_repair_before_first_job_only_restores_the_marker(repo, monkeypatch, tmp_path, location):
 
     calls, marker = pending_native(repo, monkeypatch)
     job_id = marker.parent.name
@@ -70,13 +72,92 @@ def test_native_receipt_repair_before_first_job_only_restores_the_marker(repo, m
         backup_library(repo.library, tmp_path / 'blocked.tar.gz')
     assert job_id in str(caught.value) and 'native-final.json' in str(caught.value)
     assert not (tmp_path / 'blocked.tar.gz').exists()
-    archives.repair_receipt(backup, repo.library, job_id, 'native', confirm=True)
+    command = runpy.run_path(str(Path(__file__).parents[1] / 'scripts/library-archive.py'))['main']
+    args = ['repair-receipt', str(backup), '--job', job_id, '--kind', 'native']
+    if location == 'relative':
+        monkeypatch.chdir(repo.library / 'generation-results')
+        args.extend(['--library', '..'])
+    elif location == 'environment':
+        monkeypatch.setenv('IMAGE_PROMPT_LIBRARY_PATH', str(repo.library / 'generation-results' / '..'))
+    else:
+        args.extend(['--library', str(repo.library)])
+    assert command(args) == 0 and marker.read_bytes() == b'{broken'
+    assert command([*args, '--yes']) == 0
     assert marker.read_bytes() == original and not repo.request('request')['round']['outputTaskIds']
-    assert verify_backup(backup_library(repo.library, tmp_path / 'valid.tar.gz'))
+    saved, = tmp_path.glob('.receipt-original-*')
+    assert saved.read_bytes() == b'{broken' and not list(repo.library.rglob('.receipt-original-*'))
+    verified = backup_library(repo.library, tmp_path / 'valid.tar.gz')
+    assert verify_backup(verified)
+    with tarfile.open(verified, 'r:gz') as tar:
+        assert not any('.receipt-original-' in m.name for m in tar.getmembers())
+        assert not any(b'{broken' in tar.extractfile(m).read() for m in tar.getmembers() if m.isfile())
     result = repo.jobs.recover_local_result(job_id)
     assert result.id == job_id and (repo.library / result.result_path).read_bytes() == image_bytes()
     assert repo.request('request')['round']['outputTaskIds'] == [job_id]
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize('change', ['progress', 'name', 'lost'])
+def test_native_repair_accepts_only_proven_progress_since_backup(repo, monkeypatch, tmp_path, change):
+    from backend.db import connect
+    from backend.services import agent_native_result_recovery as native
+    from backend.services.library_archives import repair_receipt
+
+    calls, marker = pending_native(repo, monkeypatch)
+    job_id = marker.parent.name
+    original = marker.read_bytes()
+    archive = backup_library(repo.library, tmp_path / 'before.tar.gz')
+
+    def fail_local_receipt(*args):
+        raise OSError('interrupted after materialization')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(native, 'write_receipt', fail_local_receipt)
+        with pytest.raises(OSError, match='interrupted'):
+            native.ensure_native_job(repo.jobs, job_id)
+    assert repo.request('request')['round']['outputTaskIds'] == [job_id]
+    if change == 'lost':
+        archive = backup_library(repo.library, tmp_path / 'after.tar.gz')
+        with connect(repo.library) as conn:
+            conn.execute('DELETE FROM agent_tool_jobs WHERE job_id=?', (job_id,))
+            conn.execute('DELETE FROM generation_jobs WHERE id=?', (job_id,))
+    if change == 'name':
+        with connect(repo.library) as conn:
+            conn.execute("UPDATE agent_tool_jobs SET name='other' WHERE job_id=?", (job_id,))
+    marker.write_bytes(b'{broken')
+    if change == 'progress':
+        repair_receipt(archive, repo.library, job_id, 'native')
+        assert marker.read_bytes() == b'{broken'
+        repair_receipt(archive, repo.library, job_id, 'native', confirm=True)
+        assert marker.read_bytes() == original
+        result = repo.jobs.recover_local_result(job_id)
+        assert (repo.library / result.result_path).read_bytes() == image_bytes()
+    else:
+        for confirm in (False, True):
+            with pytest.raises(LibraryArchiveError):
+                repair_receipt(archive, repo.library, job_id, 'native', confirm=confirm)
+        assert marker.read_bytes() == b'{broken' and not list(tmp_path.glob('.receipt-original-*'))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('field', ['version', 'width'])
+def test_native_repair_rejects_nested_type_conflicts(repo, monkeypatch, tmp_path, field):
+    from backend.services.library_archives import repair_receipt
+    calls, marker = pending_native(repo, monkeypatch)
+    backup = backup_library(repo.library, tmp_path / 'trusted.tar.gz')
+    value = json.loads(marker.read_bytes())
+    if field == 'version':
+        value['nativeReferenceSnapshot']['version'] = True
+    else:
+        value['result']['width'] = float(value['result']['width'])
+    modified = json.dumps(value).encode()
+    marker.write_bytes(modified)
+    for confirm in [False, True]:
+        with pytest.raises(LibraryArchiveError):
+            repair_receipt(backup, repo.library, marker.parent.name, 'native', confirm=confirm)
+    with pytest.raises(LibraryArchiveError):
+        backup_library(repo.library, tmp_path / 'invalid.tar.gz')
+    assert marker.read_bytes() == modified and len(calls) == 1
 
 
 @pytest.mark.parametrize("terminal", ["failed", "incomplete"])

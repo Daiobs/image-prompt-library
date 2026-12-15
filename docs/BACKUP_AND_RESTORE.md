@@ -54,10 +54,21 @@ image-prompt-library repair-receipt /safe/place/backup.tar.gz --job JOB_ID --kin
 
 This checks the archive, current task, existing marker and original image
 without replacing anything. Only after a successful check, repeat the same
-command with `--yes` to repair unreadable JSON or missing top-level fields.
+command with the full `--yes` flag to repair unreadable JSON or missing
+top-level fields. Abbreviations are rejected. Differences in nested value
+types, including integers written as decimals or booleans, require inspection.
 It preserves the damaged bytes beside the library as `.receipt-original-*`.
 Keep that file private and restrict access to the parent directory. It stays
-outside future library archives.
+outside future library archives, including when the library path ends in
+`..`. If a previous repair left a private original or a receipt-check
+directory inside the library, backup stops. Preserve those files privately
+and investigate before sharing any earlier archives.
+
+Repair compares the original Agent request, tool slot and retry lineage with
+the current library. A missing or changed mapping blocks repair. A Native
+backup taken before the first job insert can still be used if the original
+request and any subsequently created job and mapping match the receipt.
+An independently authorized image retry retains its own stop boundary.
 
 The command only replaces the marker. Run backup again and use
 [local result recovery](LOCAL_RESULT_RECOVERY.md) for the original task.
