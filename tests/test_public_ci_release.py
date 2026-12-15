@@ -33,13 +33,47 @@ def test_ci_workflow_runs_full_public_alpha_checks():
     assert "python-version: '3.11'" in workflow
     assert workflow.count("python -m pip install uv==0.12.16") == 3
     assert workflow.count("python -m uv sync --locked --extra dev --python 3.11") == 3
-    assert workflow.count("python -m uv run --no-sync python -m pytest") == 3
+    assert workflow.count("python -m uv run --no-sync python -m pytest") == 5
     assert workflow.count("run: npm ci") == 2
     assert "run: npm install" not in workflow
     assert "python -m pytest -q" in workflow
     assert "npm run build" in workflow
     assert "npm run build:demo" in workflow
     assert workflow.index("run: npm run build\n") < workflow.index("run: python -m uv run --no-sync python -m pytest -q")
+
+
+def test_ci_parallel_suites_keep_coverage_and_required_checks():
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    sections = re.split(r"(?m)^  ([a-z][a-z-]+):$", workflow.split("jobs:\n", 1)[1])
+    jobs = dict(zip(sections[1::2], sections[2::2]))
+    assert "continue-on-error" not in workflow
+    for gate, worker in (("test", "linux-checks"), ("windows-installer", "windows-checks")):
+        assert "fail-fast: false" in jobs[worker]
+        assert f"needs: {worker}" in jobs[gate]
+        assert "if: ${{ always() }}" in jobs[gate]
+        assert 'run: test "${{ needs.' + worker + '.result }}" = success' in jobs[gate]
+
+    linux = jobs["linux-checks"]
+    assert "suite: [agent, core]" in linux
+    assert linux.count("if: matrix.suite == 'agent'") == 1
+    agent, *core = linux.split("if: matrix.suite == 'agent'")[1].split("if: matrix.suite == 'core'")
+    assert "pytest -q --durations=10 tests/test_agent_*.py" in agent
+    assert "pytest -q --durations=10 --ignore-glob='tests/test_agent_*.py'" in core[0]
+    assert "npm run test:frontend" in core[1]
+    assert "npm run build:extension" in core[2] and "npm run test:extension" in core[2]
+    assert "npm run build:demo" in core[3]
+
+    windows = jobs["windows-checks"]
+    assert "suite: [installer, data-network, smoke]" in windows
+    data = windows.split("if: matrix.suite == 'data-network'")[1].split("if: matrix.suite == 'smoke'")[0]
+    portable = re.findall(r"^          (tests/\S+)$", jobs["macos-backup-restore"], re.M)
+    assert "tests/test_library_archives.py" in portable
+    assert "tests/test_native_recovery_archives.py" in portable
+    assert sorted(re.findall(r"^          (tests/\S+)$", data, re.M)) == sorted(portable + [
+        "tests/test_openai_codex_native.py::test_codex_native_rejects_real_result_root_junction_before_provider_call",
+        "tests/test_api_direct_route.py", "tests/test_api_windows_inventory.py",
+        "tests/test_api_network.py", "tests/test_api_network_integration.py",
+    ])
 
 
 def test_ci_covers_stacked_prs_without_cancelling_push_or_manual_runs():
