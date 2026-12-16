@@ -958,7 +958,7 @@ class AgentRepository:
                 allowed.add(row['id'])
         return allowed
 
-    def create_round(self, cid, body: AgentRoundCreate):
+    def create_round(self, cid, body: AgentRoundCreate, *, on_commit=None):
         preparation_started = timing.monotonic()
         serialized = body.model_dump(exclude_none=True)
         digest_body = {k: v for k, v in serialized.items() if k != "expectedRevision"}
@@ -1225,6 +1225,10 @@ class AgentRepository:
                              (body.requestId, cid, rid, digest, encoded(serialized), encoded(frozen), encoded(history), now, now))
                 conn.execute("UPDATE agent_conversations SET active_round_id=? WHERE id=?", (rid, cid))
                 self._touch(conn, cid)
+        # Only the committing writer wakes the worker. The presentation read
+        # can fail independently and neither replay nor GET may dispatch work.
+        if not replay and on_commit is not None:
+            on_commit(self.library, body.requestId)
         return self.snapshot(cid, body.requestId), not bool(replay)
 
     def _check_regeneration(self, conn, cid, original):
@@ -1256,9 +1260,9 @@ class AgentRepository:
             value["steps"] = [dict(r) for r in conn.execute("SELECT * FROM agent_steps WHERE request_id=? ORDER BY step", (request_id,))]
         return value
 
-    def create_prompt_execution(self, cid, body):
+    def create_prompt_execution(self, cid, body, *, on_commit=None):
         from backend.services.agent_recipe_execution import create_execution
-        return create_execution(self, cid, body)
+        return create_execution(self, cid, body, on_commit=on_commit)
 
     @staticmethod
     def _local_recovery_hint(round_data, own, jobs):
@@ -1699,6 +1703,24 @@ class AgentRepository:
             self._update_request(conn, row, state=state, output=output, text=text,
                                  response_id=response_id, error=error, outcome=outcome, returned_model=returned_model)
 
+    def complete_response(self, request_id, step, *, output, response_id, combined, text):
+        """A known model answer and its continuation must survive together."""
+        with connect(self.library) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM agent_requests WHERE id=?", (request_id,)).fetchone()
+            if row["stop_requested"] or row["state"] not in ACTIVE_STATES:
+                raise AgentError("interrupted", "本轮请求已停止，未继续执行。")
+            # Standalone response parsing has no worker reservation. Every
+            # started worker step must still own the current sending receipt.
+            started = json.loads(row["usage"])["responseStepsStarted"]
+            if started:
+                if started != step or conn.execute(
+                        "UPDATE agent_steps SET state='completed',output=?,response_id=? "
+                        "WHERE request_id=? AND step=? AND state='sending'",
+                        (encoded(output), response_id, request_id, step)).rowcount != 1:
+                    raise AgentError("interrupted", "模型步骤记录已改变，不会自动重发。")
+            self._update_request(conn, row, output=combined, text=text, response_id=response_id, outcome="known")
+
     def _update_request(self, conn, row, *, state=None, output=None, text=None, response_id=None, error=None, outcome=None, returned_model=None):
         """Persist request and round together under the caller's write transaction."""
         request_id = row['id']
@@ -1948,7 +1970,7 @@ class AgentRepository:
                             "params": request["body"]["params"], "imageCount": request["body"].get('imageCount', 1),
                             "authorization": request["body"]["authorization"], "usage": request["usage"], "toolCalls": list(calls.values()),
                             "canResume": request["state"] == "interrupted" and request["upstream_outcome"] != "unknown" and not request["stop_requested"]
-                                         and not self._local_results_block_resume(request['id']),
+                                         and not self._receipts_block_resume(request['id']),
                             "recoveryReason": request["error"]["message"] if request["error"] else None,
                             "upstreamOutcome": request["upstream_outcome"], "stopRequested": bool(request["stop_requested"]),
                             "upstreamMayContinue": bool(request["stop_requested"] and request["upstream_outcome"] == "unknown"), "error": request["error"]}
@@ -2070,19 +2092,27 @@ class AgentRepository:
                 pass
         return self.snapshot(request_id=request_id)
 
-    def _local_results_block_resume(self, request_id, *, connection=None):
-        """A local repair never authorizes re-running the original model POST."""
+    def _receipts_block_resume(self, request_id, *, connection=None):
+        """Neither a partial model receipt nor a local repair authorizes a replay."""
         from contextlib import closing, nullcontext
         from types import SimpleNamespace
         from backend.services.generation_result_recovery import evidence
         manager = closing(connect(self.library)) if connection is None else nullcontext(connection)
         with manager as conn:
             marker = conn.execute('''SELECT r.conversation_id,r.round_id,json_extract(r.error,'$.code') AS error_code,
+                json_extract(r.usage,'$.responseStepsStarted') AS started,
                 json_extract(a.data,'$.localResultRecovery.state') AS recovery
                 FROM agent_requests r JOIN agent_rounds a ON a.id=r.round_id WHERE r.id=?''',(request_id,)).fetchone()
             if marker and (marker['error_code'] == 'local_result_pending' or marker['recovery'] == 'recovered'):
                 return True
             if marker:
+                # Older workers could commit 'known' while the paid step was
+                # still 'sending'. Never fall back to an earlier completed step.
+                steps = conn.execute("SELECT step,state FROM agent_steps WHERE request_id=? ORDER BY step",
+                                     (request_id,)).fetchall()
+                if len(steps) != marker['started'] or any(
+                        step != index or state != 'completed' for index, (step, state) in enumerate(steps, 1)):
+                    return True
                 attempts, invalid = lineage.agent_attempts(conn, marker['conversation_id'], round_id=marker['round_id'])
                 if invalid or any(job['retry'] for job in attempts.values()):
                     # A later user retry supersedes an interrupted request.
@@ -2116,8 +2146,8 @@ class AgentRepository:
             if (not row or row["state"] != "interrupted" or row["stop_requested"]
                     or _request_outcome(dict(row, error=json.loads(row['error']) if row['error'] else None)) == 'unknown'):
                 raise AgentError("resume_not_safe", "无法安全恢复；原请求不会自动重发。")
-            if self._local_results_block_resume(request_id,connection=conn):
-                raise AgentError('resume_not_safe','本轮图片结果需要核对；请检查原请求，原模型请求不会重新执行。')
+            if self._receipts_block_resume(request_id, connection=conn):
+                raise AgentError('resume_not_safe','本轮请求或图片结果需要核对；请检查原请求，原模型请求不会重新执行。')
             self._conversation(conn, row["conversation_id"])
             if not conn.execute("SELECT 1 FROM agent_rounds WHERE id=? AND deleted=0", (row["round_id"],)).fetchone():
                 raise AgentError("resume_not_safe", "原轮次已删除，不能恢复请求。")

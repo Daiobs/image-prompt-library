@@ -16,6 +16,8 @@ from test_openai_compatible import config, png
     (400, 'moderation_blocked', 'moderation'),
     (429, 'rate_limit_exceeded', 'rate_limit'),
     (503, 'server_error', 'service'),
+    (503, 'invalid_request_error', 'service'),
+    (502, 'insufficient_quota', 'quota'),
     (400, 'unrecognized', 'unknown'),
 ])
 def test_image_failure_is_structured_private_and_never_retried(config, status, code, kind):
@@ -33,7 +35,7 @@ def test_image_failure_is_structured_private_and_never_retried(config, status, c
     result = repo.get_job(job.id)
     assert result.status == 'failed'
     assert result.metadata['failure']['kind'] == kind
-    assert not result.metadata['failure']['outcomeUnknown']
+    assert result.metadata['failure']['outcomeUnknown'] is (code == 'server_error')
     rendered = json.dumps({'error': result.error, 'diagnostics': result.metadata['error_diagnostics']})
     assert all(value not in rendered for value in ['PRIVATE', 'private.invalid', 'private-upstream-identity', 'hidden'])
     assert result.metadata['execution']['timings']['providerMs'] >= 0

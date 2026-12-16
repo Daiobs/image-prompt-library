@@ -26,6 +26,10 @@ def record_measurement(write, *args, **kwargs):
 
 # A gateway timeout can follow a paid POST that already reached the supplier.
 HTTP_TIMEOUT_STATUSES = frozenset({408, 504, 524})
+_REJECTION_CODES = frozenset({
+    'rate_limit_exceeded', 'invalid_api_key', 'authentication_error', 'permission_error',
+    'invalid_request_error', 'image_generation_user_error',
+})
 
 _CODES = frozenset({
     'insufficient_quota', 'insufficient_balance', 'billing_hard_limit_reached',
@@ -212,6 +216,10 @@ def classify_failure(raw=None, *, code=None):
                 'detail': MISSING_FINAL_ANSWER, 'reasonProvided': True}
     elif category == 'upstream_error' or (status is not None and status >= 500):
         kind = 'service'
+        # A proxy error page or generic server_error does not establish that
+        # the paid POST was rejected. Keep explicit supplier refusals distinct.
+        if status is not None and status >= 500 and not codes & _REJECTION_CODES:
+            uncertain = True
     message = (_CONFIGURATION_REASONS.get(data.get('configuration_reason'), '本地连接配置未通过校验，尚未提交请求。')
                if 'network_configuration' in codes and not uncertain else _MESSAGES[kind])
     if category == 'backend_restart':
@@ -240,9 +248,7 @@ def classify_failure(raw=None, *, code=None):
 def response_rejected(diagnostics):
     """Recognize a structured refusal even when a gateway omitted the status."""
     return (classify_failure(diagnostics)['kind'] in {'quota', 'model_unsupported', 'moderation'}
-            or diagnostics.get('error', {}).get('code') in {
-                'rate_limit_exceeded', 'invalid_api_key', 'authentication_error', 'permission_error',
-                'invalid_request_error', 'image_generation_user_error'})
+            or diagnostics.get('error', {}).get('code') in _REJECTION_CODES)
 
 
 def legacy_interruption(provider, metadata, *, started_at, error):

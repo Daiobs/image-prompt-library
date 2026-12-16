@@ -1,0 +1,152 @@
+"""Paid Agent request boundaries, using synthetic HTTP and isolated libraries."""
+import json
+
+import httpx
+import pytest
+
+from backend.db import connect
+from backend.services import agent_execution as execution
+from backend.services.agent_repository import AgentError, AgentRepository
+from backend.services.generation_jobs import GenerationJobConflict
+from test_agent_execution_correctness import (
+    delta, image_result, new_child, repo, start, terminal, text_result, transport,
+)
+
+
+@pytest.mark.parametrize('shutdown', [False, True])
+def test_stop_during_context_preparation_sends_no_post(repo, monkeypatch, shutdown):
+    start(repo)
+    calls = transport(monkeypatch, payload=terminal([text_result()])['response'])
+    prepare = execution.prepare_context
+
+    def prepare_then_stop(*args):
+        result = prepare(*args)
+        if shutdown:
+            execution.drain_agent_requests(repo.library)
+        else:
+            execution.stop_request(repo.library, 'request')
+        return result
+
+    monkeypatch.setattr(execution, 'prepare_context', prepare_then_stop)
+    execution.run_request(repo.library, 'request')
+    if shutdown:
+        execution.recover_agent_requests(repo.library)
+    else:
+        assert repo.request('request')['state'] == 'stopped'
+    assert execution.key_for(repo.library, 'request') not in execution._clients
+    assert calls == []
+
+
+@pytest.mark.parametrize('mode,child_only', [
+    ('responses', False), ('native_batch', False), ('hybrid', False),
+    ('native_batch', True), ('hybrid', True),
+])
+def test_stop_after_request_encoding_prevents_transport(repo, monkeypatch, mode, child_only):
+    start(repo, native=mode == 'native_batch')
+    calls = []
+
+    def send(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json=terminal([image_result()])['response'])
+
+    monkeypatch.setattr(httpx, 'HTTPTransport', lambda **kw: httpx.MockTransport(send))
+    build = httpx.Client.build_request
+
+    def build_then_stop(*args, **kwargs):
+        encoded = build(*args, **kwargs)
+        if child_only:
+            repo.jobs.cancel_job(job.id)
+        else:
+            repo.stop('request')
+        return encoded
+
+    monkeypatch.setattr(httpx.Client, 'build_request', build_then_stop)
+    if mode == 'responses':
+        execution.run_request(repo.library, 'request')
+    else:
+        if mode == 'native_batch':
+            job = new_child(repo)
+            run = execution.NativeAgentImageProvider().run_job
+        else:
+            job = execution.create_image_job(repo, 'request', 1, 'generate', 'single', 'Synthetic orange', {})
+            run = execution.run_compatible_agent_job
+        with pytest.raises((AgentError, GenerationJobConflict)):
+            run(repo.library, job.id)
+        assert repo.jobs.get_job(job.id).status == 'cancelled'
+    assert (repo.request('request')['state'] == 'stopped') is not child_only
+    assert calls == []
+
+
+class WorkerExit(BaseException):
+    """Simulate a process exit, bypassing normal failure reporting."""
+
+
+@pytest.mark.parametrize('wire', ['json', 'sparse_sse'])
+def test_crash_after_paid_response_resumes_from_saved_step(repo, monkeypatch, wire):
+    start(repo)
+    if wire == 'json':
+        calls = transport(monkeypatch, payload=terminal([text_result()])['response'])
+    else:
+        calls = transport(monkeypatch, events=[delta(), terminal()])
+    call = execution.call_responses
+
+    def exit_after_response(*args, **kwargs):
+        call(*args, **kwargs)
+        raise WorkerExit()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(execution, 'call_responses', exit_after_response)
+        with pytest.raises(WorkerExit):
+            execution.run_request(repo.library, 'request')
+    assert len(calls) == 1
+    execution.recover_agent_requests(repo.library)
+    reopened = AgentRepository(repo.library)
+    assert reopened.snapshot('conversation')['request']['canResume']
+    assert reopened.resume('request', 'resume-once')
+    execution.run_request(repo.library, 'request')
+    assert len(calls) == 1
+    saved = reopened.request('request')
+    assert saved['state'] == 'completed' and saved['usage']['responseStepsStarted'] == 1
+    assert saved['round']['responseId'] == saved['steps'][0]['response_id'] == 'response'
+    assert saved['round']['assistantContent'] == 'hello'
+    assert json.loads(saved['steps'][0]['output']) == saved['round']['responseOutput']
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_legacy_known_without_latest_completed_step_blocks_resume(repo, monkeypatch, missing):
+    start(repo)
+    calls = transport(monkeypatch, payload=terminal([text_result()])['response'])
+    with connect(repo.library) as conn:
+        conn.execute("UPDATE agent_requests SET state='running',upstream_outcome='known',"
+                     "usage=json_set(usage,'$.responseStepsStarted',2)")
+        conn.execute("INSERT INTO agent_steps(request_id,step,state) VALUES ('request',1,'completed')")
+        if not missing:
+            conn.execute("INSERT INTO agent_steps(request_id,step,state) VALUES ('request',2,'sending')")
+    repo.record_response_details('request', 2, {'id': 'already-paid'})
+    execution.recover_agent_requests(repo.library)
+    assert not repo.snapshot('conversation')['request']['canResume']
+    assert not repo.progress_view('request')['request']['canResume']
+    with pytest.raises(AgentError) as exc:
+        repo.resume('request', 'unsafe')
+    assert exc.value.code == 'resume_not_safe'
+    assert not calls
+
+
+@pytest.mark.parametrize('target', ['step', 'round'])
+def test_failed_step_commit_cannot_publish_known_or_enable_replay(repo, monkeypatch, target):
+    start(repo)
+    calls = transport(monkeypatch, payload=terminal([text_result()])['response'])
+    with connect(repo.library) as conn:
+        if target == 'step':
+            conn.execute("""CREATE TRIGGER fail_step BEFORE UPDATE ON agent_steps
+                            WHEN NEW.state='completed' BEGIN SELECT RAISE(ABORT,'synthetic step failure'); END""")
+        else:
+            conn.execute("""CREATE TRIGGER fail_round BEFORE UPDATE ON agent_rounds
+                            WHEN json_extract(NEW.data,'$.responseId')='response'
+                            BEGIN SELECT RAISE(ABORT,'synthetic round failure'); END""")
+    execution.run_request(repo.library, 'request')
+    saved = repo.request('request')
+    assert saved['upstream_outcome'] == 'unknown' and saved['steps'][0]['state'] == 'sending'
+    assert not saved['round'].get('responseId') and not saved['round']['responseOutput']
+    assert not repo.snapshot('conversation')['request']['canResume']
+    assert len(calls) == 1

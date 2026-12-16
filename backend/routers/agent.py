@@ -68,17 +68,13 @@ def delete_conversation(conversation_id: str, request: Request):
 
 @router.post("/conversations/{conversation_id}/rounds")
 def create_round(conversation_id: str, payload: AgentRoundCreate, request: Request):
-    result, created = repo(request).create_round(conversation_id, payload)
-    if created:
-        schedule_request(request.app.state.library_path, payload.requestId)
+    result, created = repo(request).create_round(conversation_id, payload, on_commit=schedule_request)
     return JSONResponse(result, status_code=202 if created else 200)
 
 
 @router.post('/conversations/{conversation_id}/prompt-executions')
 def create_prompt_execution(conversation_id: str, payload: AgentPromptExecutionCreate, request: Request):
-    result, created = repo(request).create_prompt_execution(conversation_id, payload)
-    if created:
-        schedule_request(request.app.state.library_path, payload.requestId)
+    result, created = repo(request).create_prompt_execution(conversation_id, payload, on_commit=schedule_request)
     return JSONResponse(result, status_code=202 if created else 200)
 
 

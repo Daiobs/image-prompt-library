@@ -10,6 +10,7 @@ from backend.services.image_download import MAX_IMAGE_BYTES
 MAX_IMAGE_JSON_BYTES = ((MAX_IMAGE_BYTES + 2) // 3) * 4 + 1024 * 1024
 MAX_IMAGE_STREAM_BYTES = MAX_IMAGE_JSON_BYTES * 4
 MAX_STREAM_EVENTS = 64
+PARTIAL_EVENTS = ("image_generation.partial_image", "image_edit.partial_image")
 
 
 class ImageStreamError(ValueError):
@@ -92,9 +93,15 @@ def iter_image_events(response):
                 try:
                     value = json.loads(raw)
                 except (ValueError, UnicodeError):
-                    raise ImageStreamError("invalid_stream", "Image API stream contains invalid JSON") from None
+                    if event not in PARTIAL_EVENTS:
+                        raise ImageStreamError("invalid_stream", "Image API stream contains invalid JSON") from None
+                    value = None
                 if not isinstance(value, dict):
-                    raise ImageStreamError("invalid_stream", "Image API events must be JSON objects")
+                    if event not in PARTIAL_EVENTS:
+                        raise ImageStreamError("invalid_stream", "Image API events must be JSON objects")
+                    # Only the explicit event name proves this is a disposable
+                    # preview. Defer its error until EOF like any missing index.
+                    value = {}
                 yield event or value.get("type", ""), value
             data, event, size = [], "", 0
         elif not line.startswith(":"):

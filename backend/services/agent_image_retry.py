@@ -21,7 +21,7 @@ from backend.services.api_network import ApiNetworkError, create_api_client
 from backend.services.agent_image_inputs import encode_verified_image
 from backend.services.generation_jobs import (
     GenerationJobConflict, GenerationJobRepository, _remember_queue_start, frozen_reference_matches, now, resolve_generation_input_image_path,
-    sanitize_generation_parameters,
+    guard_image_post, sanitize_generation_parameters,
 )
 from backend.services.openai_compatible import OpenAICompatibleConfig, OpenAICompatibleError, OpenAICompatibleProvider, normalize_image_parameters
 from backend.services.providers.registry import image_provider_for_profile
@@ -312,8 +312,9 @@ class AgentImageRetryRepository:
                 root_metadata['latestRetryJobId'] = job_id
                 conn.execute('UPDATE generation_jobs SET metadata=?,updated_at=? WHERE id=?', (encoded(root_metadata), timestamp, root_id))
             agent._touch(conn, body.conversationId)
-        _remember_queue_start(self.library, job_id)
-        return self.receipt(body.retryId, body.conversationId), True
+            retry = self.jobs._job_in_transaction(conn, job_id)
+            _remember_queue_start(self.library, job_id)
+        return {'retryId': body.retryId, 'sourceJobId': source_job_id, 'job': retry}, True
 
 
 def run_agent_image_retry(library, job_id):
@@ -423,13 +424,15 @@ def _run_native_retry(library, job, profile):
         check_owner()
         jobs.record_execution(job.id, phase='generating', preparationMs=timing.elapsed(started))
         payload = None
-        with create_api_client(profile, timeout=httpx.Timeout(profile['timeout'], connect=min(10, profile['timeout']))) as client:
+        timeout = httpx.Timeout(profile['timeout'], connect=min(10, profile['timeout']))
+        with create_api_client(profile, timeout=timeout) as client, jobs.image_dispatch(job):
             if confirmed_recipe:
                 from backend.services.agent_recipe_execution import record_recipe_dispatch
                 if (content[0]['text'] != confirmed_recipe['prompt']
                         or source_hashes != [reference['sha256'] for reference in confirmed_recipe['references']]):
                     raise AgentError('reference_missing', '原配方图片已改变；未调用图片接口。', 400)
                 record_recipe_dispatch(library, job)
+            guard_image_post(client)
             provider_started = timing.monotonic()
             with response_stream(client, 'POST', profile['base_url'].rstrip('/') + '/responses', is_complete=lambda: payload is not None, text_provider=text_provider_for_profile(profile),
                                  headers={'Authorization': 'Bearer ' + profile['api_key']}, json=body) as response:

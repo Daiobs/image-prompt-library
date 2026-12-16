@@ -153,6 +153,8 @@ def test_sse_partial_and_completion_across_chunks(config, edits, separator):
 @pytest.mark.parametrize("wire,category", [
     (b"data: [DONE]\n\n", "incomplete_stream"),
     (b"data: broken\n\n", "invalid_stream"),
+    (b"event: image_generation.completed\ndata: broken\n\n", "invalid_stream"),
+    (b"event: image_generation.partial_image\ndata: broken\n\n", "invalid_stream"),
     (b"data: []\n\n", "invalid_stream"),
     (b"data: \xff\n\n", "invalid_stream"),
     (event("image_generation.completed", {}), "missing_image"),
@@ -170,6 +172,36 @@ def test_invalid_streams_fail_once_without_success_or_retry(config, wire, catego
             OpenAICompatibleProvider(config, client).generate("Synthetic", {})
     assert caught.value.diagnostics["category"] == category and len(calls) == 1
     assert "synthetic-secret" not in str(caught.value)
+
+
+@pytest.mark.parametrize("partial_count", [0, 1])
+@pytest.mark.parametrize("malformed", [
+    b"event: image_generation.partial_image\ndata: broken\n\n",
+    b"event: image_edit.partial_image\ndata: []\n\n",
+    {"partial_image_index": True, "b64_json": encoded()},
+    {"partial_image_index": 0, "b64_json": ""},
+    {"partial_image_index": 0, "b64_json": "YWJj"},
+])
+def test_damaged_preview_cannot_preempt_a_valid_paid_result(config, partial_count, malformed):
+    from backend.schemas import GenerationJobCreate
+    from backend.services.generation_jobs import GenerationJobRepository
+
+    config.save({"stream": True, "partial_images": partial_count})
+    repo = GenerationJobRepository(config.library_path)
+    job = repo.create_job(GenerationJobCreate(provider="openai_compatible", prompt_text="Synthetic"))
+    wire = malformed if isinstance(malformed, bytes) else event("image_generation.partial_image", malformed)
+    wire += event("image_generation.completed", {"b64_json": encoded()})
+    calls = []
+
+    def reply(request):
+        calls.append(request.method)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Chunks(wire))
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        OpenAICompatibleProvider(config, client).run_job(config.library_path, job.id)
+    result = repo.get_job(job.id)
+    assert result.status == "succeeded" and calls == ["POST"]
+    assert (config.library_path / result.result_path).read_bytes() == image_bytes()
 
 
 def test_sse_error_preserves_only_safe_moderation_and_no_retry(config):

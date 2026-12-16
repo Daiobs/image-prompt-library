@@ -104,6 +104,32 @@ def _require_active(repo, request):
         raise AgentError("interrupted", "后端已停止，本轮未自动重发。")
 
 
+def _register_client(repo, key, client, *, job=None):
+    """A stop can precede registration or race expensive request encoding."""
+    def before_send(_request):
+        # HTTPX runs this after building the request, just before transport.
+        # Never hold a writer transaction or the registry lock across I/O.
+        with connect(repo.library) as conn:
+            row = conn.execute("SELECT state,stop_requested FROM agent_requests WHERE id=?", (key[1],)).fetchone()
+            try:
+                _require_active(repo, row)
+            except AgentError as exc:
+                if job is None:
+                    raise
+                # Image adapters preserve cancellation conflicts, but would
+                # otherwise report an Agent stop as a network failure.
+                from backend.services.generation_jobs import GenerationJobConflict
+                raise GenerationJobConflict(exc.message) from None
+        # Hybrid uses the shared Images adapter's job guard. Native batch
+        # calls go through Responses and need their own child check.
+        if job is not None and job.provider == "agent_native_batch":
+            repo.jobs.assert_dispatch_allowed(job)
+
+    client.event_hooks["request"].append(before_send)
+    with _lock:
+        _clients[key] = client
+
+
 def _wait_for_image_jobs(repo, request_id, job_ids, *, record_phase=False):
     """Poll only this batch and live request flags, without reloading the transcript."""
     placeholders = ",".join("?" for _ in job_ids)
@@ -434,10 +460,7 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
             measured.event(receiving=True)
             record_model(payload)
             repo.record_response_details(request_id, step, payload, secrets=[secret])
-        # Persist finality before optional diagnostics. A later timing write
-        # cannot erase this valid terminal receipt or make it replayable.
         with suppress(sqlite3.Error):
-            repo.update(request_id, outcome='known')
             measured.finish(completed=True)
         result_started = timing.monotonic()
         for item in output if "output" in payload else pending_native_images.values():
@@ -446,9 +469,12 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
                 job = native_image(repo, request_id, step, item, refs, [secret], native_context=native_context, terminal=True, request_snapshot=request)
                 if duration is not None and job:
                     repo.jobs.record_execution(job.id, providerMs=duration)
-        if "output" in payload:
-            combined = output_state.complete(output)
-            repo.update(request_id, output=combined, text=output_text(combined))
+        # A sparse SSE terminal confirms the items already received. Commit
+        # the sanitized step and its round before returning to the worker.
+        combined = (output_state.complete(output) if "output" in payload else
+                    merge_output(output_state.base_output, output_state.current_output))
+        repo.complete_response(request_id, step, output=output_state.current_output,
+                               response_id=redact(payload.get("id"), [secret]), combined=combined, text=output_text(combined))
         repo.record_execution(request_id, add=True, resultProcessingMs=timing.elapsed(result_started))
         return payload
 
@@ -470,9 +496,8 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
             raise
     client = create_api_client(profile, timeout=httpx.Timeout(profile["timeout"], connect=min(10, profile["timeout"])))
     key = key_for(repo.library, request_id)
-    with _lock:
-        _clients[key] = client
     try:
+        _register_client(repo, key, client)
         repo.record_response_details(request_id, step)
         for skill in [*foundations, *reused_skills]:
             repo.record_skill_read(request_id, skill, preloaded=skill in foundations and skill not in prior_preloads)
@@ -597,7 +622,8 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
         final = output_state.current_output
         # Completion may omit output; current_output retains the streamed items.
         # Some gateways send public summaries in output-item events only.
-        repo.record_response_details(request_id, step, {**completed, "output": final}, secrets=[secret])
+        with suppress(sqlite3.Error):
+            repo.record_response_details(request_id, step, {**completed, "output": final}, secrets=[secret])
         return final, redact(completed.get("id"), [secret])
     finally:
         try:
@@ -901,17 +927,10 @@ def run_request(library, request_id):
                         check_active(repo, request_id)
                     acquired = True
                 check_active(repo, request_id)
-                output, response_id = call_responses(repo, request_id, step, refs)
+                call_responses(repo, request_id, step, refs)
             finally:
                 if acquired:
                     _provider_slots.release()
-            with connect(repo.library) as conn:
-                conn.execute("UPDATE agent_steps SET state='completed',output=?,response_id=? WHERE request_id=? AND step=?", (encoded(output), response_id, request_id, step))
-            result_started = timing.monotonic()
-            request = repo.request(request_id)
-            combined = merge_output(request["round"]["responseOutput"], output)
-            repo.update(request_id, output=combined, text=output_text(combined), response_id=response_id, outcome="known")
-            repo.record_execution(request_id, add=True, resultProcessingMs=timing.elapsed(result_started))
     except Exception as exc:
         if isinstance(exc, ApiNetworkError):
             repo.update(request_id, outcome="known")
@@ -983,9 +1002,8 @@ def run_compatible_agent_job(library, job_id):
                 return dict(profile)
         client = create_api_client(profile, timeout=profile["timeout"])
         key = (*key_for(library, request_id), job_id, uuid4().hex)
-        with _lock:
-            _clients[key] = client
         try:
+            _register_client(repo, key, client, job=job)
             provider_class = type(image_provider_for_profile(profile))
             if link.get('executionKind') == 'prompt_execution':
                 class RecipeProvider(provider_class):
@@ -1056,8 +1074,7 @@ class NativeAgentImageProvider:
                 verify_job_recipe(repo, request, job, input_bytes=recipe_bytes)
             repo.record_response_details(request_id, link.get("step", 1), native_job_id=job_id)
             client = create_api_client(profile, timeout=httpx.Timeout(profile["timeout"], connect=min(10, profile["timeout"])))
-            with _lock:
-                _clients[key] = client
+            _register_client(repo, key, client, job=job)
             payload = None
             repo.jobs.record_execution(job_id, phase='generating', preparationMs=timing.elapsed(preparation_started))
             provider_started = timing.monotonic()

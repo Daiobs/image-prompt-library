@@ -13,7 +13,8 @@ import time
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from io import BytesIO
 from threading import RLock
 
@@ -89,6 +90,30 @@ _RESULT_STAGING_EPOCH = 0
 # In-process origins only. Restarted/evicted jobs have an unknown queue duration;
 # wall-clock timestamps must not be substituted for a monotonic measurement.
 _QUEUE_CLOCKS: OrderedDict[tuple[str, str], float] = OrderedDict()
+_DISPATCH_JOB = ContextVar("generation_dispatch_job", default=None)
+
+
+def _check_image_post(request) -> None:
+    active = _DISPATCH_JOB.get()
+    if active is not None and (request is None or request.method == "POST"):
+        repo, job = active
+        repo.assert_dispatch_allowed(job)
+
+
+def guard_image_post(client) -> None:
+    """Check after HTTPX serializes the request, including large inline images.
+
+    A shared client keeps a stateless hook, never a previous job's identity.
+    Adapters without request hooks check immediately before their send call.
+    """
+    if _DISPATCH_JOB.get() is None:
+        return
+    hooks = getattr(client, "event_hooks", None)
+    if isinstance(hooks, dict) and isinstance(hooks.get("request"), list):
+        if _check_image_post not in hooks["request"]:
+            hooks["request"].append(_check_image_post)
+    else:
+        _check_image_post(None)
 
 
 def _remember_queue_start(library_path: Path, job_id: str) -> None:
@@ -758,13 +783,13 @@ class GenerationJobRepository:
             )
             if created.rowcount != 1:
                 raise GenerationJobConflict("Generation job was not recorded")
+            # Materialize the response before commit. A second connection here
+            # could fail after the durable receipt but before the queue wake.
+            result = self._job_in_transaction(conn, job_id)
+            _remember_queue_start(self.library_path, job_id)
             if connection is None:
                 conn.commit()
-            else:
-                _remember_queue_start(self.library_path, job_id)
-                return self._record_from_row(conn.execute("SELECT * FROM generation_jobs WHERE id=?", (job_id,)).fetchone())
-        _remember_queue_start(self.library_path, job_id)
-        return self.get_job(job_id)
+            return result
 
     def _prepare_library_reference_inputs(self, job_id: str, parameters: dict, *,
                                           created_files: dict[Path, str] | None = None) -> tuple[dict, list[str]]:
@@ -1174,23 +1199,29 @@ class GenerationJobRepository:
 
     def get_job(self, job_id: str) -> GenerationJobRecord:
         with connect(self.library_path) as conn:
-            row = conn.execute("SELECT * FROM generation_jobs WHERE id=?", (job_id,)).fetchone()
-            if row is None:
-                raise KeyError(job_id)
-            return self._record_from_row(row, connection=conn)
+            return self._job_in_transaction(conn, job_id)
+
+    def _job_in_transaction(self, conn, job_id: str) -> GenerationJobRecord:
+        row = conn.execute("SELECT * FROM generation_jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            raise KeyError(job_id)
+        return self._record_from_row(row, connection=conn)
 
     def get_generation_set(self, generation_group_id: str, *, original_only=False) -> GenerationJobSetRecord:
         with connect(self.library_path) as conn:
-            group = conn.execute(
-                "SELECT * FROM generation_sets WHERE generation_group_id=?",
-                (generation_group_id,),
-            ).fetchone()
-            if group is None:
-                raise KeyError(generation_group_id)
-            rows = conn.execute(
-                "SELECT * FROM generation_jobs WHERE generation_group_id=? ORDER BY generation_group_index ASC",
-                (generation_group_id,),
-            ).fetchall()
+            return self._set_in_transaction(conn, generation_group_id, original_only=original_only)
+
+    def _set_in_transaction(self, conn, generation_group_id, *, original_only=False) -> GenerationJobSetRecord:
+        group = conn.execute(
+            "SELECT * FROM generation_sets WHERE generation_group_id=?",
+            (generation_group_id,),
+        ).fetchone()
+        if group is None:
+            raise KeyError(generation_group_id)
+        rows = conn.execute(
+            "SELECT * FROM generation_jobs WHERE generation_group_id=? ORDER BY generation_group_index ASC",
+            (generation_group_id,),
+        ).fetchall()
         if original_only:
             rows = [row for row in rows if not _from_json(row["metadata"], {}).get("retry_of_generation_job_id")]
             if [row["generation_group_index"] for row in rows] != list(range(1, group["total"] + 1)):
@@ -1576,12 +1607,31 @@ class GenerationJobRepository:
                 """,
                 (timestamp, timestamp, _to_json(metadata), job_id, int(queued_only)),
             )
+            if cursor.rowcount != 1:
+                expected = 'queued' if queued_only else 'queued or failed'
+                raise GenerationJobConflict(f"Generation job must be {expected} before run; current status is {row['status']}")
+            result = self._job_in_transaction(conn, job_id)
             conn.commit()
-        if cursor.rowcount != 1:
-            current = self.get_job(job_id)
-            expected = 'queued' if queued_only else 'queued or failed'
-            raise GenerationJobConflict(f"Generation job must be {expected} before run; current status is {current.status}")
-        return self.get_job(job_id)
+            return result
+
+    def assert_dispatch_allowed(self, job: GenerationJobRecord) -> None:
+        """A claim can be cancelled while preparing references or credentials."""
+        with connect(self.library_path) as conn:
+            self._assert_result_owner_active(conn, job)
+            if not conn.execute(
+                "SELECT 1 FROM generation_jobs WHERE id=? AND provider=? AND status='running'",
+                (job.id, job.provider),
+            ).fetchone():
+                raise GenerationJobConflict("Generation job is no longer running; no request was sent")
+
+    @contextmanager
+    def image_dispatch(self, job: GenerationJobRecord):
+        self.assert_dispatch_allowed(job)
+        token = _DISPATCH_JOB.set((self, job))
+        try:
+            yield
+        finally:
+            _DISPATCH_JOB.reset(token)
 
     def mark_preflight_failed(self, job_id: str, error: str) -> GenerationJobRecord:
         """Record a rejected, never-dispatched attempt without claiming paid bytes.
@@ -2947,7 +2997,7 @@ class GenerationJobRepository:
             self._check_gallery_retry(conn, row)
         return self._record_from_row(row)
 
-    def _prepare_retry_inputs(self, job, retry_id: str, reason: str) -> tuple[dict, dict]:
+    def _prepare_retry_inputs(self, job, retry_id: str, reason: str, *, created_files=None) -> tuple[dict, dict]:
         parameters = sanitize_generation_parameters(job.parameters)
         specs = parameters.get("input_images")
         if job.provider == "openai_compatible":
@@ -2964,7 +3014,8 @@ class GenerationJobRepository:
                 spec = dict(raw)
                 if spec.get("source") == "library" and not spec.get("result_path"):
                     # Pre-snapshot jobs only carried a Library ID.
-                    prepared, _ = self._prepare_library_reference_inputs(retry_id, {"input_images": [spec]})
+                    prepared, _ = self._prepare_library_reference_inputs(
+                        retry_id, {"input_images": [spec]}, created_files=created_files)
                     spec = prepared["input_images"][0]
                 elif spec.get("source") != "library" and spec.get("data_url"):
                     # Legacy uploads always sent their inline pixels first.
@@ -2973,7 +3024,8 @@ class GenerationJobRepository:
                         spec.pop(key, None)
                 inputs.append(spec)
             parameters["input_images"] = inputs
-        prepared, copies = self._prepare_reference_input_clones(retry_id, parameters, retry_of=job.id)
+        prepared, copies = self._prepare_reference_input_clones(
+            retry_id, parameters, retry_of=job.id, created_files=created_files)
         metadata = {"retry_of_generation_job_id": job.id, "retry_reason": reason}
         for key in ("gallery_edit", "_queued_target"):
             if key in job.metadata:
@@ -2986,13 +3038,14 @@ class GenerationJobRepository:
         self.assert_no_local_result_pending(job_id)
         retry_id = new_id("gen")
         timestamp = now()
-        inserted = False
+        created_files = {}
         try:
             job = self._gallery_retry_source(job_id)
             if job.status != "failed":
                 raise GenerationJobConflict(f"Only failed generation jobs can be retried; current status is {job.status}")
             job = self._restore_compatible_request(job)
-            prepared_parameters, retry_metadata = self._prepare_retry_inputs(job, retry_id, "failed_retry")
+            prepared_parameters, retry_metadata = self._prepare_retry_inputs(
+                job, retry_id, "failed_retry", created_files=created_files)
             with connect(self.library_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 current = conn.execute("SELECT * FROM generation_jobs WHERE id=?", (job_id,)).fetchone()
@@ -3055,12 +3108,12 @@ class GenerationJobRepository:
                         timestamp,
                     ),
                 )
+                result = self._job_in_transaction(conn, retry_id)
                 conn.commit()
-            inserted = True
-            return self.get_job(retry_id)
+                return result
         except Exception:
-            if not inserted:
-                self._cleanup_generation_reference_clones(retry_id)
+            if created_files:
+                self._cleanup_uncommitted_job(retry_id, created_files)
             raise
 
     def discard_and_retry_job(self, job_id: str) -> GenerationJobRetryResult:
@@ -3206,22 +3259,16 @@ class GenerationJobRepository:
         self._verify_recipe_uploads(parameters)
         queue_metadata.update(self._gallery_edit(payload.mode, parameters))
         prepared_rows = []
-        job_ids: list[str] = []
-        preexisting_reference_paths: dict[str, set[Path]] = {}
+        created_files: dict[str, dict[Path, str]] = {}
         timestamp = now()
         try:
             for index in range(1, count + 1):
                 job_id = new_id("gen")
-                job_ids.append(job_id)
-                reference_root = self.library_path / GENERATION_REFERENCE_ROOT / job_id
-                if reference_root.is_dir() and not reference_root.is_symlink():
-                    preexisting_reference_paths[job_id] = {
-                        path for path in reference_root.rglob("*")
-                    }
-                else:
-                    preexisting_reference_paths[job_id] = set()
-                prepared_parameters, library_reference_ids = self._prepare_library_reference_inputs(job_id, parameters)
-                prepared_parameters, reference_image_copies = self._prepare_reference_input_clones(job_id, prepared_parameters, **({"persist_inline": True} if payload.provider == "openai_compatible" else {}))
+                owned = created_files.setdefault(job_id, {})
+                prepared_parameters, library_reference_ids = self._prepare_library_reference_inputs(
+                    job_id, parameters, created_files=owned)
+                prepared_parameters, reference_image_copies = self._prepare_reference_input_clones(
+                    job_id, prepared_parameters, persist_inline=payload.provider == "openai_compatible", created_files=owned)
                 prepared_parameters = sanitize_generation_parameters(prepared_parameters)
                 metadata = {"reference_image_copies": reference_image_copies} if reference_image_copies else {}
                 metadata.update(queue_metadata)
@@ -3264,30 +3311,14 @@ class GenerationJobRepository:
                 )
                 if group.rowcount != 1 or members.rowcount != count:
                     raise GenerationJobConflict("Incomplete generation set was not recorded")
+                result = self._set_in_transaction(conn, generation_group_id, original_only=True)
                 conn.commit()
+                return result
         except Exception:
-            for job_id in job_ids:
-                self._cleanup_generation_reference_clones(job_id, preserve_paths=preexisting_reference_paths.get(job_id, set()))
+            for job_id, owned in created_files.items():
+                if owned:
+                    self._cleanup_uncommitted_job(job_id, owned)
             raise
-        return self.get_generation_set(generation_group_id, original_only=submission is not None)
-
-    def _cleanup_generation_reference_clones(self, job_id: str, *, preserve_paths: set[Path] | None = None) -> None:
-        preserved = preserve_paths or set()
-        root = self.library_path / GENERATION_REFERENCE_ROOT / job_id
-        if not root.is_dir() or root.is_symlink():
-            return
-        for path in sorted(root.rglob("*"), key=lambda value: len(value.parts), reverse=True):
-            if path in preserved or path.is_symlink() or not path.is_file():
-                continue
-            with suppress(OSError):
-                path.unlink()
-        for path in sorted(root.rglob("*"), key=lambda value: len(value.parts), reverse=True):
-            if path in preserved or path.is_symlink() or not path.is_dir():
-                continue
-            with suppress(OSError):
-                path.rmdir()
-        with suppress(OSError):
-            root.rmdir()
 
     def cancel_active_jobs(self) -> int:
         """Cancel every queued or running job in one database update."""

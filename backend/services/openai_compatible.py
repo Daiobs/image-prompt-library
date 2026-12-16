@@ -19,12 +19,12 @@ from PIL import Image
 
 from backend.config import resolve_openai_compatible_config_path
 from backend.services.generation_jobs import (
-    GenerationJobConflict, GenerationJobRepository, compatible_input_specs, frozen_reference_matches,
+    GenerationJobConflict, GenerationJobRepository, compatible_input_specs, frozen_reference_matches, guard_image_post,
     resolve_generation_input_image_path,
 )
 from backend.services.image_store import MAX_IMAGE_PIXELS
 from backend.services.image_download import download_image, ImageDownloadError, MAX_IMAGE_BYTES
-from backend.services.image_api_stream import ImageStreamError, iter_image_events, read_json_response
+from backend.services.image_api_stream import PARTIAL_EVENTS, ImageStreamError, iter_image_events, read_json_response
 from backend.services.agent_diagnostics import safe_diagnostics, network_configuration_diagnostics
 from backend.services.api_network import (
     NETWORK_DEFAULTS, ApiNetworkError, create_api_client, public_network_settings,
@@ -678,6 +678,7 @@ class OpenAICompatibleProvider:
             client = client or create_api_client(settings, timeout=settings["timeout"])
             kwargs = {"data": {k: (str(v).lower() if type(v) is bool else str(v)) for k, v in payload.items()}, "files": [("image" if preset == 'muse' else "image[]", item) for item in inputs]} if inputs else {"json": payload}
             accept = "text/event-stream, application/json" if transport["stream"] else "application/json"
+            guard_image_post(client)
             http_started = time.monotonic()
             with client.stream("POST", url, headers={"Authorization": "Bearer " + settings["api_key"], "Accept": accept},
                                timeout=settings["timeout"], follow_redirects=False, **kwargs) as response:
@@ -693,7 +694,7 @@ class OpenAICompatibleProvider:
                     body = read_json_response(response)
                     diagnostics["response_transport"] = "json"
                 diagnostics['provider_ms'] = round((time.monotonic() - http_started) * 1000, 3)
-        except OpenAICompatibleError:
+        except (OpenAICompatibleError, GenerationJobConflict):
             raise
         except ApiNetworkError as error:
             diagnostics.update(network_configuration_diagnostics(error.message))
@@ -789,25 +790,29 @@ class OpenAICompatibleProvider:
     @staticmethod
     def _stream_body(response, on_partial, partial_count, fail):
         seen = set()
+        preview_error = None
         for event, value in iter_image_events(response):
             if value.get("error") or event == "error":
                 return {"error": value.get("error") or value, "request_id": value.get("request_id")}
-            if event in ("image_generation.partial_image", "image_edit.partial_image"):
+            if event in PARTIAL_EVENTS:
                 index = value.get("partial_image_index")
                 if type(index) is not int or not 0 <= index < 3:
-                    fail("invalid_stream", "Image API partial image index is invalid")
-                if index in seen:
+                    preview_error = ("invalid_stream", "Image API partial image index is invalid")
                     continue
-                seen.add(index)
+                if index in seen or index >= partial_count:
+                    continue
                 encoded = value.get("b64_json")
                 if not isinstance(encoded, str) or not encoded or len(encoded) > ((MAX_IMAGE_BYTES + 2) // 3) * 4:
-                    fail("invalid_stream", "Image API partial image data is missing or exceeds the size limit")
+                    preview_error = ("invalid_stream", "Image API partial image data is missing or exceeds the size limit")
+                    continue
                 try:
                     data = base64.b64decode(encoded, validate=True)
                     decoded = _inspect_image(data, details=True)
                 except (ValueError, TypeError, OpenAICompatibleError):
-                    fail("image_decode", "Image API partial image did not decode to a supported safe image")
-                if on_partial is not None and index < partial_count:
+                    preview_error = ("image_decode", "Image API partial image did not decode to a supported safe image")
+                    continue
+                seen.add(index)
+                if on_partial is not None:
                     try:
                         on_partial(data, {"width": decoded["width"], "height": decoded["height"],
                                           "partial_image_index": index, "output_format": decoded["format"].lower()})
@@ -820,6 +825,10 @@ class OpenAICompatibleProvider:
                     fail("missing_image", "Image API completion did not contain a final image")
                 # Reuse exactly the same final-image validation and metadata path as JSON.
                 return {**{key: item for key, item in value.items() if key != "b64_json"}, "data": [value]}
+        # A preview cannot decide the outcome of a paid POST. Only report its
+        # diagnostic at EOF when no final result or explicit error superseded it.
+        if preview_error:
+            fail(*preview_error)
         fail("incomplete_stream", "Image API stream ended without a completed image; upstream outcome and billing are unknown, check service logs before resubmitting")
 
     def run_job(self, library_path, job_id):
