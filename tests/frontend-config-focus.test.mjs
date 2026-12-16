@@ -76,19 +76,27 @@ for (const mixed of [false, true]) {
       api: { cleanupPreview: async () => preview, applyCleanup: async payload => {
         requests.push(payload);
         const remaining = mixed ? repairs : [{ image_id: 'repair', reason: 'missing_image_file' }];
-        return { ...preview, broken_image_records: remaining, removed_broken_image_records: Number(mixed), removed_unreferenced_files: 0 };
+        return { ...preview, broken_image_records: remaining, removed_broken_image_records: Number(payload.remove_broken_image_records), removed_unreferenced_files: 0 };
       } },
     });
     h.show(); await h.flush();
     await h.find('previewCleanup').onClick(); await h.flush();
     assert.ok(h.find('repair 1') && h.find('keep 1'));
-    const apply = h.find(mixed ? 'applyCleanup' : 'repairImages');
+    const apply = h.find('repairImages');
+    assert.equal(Boolean(h.find('applyCleanup')), mixed);
     await apply.onClick();
     assert.deepEqual(requests, []);
-    assert.equal(messages[0], mixed ? 'repair 1\nremove 1' : 'repair 1');
+    assert.equal(messages[0], 'repair 1');
     await apply.onClick(); await h.flush();
-    assert.deepEqual(requests, [{ preview_token: 'preview', remove_broken_image_records: true, remove_unreferenced_files: false }]);
-    assert.ok(h.find(mixed ? 'cleanupRepairPending cleanupDone' : 'cleanupRepairPending'));
+    assert.deepEqual(requests, [{ preview_token: 'preview', repair_missing_derivatives: true,
+      remove_broken_image_records: false, remove_unreferenced_files: false }]);
+    assert.ok(h.find('cleanupRepairPending'));
+    if (!mixed) {
+      await h.find('applyCleanup').onClick(); await h.flush();
+      assert.equal(messages.at(-1), 'remove 1');
+      assert.deepEqual(requests[1], { preview_token: 'preview', repair_missing_derivatives: false,
+        remove_broken_image_records: true, remove_unreferenced_files: false });
+    }
   });
 }
 

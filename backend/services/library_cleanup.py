@@ -76,11 +76,15 @@ class LibraryCleanupService:
         )
         return preview.model_copy(update={"preview_token": self._preview_token(preview)})
 
-    def apply(self, preview: CleanupPreview, *, remove_broken_image_records: bool, remove_unreferenced_files: bool) -> CleanupApplyResult:
+    def apply(self, preview: CleanupPreview, *, remove_broken_image_records: bool, remove_unreferenced_files: bool,
+              repair_missing_derivatives: bool | None = None) -> CleanupApplyResult:
         removed_records = 0
         removed_files = 0
 
-        if remove_broken_image_records and preview.broken_image_records:
+        # Older callers used a single flag for all record maintenance.
+        if repair_missing_derivatives is None:
+            repair_missing_derivatives = remove_broken_image_records
+        if repair_missing_derivatives and preview.broken_image_records:
             with connect(self.library_path) as conn:
                 # Reuse one ownership scan across repairs only while no other
                 # connection has committed. This connection only publishes files
@@ -93,6 +97,8 @@ class LibraryCleanupService:
                     if record.reason == "missing_derivative":
                         self._repair_derivatives(conn, record, owners_for_version)
                         conn.commit()
+        if remove_broken_image_records and preview.broken_image_records:
+            with connect(self.library_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 for record in preview.broken_image_records:
                     # A preview for a derivative never authorizes deleting the

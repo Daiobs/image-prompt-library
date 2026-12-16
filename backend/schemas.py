@@ -312,6 +312,7 @@ class CleanupPreview(BaseModel):
 
 class CleanupApplyRequest(BaseModel):
     preview_token: str
+    repair_missing_derivatives: bool | None = None
     remove_broken_image_records: bool = False
     remove_unreferenced_files: bool = False
 
