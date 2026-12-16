@@ -39,7 +39,7 @@ function harness(t, options = {}) {
     if (props.ref) props.ref.current = props.id === 'config-drawer' ? drawer : props.className === 'panel-close' ? closeButton : props.className === 'setting-group provider-section' ? providers : { scrollTop: 0 };
     return { type, props };
   };
-  const api = { config: async () => ({}), generationProviders: async () => [] };
+  const api = { config: async () => ({}), generationProviders: async () => [], ...options.api };
   const deps = {
     react: hooks, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' },
     'lucide-react': new Proxy({}, { get: (_, key) => key }),
@@ -50,15 +50,46 @@ function harness(t, options = {}) {
   for (const path of ['./ApiConnectionsSettings', './BrowserCaptureSettings', './CaptureOrganizerSettings', './settings/GeneralSettings', './settings/AgentSettings']) deps[path] = { default: 'stub' };
   const win = { requestAnimationFrame: cb => { frames.set(++frameId, cb); return frameId; }, cancelAnimationFrame: id => frames.delete(id), matchMedia: () => ({ matches: false }) };
   const module = { exports: {} };
-  new Function('require', 'module', 'exports', 'window', 'document', 'location', 'HTMLElement', compiled)(name => { assert.ok(name in deps, name); return deps[name]; }, module, module.exports, win, doc, { search: '' }, Element);
+  new Function('require', 'module', 'exports', 'window', 'document', 'location', 'HTMLElement', 'confirm', compiled)(name => { assert.ok(name in deps, name); return deps[name]; }, module, module.exports, win, doc, { search: '' }, Element, options.confirm);
   const Component = module.exports.default;
-  const tLabel = key => key;
+  const tLabel = key => options.labels?.[key] ?? key;
   const render = () => { dirty = false; cursor = 0; tree = Component({ open, focusProviders: options.focusProviders, focusSection: options.focusSection, t: tLabel, onClose: () => { closed++; }, uiLanguage: 'zh_hans', preferredLanguage: 'origin', appearance: 'pure_white', defaultAiProvider: 'openai_compatible' }); effects.splice(0).forEach(effect => effect()); };
   const flush = async () => { for (let i = 0; i < 10; i++) { if (dirty) render(); await Promise.resolve(); } };
   const all = node => node && typeof node === 'object' ? [node, ...[node.props?.children].flat(Infinity).flatMap(all)] : [];
   render();
   t.after(() => slots.forEach(slot => slot?.cleanup?.()));
-  return { doc, drawer, closeButton, providers, editor, Element, flush, get closed() { return closed; }, get pendingFrames() { return frames.size; }, show() { open = true; render(); }, hide() { open = false; render(); }, runFrames() { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(callback => callback()); }, key(event) { all(tree).find(node => node.props?.id === 'config-drawer').props.onKeyDown(event); } };
+  return { doc, drawer, closeButton, providers, editor, Element, flush,
+    find: label => all(tree).find(node => node.props?.children === label)?.props,
+    get closed() { return closed; }, get pendingFrames() { return frames.size; }, show() { open = true; render(); }, hide() { open = false; render(); }, runFrames() { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(callback => callback()); }, key(event) { all(tree).find(node => node.props?.id === 'config-drawer').props.onKeyDown(event); } };
+}
+
+for (const mixed of [false, true]) {
+  test(`library cleanup separates repairs from removal consent (mixed=${mixed})`, async t => {
+    const repairs = [{ image_id: 'repair', reason: 'missing_derivative' }];
+    const preview = { preview_token: 'preview', unreferenced_files: [], broken_image_records: [
+      ...repairs, { reason: 'unsafe_derivative' }, ...(mixed ? [{ reason: 'missing_image_file' }] : []),
+    ] };
+    const messages = [], requests = [];
+    const h = harness(t, {
+      focusSection: 'data', labels: { cleanupRepairs: 'repair ${count}', cleanupReview: 'keep ${count}', cleanupConfirmation: 'remove ${broken}' },
+      confirm: message => messages.push(message) > 1,
+      api: { cleanupPreview: async () => preview, applyCleanup: async payload => {
+        requests.push(payload);
+        const remaining = mixed ? repairs : [{ image_id: 'repair', reason: 'missing_image_file' }];
+        return { ...preview, broken_image_records: remaining, removed_broken_image_records: Number(mixed), removed_unreferenced_files: 0 };
+      } },
+    });
+    h.show(); await h.flush();
+    await h.find('previewCleanup').onClick(); await h.flush();
+    assert.ok(h.find('repair 1') && h.find('keep 1'));
+    const apply = h.find(mixed ? 'applyCleanup' : 'repairImages');
+    await apply.onClick();
+    assert.deepEqual(requests, []);
+    assert.equal(messages[0], mixed ? 'repair 1\nremove 1' : 'repair 1');
+    await apply.onClick(); await h.flush();
+    assert.deepEqual(requests, [{ preview_token: 'preview', remove_broken_image_records: true, remove_unreferenced_files: false }]);
+    assert.ok(h.find(mixed ? 'cleanupRepairPending cleanupDone' : 'cleanupRepairPending'));
+  });
 }
 
 test('production settings drawer retries rejected first-frame focus when opening motion ends and Escape can close it', async t => {
