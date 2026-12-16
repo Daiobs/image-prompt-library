@@ -950,7 +950,9 @@ def run_request(library, request_id):
         else:
             code = 'local_result_pending' if local_pending else exc.code if isinstance(exc, AgentError) else "network_configuration" if isinstance(exc, ApiNetworkError) else "upstream_outcome_unknown" if request["upstream_outcome"] == "unknown" else "upstream_error"
             message = '图片已取得，本地保存记录待恢复；请检查原结果，不要重新生成。' if local_pending else exc.message if isinstance(exc, (AgentError, ApiNetworkError)) else "Agent 请求未完成；原请求不会自动重试。"
-            state = "interrupted" if code == "interrupted" and request["upstream_outcome"] != "unknown" else "unknown" if request["upstream_outcome"] == "unknown" else "failed"
+            outcome = "known" if isinstance(exc, TerminalResponseError) and not local_pending else None
+            unknown = (outcome or request["upstream_outcome"]) == "unknown"
+            state = "unknown" if unknown else "interrupted" if code == "interrupted" else "failed"
             error = {"code": code, "message": message, 'diagnostics': exception_diagnostics(exc)}
             if isinstance(exc, TerminalResponseError):
                 # Save the decision with the failure, independent of optional
@@ -958,7 +960,8 @@ def run_request(library, request_id):
                 error['responseTerminal'] = True
             # Preserve earlier messages and tool receipts in responseOutput,
             # without publishing their drafts as an answer to this request.
-            repo.update(request_id, state=state, error=error, text='' if code == 'missing_final_answer' else None)
+            repo.update(request_id, state=state, error=error, outcome=outcome,
+                        text='' if code == 'missing_final_answer' else None)
         # Optional diagnostics are last. Even another instrumentation error
         # must leave the request and its claimed jobs in durable terminal states.
         for jid in failed_native:

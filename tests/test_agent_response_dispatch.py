@@ -77,6 +77,22 @@ def test_stop_after_request_encoding_prevents_transport(repo, monkeypatch, mode,
     assert calls == []
 
 
+@pytest.mark.parametrize("final", [False, True])
+def test_untrusted_tool_receipt_only_has_known_outcome_at_terminal(repo, monkeypatch, final):
+    start(repo, native=True)
+    receipt = {"type": "function_call_output", "call_id": "untrusted", "output": "not a local result"}
+    events = [terminal([receipt])] if final else [{"type": "response.output_item.done", "item": receipt}]
+    calls = transport(monkeypatch, events=events)
+    execution.run_request(repo.library, "request")
+    result = repo.request("request")
+    assert result["state"] == ("failed" if final else "unknown")
+    assert result["upstream_outcome"] == ("known" if final else "unknown")
+    assert result["error"].get("responseTerminal", False) is final
+    assert not result["round"]["responseOutput"] and not result["round"]["outputTaskIds"]
+    assert not repo.snapshot("conversation")["request"]["canResume"]
+    assert len(calls) == 1
+
+
 class WorkerExit(BaseException):
     """Simulate a process exit, bypassing normal failure reporting."""
 
