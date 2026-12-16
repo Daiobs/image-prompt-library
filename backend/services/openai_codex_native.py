@@ -28,7 +28,7 @@ from PIL import Image, UnidentifiedImageError
 
 from backend.config import resolve_auth_path, resolve_config_path, validate_app_owned_paths
 from backend.services.agent_diagnostics import HTTP_TIMEOUT_STATUSES, oauth_image_failure
-from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, frozen_reference_matches, resolve_generation_input_image_path, sanitize_generation_error
+from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, frozen_reference_matches, guard_image_post, resolve_generation_input_image_path, sanitize_generation_error
 from backend.services.image_store import MAX_IMAGE_PIXELS
 
 PROVIDER_ID = "openai_codex_oauth_native"
@@ -783,14 +783,15 @@ class OpenAICodexNativeProvider:
             quality = normalize_codex_quality(parameters.get("quality"))
             image_model = normalize_codex_image_model(job.model or parameters.get("image_model"))
             input_images = self._input_image_data_urls(job, Path(library_path))
-            result_category = None
-            image_b64, reported = self._collect_image(
-                effective_prompt,
-                size=size,
-                quality=quality,
-                image_model=image_model,
-                input_images=input_images,
-            )
+            with repo.image_dispatch(job):
+                result_category = None
+                image_b64, reported = self._collect_image(
+                    effective_prompt,
+                    size=size,
+                    quality=quality,
+                    image_model=image_model,
+                    input_images=input_images,
+                )
             result_category = "base64_decode"
             try:
                 image_bytes = base64.b64decode(image_b64, validate=True)
@@ -988,6 +989,7 @@ class OpenAICodexNativeProvider:
         # Direct Images returns the final result without streaming progress.
         # Give generation more read time without extending connect/write waits.
         with httpx.Client(timeout=httpx.Timeout(min(self.timeout, 120.0), read=self.timeout)) as client:
+            guard_image_post(client)
             response = client.post(f"{CODEX_BASE_URL}/{endpoint}", headers=headers, json=payload)
         if response.status_code != 200:
             message = _codex_response_error_message(response, api="Images")

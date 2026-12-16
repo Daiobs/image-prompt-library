@@ -1,6 +1,7 @@
 import type { UiLanguage } from '../types';
 export type { UiLanguage } from '../types';
 type TranslationKey =
+  | 'cleanupRepairs' | 'cleanupReview' | 'repairImages' | 'cleanupRepairDone' | 'cleanupRepairPending'
   | 'libraryCardLayout' | 'libraryVerticalLayout' | 'libraryHorizontalLayout'
   | 'editorPasteDestination' | 'editorResultImage' | 'editorReferenceImage'
   | 'itemImagesChanged' | 'reloadItemImages'
@@ -77,6 +78,9 @@ export function normalizeUiLanguage(value?: string | null): UiLanguage {
 
 const TRANSLATIONS: Record<UiLanguage, Record<TranslationKey, string>> = {
   zh_hant: {
+    cleanupRepairs: '將嘗試為 ${count} 張圖片補齊縮圖或預覽圖，保留原圖與記錄。',
+    cleanupReview: '有 ${count} 張圖片的路徑需要核對，將保留這些記錄。', repairImages: '補齊縮圖與預覽圖',
+    cleanupRepairDone: '已重新檢查，沒有缺失的縮圖或預覽圖。', cleanupRepairPending: '仍有縮圖或預覽圖無法補齊，請檢查原圖和儲存位置。',
     libraryCardLayout: '排列', libraryVerticalLayout: '縱向', libraryHorizontalLayout: '橫向',
     editorPasteDestination: '貼上到', editorResultImage: '完成圖片', editorReferenceImage: '參考圖片',
     itemImagesChanged: '其他地方已修改圖片。請重新載入圖片並核對順序和移除項目。文字草稿及待上載圖片會保留。',
@@ -218,6 +222,9 @@ const TRANSLATIONS: Record<UiLanguage, Record<TranslationKey, string>> = {
 
   },
   zh_hans: {
+    cleanupRepairs: '将尝试为 ${count} 张图片补齐缩略图或预览图，保留原图和记录。',
+    cleanupReview: '有 ${count} 张图片的路径需要核对，将保留这些记录。', repairImages: '补齐缩略图和预览图',
+    cleanupRepairDone: '已重新检查，没有缺失的缩略图或预览图。', cleanupRepairPending: '仍有缩略图或预览图无法补齐，请检查原图和存储位置。',
     libraryCardLayout: '排列', libraryVerticalLayout: '纵向', libraryHorizontalLayout: '横向',
     editorPasteDestination: '粘贴到', editorResultImage: '完成图片', editorReferenceImage: '参考图片',
     itemImagesChanged: '其他页面已修改图片。请刷新图片列表后重新核对排序和删除项。文字草稿和待上传图片会保留。',
@@ -360,6 +367,9 @@ const TRANSLATIONS: Record<UiLanguage, Record<TranslationKey, string>> = {
 
   },
   en: {
+    cleanupRepairs: 'Try to rebuild missing thumbnails or previews for ${count} images. Originals and records will be kept.',
+    cleanupReview: 'Check the paths for ${count} images. These records will be kept.', repairImages: 'Rebuild thumbnails and previews',
+    cleanupRepairDone: 'Rechecked. No thumbnails or previews are missing.', cleanupRepairPending: 'Some previews are still missing. Check the originals and storage location.',
     libraryCardLayout: 'Arrangement', libraryVerticalLayout: 'Vertical', libraryHorizontalLayout: 'Horizontal',
     editorPasteDestination: 'Paste into', editorResultImage: 'Result image', editorReferenceImage: 'Reference image',
     itemImagesChanged: 'Images changed elsewhere. Reload the list and review the order and removals again. Text drafts and pending uploads will be kept.',

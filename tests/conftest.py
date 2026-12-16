@@ -1,4 +1,25 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import pytest
+
+
+def pytest_configure(config):
+    """Isolate imports before collection, without exporting paths to installers."""
+    from backend import config as settings
+
+    directory = TemporaryDirectory(prefix="ipl-collection-")
+    config.add_cleanup(directory.cleanup)
+    root = Path(directory.name)
+    patch = pytest.MonkeyPatch()
+    config.add_cleanup(patch.undo)
+    for suffix in ("PATH", "AUTH_PATH", "GROK_AUTH_PATH", "CONFIG_PATH", "OPENAI_COMPATIBLE_CONFIG_PATH",
+                   "CAPTURE_CLIENTS_PATH", "CAPTURE_ORGANIZER_CONFIG_PATH"):
+        patch.delenv("IMAGE_PROMPT_LIBRARY_" + suffix, raising=False)
+    patch.setattr(settings, "DEFAULT_LIBRARY_PATH", root / "library")
+    patch.setattr(settings, "DEFAULT_APP_STATE_PATH", root / "state")
+    for name in ("DEFAULT_AUTH_PATH", "DEFAULT_GROK_AUTH_PATH", "DEFAULT_CONFIG_PATH"):
+        patch.setattr(settings, name, settings.DEFAULT_APP_STATE_PATH / getattr(settings, name).name)
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +44,6 @@ def legacy_release_source(tmp_path_factory):
     Real source-maintained installations are covered by test_source_maintenance.
     No production flag disables that policy, and no user library is copied.
     """
-    from pathlib import Path
     import shutil
     source = Path(__file__).resolve().parents[1]
     index = source / "frontend" / "dist" / "index.html"

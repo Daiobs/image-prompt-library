@@ -199,9 +199,10 @@ def test_rejected_single_does_not_leak_files_or_erase_committed_references(repla
     library, client, repo, _ = replay
     body = edit(upload(png("red")))
     with monkeypatch.context() as scoped:
-        scoped.setattr(repo, "get_job", Mock(side_effect=sqlite3.OperationalError("read after commit")))
-        with pytest.raises(sqlite3.OperationalError):
-            repo.create_job(GenerationJobCreate(**body))
+        second_read = Mock(side_effect=sqlite3.OperationalError("read after commit"))
+        scoped.setattr(repo, "get_job", second_read)
+        repo.create_job(GenerationJobCreate(**body))
+        second_read.assert_not_called()
     stored = repo.list_jobs().jobs[0]
     original = library / repo.get_job(stored.id).parameters["input_images"][0]["result_path"]
     broken = edit(upload(png("blue")), {"result_path": "generation-results/missing/missing.png"})

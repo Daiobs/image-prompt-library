@@ -97,6 +97,34 @@ def test_cleanup_apply_removes_only_previewed_safe_records_and_files(tmp_path):
         assert conn.execute("SELECT COUNT(*) FROM images WHERE id=?", (uploaded["id"],)).fetchone()[0] == 1
 
 
+def test_repair_alone_cannot_remove_broken_original_records_or_unreferenced_files(tmp_path):
+    c = client(tmp_path)
+    library = tmp_path / "library"
+    item = c.post("/api/items", json=create_payload()).json()
+    photo = c.post(
+        f"/api/items/{item['id']}/images",
+        data={"role": "result_image"},
+        files={"file": ("result.png", png_bytes(), "image/png")},
+    ).json()
+    thumb = library / photo["thumb_path"]
+    thumb.unlink()
+    extra = library / "originals/extra.png"
+    extra.write_bytes(b"extra")
+    with connect(library) as conn:
+        conn.execute("""INSERT INTO images(id,item_id,original_path,role,created_at)
+                        VALUES('broken',?,'originals/missing.png','reference_image',datetime('now'))""",
+                     (item["id"],))
+    preview = c.get("/api/cleanup/preview").json()
+    result = c.post("/api/cleanup/apply", json={
+        "preview_token": preview["preview_token"], "repair_missing_derivatives": True,
+    }).json()
+    assert thumb.is_file()
+    assert result["removed_broken_image_records"] == result["removed_unreferenced_files"] == 0
+    assert [record["image_id"] for record in result["broken_image_records"]] == ["broken"]
+    assert extra.read_bytes() == b"extra"
+    assert (library / photo["original_path"]).read_bytes() == png_bytes()
+
+
 def test_cleanup_apply_requires_preview_token_before_deleting(tmp_path):
     c = client(tmp_path)
     library = tmp_path / "library"

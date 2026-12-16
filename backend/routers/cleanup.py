@@ -24,6 +24,7 @@ def apply_cleanup(request: Request, payload: CleanupApplyRequest):
         raise HTTPException(409, "Preview cleanup before applying changes")
     result = service(request).apply(
         preview,
+        repair_missing_derivatives=payload.repair_missing_derivatives,
         remove_broken_image_records=payload.remove_broken_image_records,
         remove_unreferenced_files=payload.remove_unreferenced_files,
     )

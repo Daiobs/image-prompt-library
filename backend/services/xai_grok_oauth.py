@@ -16,7 +16,7 @@ from PIL import Image, UnidentifiedImageError
 
 from backend.config import APP_VERSION, resolve_config_path, resolve_grok_auth_path, validate_app_owned_paths
 from backend.services.agent_diagnostics import HTTP_TIMEOUT_STATUSES, oauth_image_failure
-from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, frozen_reference_matches, resolve_generation_input_image_path
+from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, frozen_reference_matches, guard_image_post, resolve_generation_input_image_path
 from backend.services.image_store import MAX_IMAGE_PIXELS
 from backend.services.openai_codex_native import CodexNativeTemporaryError, normalize_title_suggestion, parse_retry_after_seconds
 
@@ -556,14 +556,15 @@ class XaiGrokOAuthProvider:
         result_category = "local_validation"
         try:
             input_images = self._input_image_data_urls(job, Path(library_path))
-            result_category = None
-            image_bytes = self._generate_image(
-                prompt,
-                aspect_ratio,
-                quality=quality,
-                resolution=resolution,
-                input_images=input_images,
-            )
+            with repo.image_dispatch(job):
+                result_category = None
+                image_bytes = self._generate_image(
+                    prompt,
+                    aspect_ratio,
+                    quality=quality,
+                    resolution=resolution,
+                    input_images=input_images,
+                )
             result_category = "image_decode"
             filename = self._image_filename(image_bytes)
             result_category = "internal_error"
@@ -673,6 +674,7 @@ class XaiGrokOAuthProvider:
         client = self.http_client or httpx.Client(timeout=httpx.Timeout(self.timeout))
         try:
             try:
+                guard_image_post(client)
                 response = client.post(
                     endpoint,
                     headers={
