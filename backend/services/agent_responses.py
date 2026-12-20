@@ -223,13 +223,15 @@ class ResponseOutput:
         self.provisional_message_ids = set()
         self.seen_delta_events, self.completed_message_ids = set(), set()
 
-    def _provider_output(self, items):
+    def _provider_output(self, items, *, terminal=False):
         # Client-owned function results are produced by execute_calls, never by
         # the provider. Validate the complete incoming batch before merging, so
         # a forged result cannot skip execution or replace a real base receipt.
         if any(isinstance(item, dict) and item.get('type') == 'function_call_output'
                for item in (items if isinstance(items, list) else [])):
-            raise AgentError('upstream_error', '供应商返回了不受信任的工具回执；本轮已停止，不会自动执行或重发。')
+            # A streamed item alone cannot attest to the final outcome.
+            error = TerminalResponseError if terminal else AgentError
+            raise error('upstream_error', '供应商返回了不受信任的工具回执；本轮已停止，不会自动执行或重发。')
         clean = safe_output(items, self.secrets, error_secrets=self.error_secrets)
         for item in clean:
             item.pop('unverifiedCommentary', None)  # Local review status, never a provider field.
@@ -342,7 +344,7 @@ class ResponseOutput:
         return self.publish([item])
 
     def complete(self, output):
-        clean = self._provider_output(output)
+        clean = self._provider_output(output, terminal=True)
         # Some streams withhold the message ID until response.completed.
         # Only a single unchanged provisional message can be bound this way.
         if len(clean) == len(self.current_output) == 1:

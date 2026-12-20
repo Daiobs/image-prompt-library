@@ -38,7 +38,7 @@ def regenerate(repo, monkeypatch, request_id, *, allowed=False, blocked_code='up
         assert reply.json()['detail']['code'] == blocked_code
 
 
-@pytest.mark.parametrize('status', [408, 504, 524, 429])
+@pytest.mark.parametrize('status', [408, 502, 503, 504, 524, 429])
 def test_native_responses_first_post_preserves_paid_uncertainty(repo, monkeypatch, status):
     set_mode(repo, 'native')
     calls = []

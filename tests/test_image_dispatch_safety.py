@@ -38,7 +38,9 @@ def test_gallery_cannot_bypass_unknown_hybrid_receipt(source, diagnostics, monke
     assert not enqueue and not calls and repo.jobs.list_jobs().total == 1
 
 
-@pytest.mark.parametrize("status, as_json", [(408, True), (504, True), (504, False), (429, True)])
+@pytest.mark.parametrize("status, as_json", [
+    (408, True), (502, False), (503, False), (502, True), (503, True), (504, True), (504, False), (429, True),
+])
 def test_gateway_timeout_cannot_authorize_a_new_paid_job(profiles, status, as_json):
     library, config, repo = profiles
     job = repo.create_job(GenerationJobCreate(provider="openai_compatible", prompt_text="Synthetic"))

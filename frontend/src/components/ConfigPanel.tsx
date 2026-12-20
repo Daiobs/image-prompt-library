@@ -423,12 +423,19 @@ export default function ConfigPanel({
   const restartInstruction = updateInstalled?.requiresManualRestart
     ? t('updateTerminalHelp')
     : t('updateServiceHelp');
-  const brokenImageCount = cleanupPreview?.broken_image_records.length || 0;
+  const imageIssues = cleanupPreview?.broken_image_records ?? [];
+  const brokenImageCount = imageIssues.filter(({ reason }) => reason === 'missing_image_file' || reason === 'unsafe_image_path').length;
+  const repairCount = imageIssues.filter(({ reason }) => reason === 'missing_derivative').length;
+  const reviewCount = imageIssues.length - brokenImageCount - repairCount;
   const unreferencedFileCount = cleanupPreview?.unreferenced_files.length || 0;
-  const cleanupHasWork = brokenImageCount > 0 || unreferencedFileCount > 0;
-  const applyCleanup = async () => {
-    if (!cleanupHasWork || !cleanupPreview || cleanupInFlightRef.current) return;
-    if (!confirm(t('cleanupConfirmation').replace('${broken}', String(brokenImageCount)).replace('${files}', String(unreferencedFileCount)))) return;
+  const hasRemovals = brokenImageCount > 0 || unreferencedFileCount > 0;
+  const cleanupHasWork = hasRemovals || repairCount > 0;
+  const repairSummary = t('cleanupRepairs').replace('${count}', String(repairCount));
+  const applyCleanup = () => runCleanup(false);
+  const runCleanup = async (repair: boolean) => {
+    if (!(repair ? repairCount : hasRemovals) || !cleanupPreview || cleanupInFlightRef.current) return;
+    const removal = t('cleanupConfirmation').replace('${broken}', String(brokenImageCount)).replace('${files}', String(unreferencedFileCount));
+    if (!confirm(repair ? repairSummary : removal)) return;
     cleanupInFlightRef.current = true;
     const requestId = cleanupRequestRef.current + 1;
     cleanupRequestRef.current = requestId;
@@ -437,12 +444,18 @@ export default function ConfigPanel({
     try {
       const result = await api.applyCleanup({
         preview_token: cleanupPreview.preview_token,
-        remove_broken_image_records: brokenImageCount > 0,
-        remove_unreferenced_files: unreferencedFileCount > 0,
+        repair_missing_derivatives: repair,
+        remove_broken_image_records: !repair && brokenImageCount > 0,
+        remove_unreferenced_files: !repair && unreferencedFileCount > 0,
       });
       if (cleanupRequestRef.current === requestId) {
         setCleanupPreview(result);
-        setCleanupMessage(t('cleanupDone').replace('${broken}', String(result.removed_broken_image_records)).replace('${files}', String(result.removed_unreferenced_files)));
+        const removed = t('cleanupDone').replace('${broken}', String(result.removed_broken_image_records)).replace('${files}', String(result.removed_unreferenced_files));
+        // A new issue with the original can hide the missing derivative in the fresh preview.
+        const repairIds = new Set(imageIssues.filter(({ reason }) => reason === 'missing_derivative').map(issue => issue.image_id));
+        const pending = result.broken_image_records.some(({ image_id, reason }) =>
+          repairIds.has(image_id) || reason === 'missing_derivative' || reason === 'unsafe_derivative');
+        setCleanupMessage(repair ? t(pending ? 'cleanupRepairPending' : 'cleanupRepairDone') : removed);
         onLibraryCleanup();
       }
     } catch (err) {
@@ -617,16 +630,19 @@ export default function ConfigPanel({
            <h3>{t('cleanupTitle')}</h3>
            <p className="muted">{t('cleanupHelp')}</p>
            {!cleanupPreview && <p className="cleanup-precheck-state" role="status">{t('cleanupPrecheck')}</p>}
-           {cleanupPreview && cleanupHasWork && (
+           {repairCount > 0 && <p className="muted">{repairSummary}</p>}
+           {reviewCount > 0 && <p role="status">{t('cleanupReview').replace('${count}', String(reviewCount))}</p>}
+           {cleanupPreview && hasRemovals && (
             <div className="cleanup-counts">
               <span><strong>{brokenImageCount}</strong> {t('brokenImageRecords')}</span>
               <span><strong>{unreferencedFileCount}</strong> {t('unreferencedFiles')}</span>
             </div>
           )}
-          {cleanupPreview && !cleanupHasWork && <p className="cleanup-empty-state" role="status">{t('cleanupNoWork')}</p>}
+          {cleanupPreview && !cleanupHasWork && !reviewCount && <p className="cleanup-empty-state" role="status">{t('cleanupNoWork')}</p>}
           <div className="provider-actions">
              <button className="secondary" onClick={loadCleanupPreview} disabled={cleanupBusy}>{cleanupBusy ? t('checking') : t('previewCleanup')}</button>
-             {cleanupPreview && cleanupHasWork && <button className="danger" onClick={applyCleanup} disabled={cleanupBusy}>{t('applyCleanup')}</button>}
+             {repairCount > 0 && <button className="secondary" onClick={() => runCleanup(true)} disabled={cleanupBusy}>{t('repairImages')}</button>}
+             {hasRemovals && <button className="danger" onClick={applyCleanup} disabled={cleanupBusy}>{t('applyCleanup')}</button>}
           </div>
           {cleanupMessage && <p className="provider-message">{cleanupMessage}</p>}
         </section>

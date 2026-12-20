@@ -76,8 +76,9 @@ def run_image_job(provider, library_path, job_id, *, provider_id, error_type,
         if not parameters.get("model"):
             raise error_type("This legacy job has no frozen request model; select a model and create a new task before generating")
         repo.record_execution(job_id, 'generating', preparationMs=(time.monotonic() - preparation_started) * 1000)
-        result = provider.generate(prompt, parameters, inputs,
-            on_partial=lambda data, metadata: repo.stage_stream_preview(job_id, data, metadata))
+        with repo.image_dispatch(job):
+            result = provider.generate(prompt, parameters, inputs,
+                on_partial=lambda data, metadata: repo.stage_stream_preview(job_id, data, metadata))
         if isinstance(result, UnexpectedFinalImages):
             from backend.services.generation_result_recovery import job_directory, _image_details
             from backend.services.image_store import _atomic_write_bytes
@@ -101,7 +102,7 @@ def run_image_job(provider, library_path, job_id, *, provider_id, error_type,
     except Exception as exc:
         # A result receipt that was persisted must never be reclassified by
         # a later instrumentation/read failure.
-        if repo.get_job(job_id).status in {'succeeded', 'accepted'}:
+        if repo.get_job(job_id).status in {'succeeded', 'accepted', 'cancelled'}:
             raise
         if isinstance(repo.local_result_recovery(job_id), dict):
             # A provider success followed by a local write failure is not a

@@ -244,6 +244,26 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
   const scrollToLatest = useAgentScroll({ containerRef: scroll, contentRef: scrollContent, active, conversationId: activeId, ready: Boolean(current) && !conversationLoading && !conversationLoadError, revision: current?.revision, focusRoundId, onFocusResolved: () => setFocusRoundId(undefined) });
   const conversationUnavailable = Boolean(activeId && !current);
   const rounds = useMemo(() => current ? getActiveAgentRounds(current.conversation) : [], [current]);
+  const actionIcons = useMemo(() => ({
+    copy: <Copy size={15} />, pencil: <Pencil size={15} />, retry: <RotateCcw size={15} />, info: <Info size={15} />,
+  }), []);
+  // The server snapshot owns these values. Keep local recovery, controls and
+  // all action closures live while the draft changes independently of it.
+  const answers = useMemo(() => rounds.map(round => {
+    const assistant = current!.conversation.messages.find(message => message.id === round.assistantMessageId || message.roundId === round.id && message.role === 'assistant');
+    const siblings = getAgentSiblingRounds(current!.conversation, round);
+    const branchIndex = siblings.findIndex(item => item.id === round.id);
+    const blocks = getAgentAssistantBlocks(round, current!.jobs, assistant?.content || '');
+    // Older snapshots included commentary in the stored answer.
+    const copyAnswer = blocks.some(block => block.type === 'commentary')
+      ? blocks.flatMap(block => block.type === 'text' ? [block.content] : []).join('\n\n') : assistant?.content;
+    const summary = getAgentRoundSummary(round, current!.jobs, current!.request);
+    const outcome = getAgentRoundStatus(round, summary);
+    const imageProgress = getAgentImageProgress(round, current!.jobs, current!.request);
+    const requestFailure = getAgentRequestFailure(round, current!.request);
+    return { round, assistant, siblings, branchIndex, blocks, copyAnswer, summary, outcome, imageProgress, requestFailure };
+  }), [rounds, current]);
+
   const localRecoveryHints = useMemo(() => rounds.flatMap(round => {
     const own = current?.request?.roundId === round.id ? current.request : null;
     const hint = round.localRecovery || (own?.error?.code === 'local_result_pending' ? {
@@ -1124,18 +1144,7 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
         {(loading || conversationLoading) && !current && <p className="agent-center"><LoaderCircle className="spin" />读取会话…</p>}
         {conversationLoadError && <p className="agent-error" role="alert">会话读取失败：{conversationLoadError}。草稿和参考图已保留。<button aria-label="重试读取当前会话" disabled={conversationLoading} onClick={reloadConversation}>重试</button></p>}
         {!loading && !conversationLoading && !conversationUnavailable && !rounds.length && <div className="agent-welcome"><MessageSquare size={34} /><h2>从一个想法开始</h2><p>讨论提示词，选入参考图，再按需要授权本轮生成。<br />文字讨论不会调用图片工具。</p><button aria-label="配置 Agent 调用路径" onClick={onOpenSettings}>配置 Agent 调用路径</button></div>}
-        {rounds.map((round, roundIndex) => {
-          const assistant = current!.conversation.messages.find(message => message.id === round.assistantMessageId || message.roundId === round.id && message.role === 'assistant');
-          const siblings = getAgentSiblingRounds(current!.conversation, round);
-          const branchIndex = siblings.findIndex(item => item.id === round.id);
-          const blocks = getAgentAssistantBlocks(round, current!.jobs, assistant?.content || '');
-          // Older snapshots included commentary in the stored answer.
-          const copyAnswer = blocks.some(block => block.type === 'commentary')
-            ? blocks.flatMap(block => block.type === 'text' ? [block.content] : []).join('\n\n') : assistant?.content;
-          const summary = getAgentRoundSummary(round, current!.jobs, current!.request);
-          const outcome = getAgentRoundStatus(round, summary);
-          const imageProgress = getAgentImageProgress(round, current!.jobs, current!.request);
-          const requestFailure = getAgentRequestFailure(round, current!.request);
+        {answers.map(({ round, assistant, siblings, branchIndex, blocks, copyAnswer, summary, outcome, imageProgress, requestFailure }, roundIndex) => {
           const localHint = localRecoveryHintByRound.get(round.id);
           const localChecked = localRecoveryChecks.current.get(round.requestId);
           const localCapability = localHint && localChecked?.hintMarker === localHint.marker ? localChecked.value : localHint;
@@ -1152,7 +1161,7 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
           };
           return <article className="agent-round" data-agent-round={round.id} key={round.id}>
             <div className="agent-user-message" aria-label={`你，第 ${roundIndex + 1} 轮`}>{round.inputImageIds.length > 0 && <div className="agent-reference-strip">{round.inputImageIds.map((id, i) => { const image = current!.images.find(image => image.id === id); const url = sameOriginImage(image?.thumbnailUrl || image?.url); return <div key={id} title={`参考图 ${i + 1}`}>{image?.status === 'available' && url ? <a href={sameOriginImage(image.url)} target="_blank" rel="noreferrer"><img src={url} alt={`参考图 ${i + 1}`} /></a> : <span>图片缺失</span>}<small>{i + 1}</small></div>; })}</div>}<p className="agent-original-text">{round.prompt}</p>
-              <div className="agent-message-actions"><button title="复制原文" aria-label="复制原文" onClick={() => void copyTextToClipboard(round.prompt).then(ok => setNotice(ok ? '已复制原文' : '复制失败'))}><Copy size={15} /></button><button title="编辑重发" aria-label="编辑重发" disabled={inFlight || busy || Boolean(uncertain)} onClick={() => void prepareEdit(round, 'edit')}><Pencil size={15} /></button>{siblings.length > 1 && <span className="agent-branch-controls"><button aria-label="上一分支" disabled={branchIndex === 0 || busy} onClick={() => void selectBranch(siblings[branchIndex - 1].id)}><ChevronLeft size={15} /></button>{branchIndex + 1} / {siblings.length}<button aria-label="下一分支" disabled={branchIndex === siblings.length - 1 || busy} onClick={() => void selectBranch(siblings[branchIndex + 1].id)}><ChevronRight size={15} /></button></span>}</div>
+              <div className="agent-message-actions"><button title="复制原文" aria-label="复制原文" onClick={() => void copyTextToClipboard(round.prompt).then(ok => setNotice(ok ? '已复制原文' : '复制失败'))}>{actionIcons.copy}</button><button title="编辑重发" aria-label="编辑重发" disabled={inFlight || busy || Boolean(uncertain)} onClick={() => void prepareEdit(round, 'edit')}>{actionIcons.pencil}</button>{siblings.length > 1 && <span className="agent-branch-controls"><button aria-label="上一分支" disabled={branchIndex === 0 || busy} onClick={() => void selectBranch(siblings[branchIndex - 1].id)}><ChevronLeft size={15} /></button>{branchIndex + 1} / {siblings.length}<button aria-label="下一分支" disabled={branchIndex === siblings.length - 1 || busy} onClick={() => void selectBranch(siblings[branchIndex + 1].id)}><ChevronRight size={15} /></button></span>}</div>
             </div>
             <div className="agent-assistant-message" aria-label={`Agent，第 ${roundIndex + 1} 轮`}>
               {round.kind === 'prompt_execution' && round.directRecipe && <section className="agent-confirmed-recipe-card" aria-label="已确认配方生成记录"><strong>按已确认配方生成，未经过额外文字规划</strong><p>{round.directRecipe.mode === 'native' ? '使用原生 Responses 图片协议，本次仍有图片请求。' : '通过已选 Images 图片接口生成。'}</p><p>{round.directRecipe.imageCount} 张 · {String(round.directRecipe.params.model || '供应商默认图片模型')} · {String(round.directRecipe.params.size || 'auto')} · {String(round.directRecipe.params.quality || 'auto')} · {String(round.directRecipe.params.output_format || 'png')}</p><p>Prompt 来源：{round.directRecipe.promptSource.kind === 'model' ? 'Agent 回答，由你明确选择' : '你明确选择的原文'} · 配方参考图 {round.directRecipe.references.length} 张</p>{round.directRecipe.references.length > 0 && <ol>{round.directRecipe.references.map(reference => <li key={reference.assetId}>{reference.order + 1}. {referenceRoleText[reference.role] || reference.role}</li>)}</ol>}</section>}
@@ -1179,16 +1188,16 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
                 {localCapability?.state === 'pending' && localCapability.canRecover && <button type="button" aria-label="恢复本轮本地结果" title="仅恢复本轮已经取得的图片，不调用模型或重新生图" disabled={recoveringRequestId === round.requestId} onClick={() => void recoverRequestResults(round.requestId, current!.conversation.id)}>{recoveringRequestId === round.requestId ? '正在恢复本地结果…' : '恢复本地结果'}</button>}
                 {localHint && !['stopped', 'deleted', 'recovered'].includes(localCapability?.state || '') && <button type="button" aria-label="检查本轮本地结果" disabled={localCapability?.state === 'checking' && !('nextCursor' in localCapability && localCapability.nextCursor)} onClick={() => void checkLocalRecovery(localHint, current!.conversation.id, localCapability?.state === 'checking')}>{localCapability?.state === 'checking' ? '继续检查本地结果' : '重新检查本地结果'}</button>}
               </section>}
-              {!localRequestRecovery && requestFailure && <RequestFailureCard key={round.requestId} requestId={round.requestId} failure={requestFailure} copyEnabled={active} onError={setError} onDetails={button => openPanel('details', button, round.id)} retry={<button type="button" aria-label="重试回答" title="重新请求文字回答，保留当前草稿" disabled={inFlight || busy || Boolean(uncertain) || uploading || handoffBusy} onClick={() => void retryText(round)}><RotateCcw size={15} />重试回答</button>} />}
+              {!localRequestRecovery && requestFailure && <RequestFailureCard key={round.requestId} requestId={round.requestId} failure={requestFailure} copyEnabled={active} onError={setError} onDetails={button => openPanel('details', button, round.id)} retry={<button type="button" aria-label="重试回答" title="重新请求文字回答，保留当前草稿" disabled={inFlight || busy || Boolean(uncertain) || uploading || handoffBusy} onClick={() => void retryText(round)}>{actionIcons.retry}重试回答</button>} />}
               {!imageProgressShown && takeImageProgress(`${round.id}:progress`)}
               {!localRequestRecovery && !requestFailure && showOutcome && <p className="agent-round-outcome" role="status">{summary.imageJobsSucceeded > 0 && requestAttention ? '已保留成功图片；后续请求未正常完成，请查看回答详情。' : outcome}</p>}
               {Boolean(round.retryTaskIds?.length) && <section className="agent-retry-results" aria-label="本轮图片的重试结果"><h4>重试结果</h4>{retryProgress && <ImageResultProgress round={{ ...round, outputTaskIds: round.retryTaskIds!, responseOutput: [], resultSummary: undefined, failure: null }} jobs={current!.jobs} progress={retryProgress} />}{round.retryTaskIds!.map(id => { const job = current!.jobs.find(row => row.id === id); return job ? renderResult(job) : <p key={id} className="agent-missing-image">重试任务记录不可用。</p>; })}</section>}
               <div className="agent-answer-actions">
-                {copyAnswer && <button className="agent-text-button" aria-label="复制回答" title="复制回答" onClick={() => void copyTextToClipboard(copyAnswer).then(ok => setNotice(ok ? '已复制回答' : '复制失败'))}><Copy size={15} /></button>}
+                {copyAnswer && <button className="agent-text-button" aria-label="复制回答" title="复制回答" onClick={() => void copyTextToClipboard(copyAnswer).then(ok => setNotice(ok ? '已复制回答' : '复制失败'))}>{actionIcons.copy}</button>}
                 {!localRequestRecovery && !requestFailure && !round.outputTaskIds.length && !round.retryTaskIds?.length
                   && !(summary.outcomeUnknown && summary.maxImageJobs)
-                  && <button className="agent-text-button" aria-label="重试回答" title="重试回答，保留当前草稿" disabled={inFlight || busy || Boolean(uncertain) || uploading || handoffBusy} onClick={() => void retryText(round)}><RotateCcw size={15} /></button>}
-                <button className="agent-text-button agent-answer-details" title="查看回答详情" aria-label={`查看第 ${roundIndex + 1} 轮详情`} aria-haspopup="dialog" aria-expanded={panel === 'details' && detailRoundId === round.id} onClick={event => openPanel('details', event.currentTarget, round.id)}><Info size={15} /></button>
+                  && <button className="agent-text-button" aria-label="重试回答" title="重试回答，保留当前草稿" disabled={inFlight || busy || Boolean(uncertain) || uploading || handoffBusy} onClick={() => void retryText(round)}>{actionIcons.retry}</button>}
+                <button className="agent-text-button agent-answer-details" title="查看回答详情" aria-label={`查看第 ${roundIndex + 1} 轮详情`} aria-haspopup="dialog" aria-expanded={panel === 'details' && detailRoundId === round.id} onClick={event => openPanel('details', event.currentTarget, round.id)}>{actionIcons.info}</button>
               </div>
             </div>
           </article>;

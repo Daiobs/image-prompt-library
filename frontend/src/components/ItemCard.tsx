@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent } from 'react';
 import { Check, Copy, Download, Heart, LoaderCircle, MoreHorizontal, Pencil } from 'lucide-react';
 import { mediaUrl } from '../api/client';
@@ -6,7 +6,7 @@ import type { ItemSummary } from '../types';
 import { downloadFileName, imageCardSources, imageOriginalPath, selectPrimaryImage } from '../utils/images';
 import type { Translator } from '../utils/i18n';
 
-export default function ItemCard({
+function ItemCard({
   item,
   t,
   onOpen,
@@ -198,3 +198,5 @@ export default function ItemCard({
     </article>
   );
 }
+
+export default memo(ItemCard);

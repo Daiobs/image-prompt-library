@@ -121,7 +121,7 @@ def recipe_job_id(request_id, number):
     return 'gen_recipe_' + hashlib.sha256(f'{request_id}:{number}'.encode()).hexdigest()
 
 
-def create_execution(repo, cid, body):
+def create_execution(repo, cid, body, *, on_commit=None):
     serialized = body.model_dump(exclude_none=True)
     digest = fingerprint({'conversationId': cid, **{k: v for k, v in serialized.items() if k != 'expectedRevision'}})
     with connect(repo.library) as conn:
@@ -253,6 +253,8 @@ def create_execution(repo, cid, body):
             conn.execute('UPDATE agent_conversations SET active_round_id=? WHERE id=?', (rid, cid))
             repo._touch(conn, cid)
             replay = False
+    if not replay and on_commit is not None:
+        on_commit(repo.library, body.requestId)
     return repo.prompt_execution_receipt(body.requestId, cid), not replay
 
 

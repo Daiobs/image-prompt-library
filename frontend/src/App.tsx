@@ -227,7 +227,7 @@ export default function App() {
       // Preserve the last known total when a background refresh fails.
     }
   }, []);
-  const refreshTags = () => api.tags().then(setTags).catch(() => setTags([]));
+  const refreshTags = useCallback(() => api.tags().then(setTags).catch(() => setTags([])), []);
   const refreshAppConfig = () => api.config().then(setAppConfig).catch(() => setAppConfig(undefined));
   const refreshUpdateStatus = useCallback((refresh = false) => api.updateStatus(refresh).then(status => {
     setUpdateStatus(status);
@@ -298,7 +298,9 @@ export default function App() {
   const selectCluster = (c: ClusterRecord) => { setClusterId(c.id); updateView('cards'); };
   const handleFilterSelect = (c: ClusterRecord) => selectCluster(c);
   const clearCluster = () => setClusterId(undefined);
-  const saved = () => { refreshClusters(); refreshLibraryTotal(); refreshTags(); setItemsReloadKey(k => k + 1); };
+  const saved = useCallback(() => {
+    refreshClusters(); refreshLibraryTotal(); refreshTags(); setItemsReloadKey(k => k + 1);
+  }, [refreshClusters, refreshLibraryTotal, refreshTags]);
   const savedLibraryAssets = () => { saved(); setGenerationQueueRefreshKey(k => k + 1); };
   const trackGalleryTitle = useGalleryTitleUpdates(itemId => {
     setItemsReloadKey(k => k + 1);
@@ -353,14 +355,14 @@ export default function App() {
     setSort(nextSort);
     setQ(current => removeSearchSortOperator(current));
   };
-  const showCopyToast = (success: boolean) => {
+  const showCopyToast = useCallback((success: boolean) => {
     setToast({ title: success ? t('copySuccess') : t('copyFailed'), tone: success ? 'success' : 'error', duration: 1800 });
-  };
-  const copyPrompt = async (item: ItemSummary) => {
+  }, [t]);
+  const copyPrompt = useCallback(async (item: ItemSummary) => {
     const text = resolvePromptText(item.prompts, preferredLanguage, item.title);
     const copied = await copyTextToClipboard(text);
     showCopyToast(copied);
-  };
+  }, [preferredLanguage, showCopyToast]);
   const queryPending = q !== debouncedQ;
   const currentScopeSettled = !initialLoading && !queryPending && !loading && dataScopeMatches;
   const contentLoading = initialLoading
@@ -387,15 +389,15 @@ export default function App() {
     setDetailId(undefined);
     setFocusedGenerationJobId(undefined);
   };
-  const favorite = (id: string) => { api.favorite(id).then(saved).catch(() => undefined); };
-  const toggleSelectedItem = (id: string) => {
+  const favorite = useCallback((id: string) => { api.favorite(id).then(saved).catch(() => undefined); }, [saved]);
+  const toggleSelectedItem = useCallback((id: string) => {
     setSelectedItemIds(current => {
       const next = new Set(current);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
   const deleteDetail = async (item: ItemDetail) => {
     if (detailDeleteInFlightRef.current) return;
     if (!confirm(t('deleteReferenceConfirm'))) return;
@@ -454,7 +456,7 @@ export default function App() {
   const batchFavoriteSelected = () => { setSelectionActionsOpen(false); runBatchAction('favorite'); };
   const batchAddTagsSelected = () => { setSelectionActionsOpen(false); setBatchActionDialog('tags'); };
   const batchMoveSelected = () => { setSelectionActionsOpen(false); setBatchActionDialog('move'); };
-  const editSummary = async (item: { id: string }) => {
+  const editSummary = useCallback(async (item: { id: string }) => {
     if (editingItemId === item.id) return;
     const requestId = editItemRequestRef.current + 1;
     editItemRequestRef.current = requestId;
@@ -469,7 +471,7 @@ export default function App() {
     } finally {
       if (editItemRequestRef.current === requestId) setEditingItemId(undefined);
     }
-  };
+  }, [editingItemId, t]);
   const showManagementActions = !isDemoMode && view === 'cards';
   const drawerModalOpen = filtersOpen || configOpen;
   const blockingModalOpen = !hasChosenUiLanguage || Boolean(detailId || editorOpen || quickCaptureOpen || batchActionDialog || galleryQueueOpen || trashOpen);

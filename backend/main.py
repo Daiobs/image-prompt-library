@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from functools import cache
 import asyncio
 import os
 import ipaddress
@@ -294,4 +295,15 @@ def create_app(library_path: Path | str | None = None, frontend_dist_path: Path 
         return serve_frontend_path(frontend_path)
     return app
 
-app = create_app()
+
+@cache
+def _default_app() -> FastAPI:
+    return create_app()
+
+
+def __getattr__(name: str) -> FastAPI:
+    # Uvicorn resolves backend.main:app explicitly. Importing the factory for
+    # tests or isolated previews must never initialize the caller's library.
+    if name == "app":
+        return _default_app()
+    raise AttributeError(name)

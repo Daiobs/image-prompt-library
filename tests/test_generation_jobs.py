@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
 from io import BytesIO
 import base64
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -2868,12 +2869,14 @@ def test_generation_job_set_rolls_back_rows_and_reference_clones(tmp_path, monke
     repo = GenerationJobRepository(library)
     calls = 0
 
-    def prepare(job_id, parameters):
+    def prepare(job_id, parameters, *, created_files, persist_inline):
         nonlocal calls
         calls += 1
         job_root = library / "generation-references" / job_id
         job_root.mkdir(parents=True, exist_ok=True)
-        (job_root / "clone.png").write_bytes(png_bytes())
+        clone = job_root / "clone.png"
+        clone.write_bytes(png_bytes())
+        created_files[clone] = hashlib.sha256(clone.read_bytes()).hexdigest()
         if calls == 2:
             raise GenerationJobConflict("clone failed")
         return dict(parameters), []

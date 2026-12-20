@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 import httpx
 from backend.services.api_network import ApiNetworkError, create_api_client
+from backend.services.generation_jobs import guard_image_post
 from backend.services.image_api_stream import ImageStreamError, read_json_response
 from backend.services.image_download import MAX_IMAGE_BYTES, ImageDownloadError, download_image
 from backend.services.openai_compatible import (
@@ -86,6 +87,7 @@ class NativeApiImageProvider(OpenAICompatibleProvider):
         client = self.http_client
         try:
             client = client or create_api_client(settings, timeout=settings['timeout'])
+            guard_image_post(client)
             with client.stream('POST', root + endpoint, headers=headers, json=payload,
                                timeout=settings['timeout'], follow_redirects=False) as response:
                 diagnostics.update(http_status=response.status_code,

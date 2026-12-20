@@ -135,7 +135,18 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
   useEffect(()=>{if(command)setLocalCommand(command);},[command?.id]);
   useEffect(()=>{if(!message)return;const timer=setTimeout(()=>setMessage(''),3500);return()=>clearTimeout(timer);},[message]);
   useEffect(()=>{if(batchOpenVersion){resultsRef.current?.scrollTo({top:0});resultsRef.current?.focus({preventScroll:true});}},[batchOpenVersion]);
-  const visibleJobs=(batch?.jobs||jobs).filter(job=>job.status!=='discarded');
+  const pageJobs = batch?.jobs || jobs;
+  const visibleJobs = useMemo(() => pageJobs.filter(job => job.status !== 'discarded'), [pageJobs]);
+  // Compare with the latest queued selection, not the last render. Pointer
+  // updates can cross a card edge and return before React commits.
+  const selectJobs = useCallback((next: Set<string>) => {
+    setSelected(current => {
+      if (current.size !== next.size) return next;
+      const old = current.values();
+      for (const id of next) if (old.next().value !== id) return next;
+      return current;
+    });
+  }, []);
   const selectedJobs=visibleJobs.filter(job=>selected.has(job.id));
   const cleanupJobs=selectedJobs.filter(job=>job.status==='succeeded'&&!job.accepted_image_id&&job.result_path);
   const downloadJobs=selectedJobs.filter(job=>job.result_path&&['succeeded','accepted'].includes(job.status));
@@ -167,7 +178,7 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
     </div></header>
     <div className="pg-gallery-results" ref={resultsRef} tabIndex={0} role="region" aria-label="画廊结果列表">
     {batch&&<div className="pg-batch-scope"><span>生成批次 · 显示 {batch.jobs.length} 项 / 原批次 {batch.total} 项</span><button onClick={()=>{setBatch(undefined);setStatus(readGalleryFilter());setSelected(new Set());}}>返回全部历史</button></div>}
-    {loading?<div className="pg-empty">加载生成历史…</div>:filtered.length?<TaskGrid active={active} scrollRef={resultsRef} jobs={filtered} selected={selected} onSelection={setSelected} onOpen={job=>void openJob(job)} onReuse={reuse} onRecovered={()=>void refreshAfterChange()} onMessage={setError} onSendToAgent={sendToAgent}/>:<div className="pg-empty"><h2>{batch?'此批次暂无可显示的图片或任务':refreshing&&fromCache?'正在更新生成历史':jobs.length?'没有匹配的任务':'从一个想法开始'}</h2><p>{batch?'已清理图片的任务仍可在历史中查看。':refreshing&&fromCache?'正在获取该状态的最新任务。':jobs.length?'试试其他关键词或状态。':'输入提示词，或从 Library 带入配方。快捷收录无需配置生成接口。'}</p></div>}
+    {loading?<div className="pg-empty">加载生成历史…</div>:filtered.length?<TaskGrid active={active} scrollRef={resultsRef} jobs={filtered} selected={selected} onSelection={selectJobs} onOpen={job=>void openJob(job)} onReuse={reuse} onRecovered={()=>void refreshAfterChange()} onMessage={setError} onSendToAgent={sendToAgent}/>:<div className="pg-empty"><h2>{batch?'此批次暂无可显示的图片或任务':refreshing&&fromCache?'正在更新生成历史':jobs.length?'没有匹配的任务':'从一个想法开始'}</h2><p>{batch?'已清理图片的任务仍可在历史中查看。':refreshing&&fromCache?'正在获取该状态的最新任务。':jobs.length?'试试其他关键词或状态。':'输入提示词，或从 Library 带入配方。快捷收录无需配置生成接口。'}</p></div>}
     {!batch&&jobs.length<total&&<button className="pg-load-more" disabled={refreshing} onClick={()=>{pageLimit.current+=48;void refresh();}}>已加载 {jobs.length} / {total} · 加载更多</button>}
     </div>
     {(error||loadError||message)&&<div className={`pg-gallery-feedback ${error||loadError?'is-error':''}`} role={error||loadError?'alert':'status'}><span>{error||(loadError?`${fromCache?'当前显示上次列表，历史更新失败：':''}${loadError}`:message)}</span><button aria-label="关闭画廊提示" onClick={()=>{setError('');setLoadError('');setMessage('');}}><X size={15}/></button></div>}

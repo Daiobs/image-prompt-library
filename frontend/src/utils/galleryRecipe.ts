@@ -48,7 +48,10 @@ export function libraryRecipeImage(item: ItemDetail, imageId?: string) {
 }
 export const galleryStatus: Record<string,string> = {queued:'排队中',running:'生成中',succeeded:'待收录',accepted:'已收录',failed:'失败',cancelled:'已停止',discarded:'已清理'};
 export function galleryMatches(job: GenerationJobRecord, query:string, status:string) {
-  const haystack=[galleryJobPrompt(job),job.model,job.provider,job.parameters?.compatible_profile_name,job.id].join('\n').toLowerCase();
   const matchesStatus=status==='active'?['queued','running'].includes(job.status):status==='successful'?['succeeded','accepted'].includes(job.status):status==='completed'?['succeeded','accepted','failed'].includes(job.status):!status||job.status===status;
-  return job.status!=='discarded'&&matchesStatus&&(!query.trim()||haystack.includes(query.trim().toLowerCase()));
+  if (job.status === 'discarded' || !matchesStatus) return false;
+  const needle = query.trim();
+  if (!needle) return true;
+  return [galleryJobPrompt(job),job.model,job.provider,job.parameters?.compatible_profile_name,job.id]
+    .join('\n').toLowerCase().includes(needle.toLowerCase());
 }

@@ -33,7 +33,7 @@ const { AgentCodeBlock } = instantiate(codeBlockJs, {
   './AgentCodeBlock.css': {},
 });
 const { AgentMarkdown } = instantiate(markdownJs, {
-  'react/jsx-runtime': jsxRuntime, 'react-markdown': { __esModule: true, default: ReactMarkdown },
+  react: React, 'react/jsx-runtime': jsxRuntime, 'react-markdown': { __esModule: true, default: ReactMarkdown },
   'remark-gfm': { __esModule: true, default: remarkGfm }, 'remark-math': { __esModule: true, default: remarkMath },
   'rehype-katex': { __esModule: true, default: rehypeKatex }, 'katex/dist/katex.min.css': {},
   './AgentCodeBlock': { AgentCodeBlock },
@@ -101,7 +101,7 @@ test('real Markdown reserves generation and optimization for explicit Prompt fen
 test('actual Markdown and copy callbacks preserve source spaces, line endings and streamed text without added newlines', async () => {
   const captured = [];
   const { AgentMarkdown: CaptureMarkdown } = instantiate(markdownJs, {
-    'react/jsx-runtime': jsxRuntime, 'react-markdown': { __esModule: true, default: ReactMarkdown },
+    react: React, 'react/jsx-runtime': jsxRuntime, 'react-markdown': { __esModule: true, default: ReactMarkdown },
     'remark-gfm': { __esModule: true, default: remarkGfm }, 'remark-math': { __esModule: true, default: remarkMath },
     'rehype-katex': { __esModule: true, default: rehypeKatex }, 'katex/dist/katex.min.css': {},
     '../../utils/playground/agentPromptBlocks': promptBlocks,
