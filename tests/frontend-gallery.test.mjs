@@ -1376,6 +1376,34 @@ function workspaceHarness(t, api, overrides = {}, environment = {}) {
   return { flush, update(value) { Object.assign(props, value); render(); }, get tree() { return tree; }, node: (type, predicate = () => true) => children(tree).find(node => node.type === type && predicate(node.props))?.props };
 }
 
+test('box selection retains equal ordered sets and honors the last queued edge crossing', async t => {
+  const jobs = ['first', 'second'].map(id => historicalJob({ id }));
+  const h = workspaceHarness(t, { generationJobs: async () => ({ jobs, total: jobs.length }) });
+  await h.flush();
+  const grid = () => h.node('TaskGrid');
+  const list = grid().jobs;
+  const choose = (...ids) => grid().onSelection(new Set(ids));
+  choose('first');
+  await h.flush();
+  const first = grid().selected;
+  choose('first');
+  await h.flush();
+  assert.equal(grid().selected, first);
+  assert.equal(grid().jobs, list);
+  choose('second');
+  choose('first');
+  await h.flush();
+  assert.deepEqual([...grid().selected], ['first']);
+  choose('first', 'second');
+  await h.flush();
+  choose('second', 'first');
+  await h.flush();
+  assert.deepEqual([...grid().selected], ['second', 'first']);
+  choose();
+  await h.flush();
+  assert.equal(grid().selected.size, 0);
+});
+
 test('gallery selection replaces the header controls without inserting a row and cancellation restores focus', async t => {
   const job = historicalJob({ id: 'selected-job' });
   const harness = workspaceHarness(t, { generationJobs: async () => ({ jobs: [job], total: 1 }) });

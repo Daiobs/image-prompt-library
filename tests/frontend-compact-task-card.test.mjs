@@ -36,6 +36,11 @@ function render(t, job, selected = new Set(), copy = async () => true) {
     clearTimeout(id) { timers.delete(id); },
   };
   const hooks = {
+    useMemo(factory, deps) {
+      const i = cursor++, old = slots[i];
+      if (!old || deps.some((value, index) => !Object.is(value, old.deps[index]))) slots[i] = { deps, value: factory() };
+      return slots[i].value;
+    },
     useState(initial) { const i = cursor++; if (!(i in slots)) slots[i] = typeof initial === 'function' ? initial() : initial; return [slots[i], value => { slots[i] = typeof value === 'function' ? value(slots[i]) : value; dirty = true; }]; },
     useRef(initial) { const i = cursor++; if (!(i in slots)) slots[i] = { current: initial }; return slots[i]; },
     useEffect(effect, deps) { const i = cursor++, old = slots[i]; if (!old || !deps || deps.some((value, index) => !Object.is(value, old.deps[index]))) { effects.push(() => { old?.cleanup?.(); slots[i].cleanup = effect(); }); slots[i] = { deps, cleanup: undefined }; } },

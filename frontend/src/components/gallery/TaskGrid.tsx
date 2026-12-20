@@ -1,5 +1,5 @@
 // Adapted from Playground TaskGrid: measured virtual rows and rectangle selection.
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Check, Copy, Download, RotateCcw, ImagePlus, CircleAlert, Clock3, MessageSquare } from 'lucide-react';
 import type { GenerationJobRecord } from '../../types';
 import { mediaUrl } from '../../api/client';
@@ -30,34 +30,47 @@ export default function TaskGrid({active=true,jobs,selected,onSelection,onOpen,o
   const copySequence=useRef(0);
   useEffect(()=>{if(!copied)return;const timer=setTimeout(()=>setCopied(undefined),2200);return()=>clearTimeout(timer);},[copied]);
   useEffect(()=>()=>{copySequence.current++;},[]);
-  async function copyPrompt(job:GenerationJobRecord){
+  const copyPrompt = useMemo(() => async (job: GenerationJobRecord) => {
     const sequence=++copySequence.current;
     try{if(!await copyTextToClipboard(galleryJobPrompt(job)))throw new Error('copy failed');if(sequence===copySequence.current)setCopied({id:job.id,sequence});}
     catch{if(sequence===copySequence.current){setCopied(undefined);onMessage('复制失败，请打开详情手动复制');}}
-  }
+  }, [onMessage]);
   const {startIndex,endIndex,paddingTop,paddingBottom,metricsRef}=useVirtualGrid(gridRef,jobs.length,scrollRef);
-  const visibleJobs=jobs.slice(startIndex,endIndex);
+  const visibleJobs = useMemo(() => jobs.slice(startIndex, endIndex), [jobs, startIndex, endIndex]);
   const hasRunning=active&&visibleJobs.some(job=>job.status==='running'&&galleryTaskElapsed(job));
   useEffect(()=>{if(!hasRunning)return;setNow(Date.now());const timer=setInterval(()=>{if(document.visibilityState==='visible')setNow(Date.now());},1000);return()=>clearInterval(timer);},[hasRunning]);
+  // Moving only the rectangle leaves the card inputs intact. A new page,
+  // range, timer tick, action handler or selection must still update the cards.
+  const cards = useMemo(() => {
+    const day = new Intl.DateTimeFormat(undefined, { month: 'numeric', day: 'numeric' });
+    return visibleJobs.map(job => {
+      const created = new Date(job.created_at);
+      const dateLabel = Number.isFinite(created.getTime()) ? day.format(created) : created.toLocaleDateString();
+      const hasImage=Boolean(job.result_path&&['succeeded','accepted'].includes(job.status)),preview=streamPreview(job),dimensions=hasImage?galleryImageDimensions(job):undefined,elapsed=galleryTaskElapsed(job,now),agentSource=agentJobSource(job);
+      return <article key={job.id} className={`pg-task-card ${selected.has(job.id)?'selected':''}`}>
+        <button className="pg-select-card" aria-label={`选择任务 ${job.id}`} aria-pressed={selected.has(job.id)} onClick={()=>{const next=new Set(selected);if(next.has(job.id))next.delete(job.id);else next.add(job.id);onSelection(next);}}>{selected.has(job.id)?<Check size={14}/>:null}</button>
+        <button className="pg-card-image" aria-label={`查看任务 ${job.id}`} onClick={()=>onOpen(job)}>
+          {hasImage?<img src={mediaUrl(job.result_path!)} alt={galleryJobPrompt(job)} loading="lazy"/>:localResultRecovery(job)?<span className="pg-job-state">{localResultRecoveryLabel(job)}</span>:preview?<><img src={preview} alt="生成中预览，非最终结果"/><span className="pg-stream-preview-label">生成中 · 预览</span></>:<span className={`pg-job-state ${job.status}`}>{job.status==='failed'&&<CircleAlert size={28} strokeWidth={1.8} aria-hidden="true"/>}<span>{galleryStatus[job.status]||job.status}</span></span>}
+          {dimensions&&<span className="pg-image-badges"><span className="pg-image-ratio" title={`实际宽高比 ${dimensions.exactRatio}`} aria-label={`实际宽高比 ${dimensions.ratio}`}>{dimensions.ratio}</span><span className="pg-image-dimensions" title="实际文件尺寸">{dimensions.pixels}</span></span>}
+          {elapsed&&<span className={`pg-task-duration ${hasImage||preview?'has-image':''}`} title={`${elapsed.running?'已运行':'任务耗时'}（不含排队）`} aria-label={`${elapsed.running?'已运行':'任务耗时'} ${elapsed.label}`}><Clock3 size={12} aria-hidden="true"/>{elapsed.label}</span>}
+        </button>
+        <div className="pg-card-copy">
+          <p title={galleryJobPrompt(job)}>{galleryJobPrompt(job)}</p>
+          <div className="pg-card-tags"><span className={`pg-status-tag ${job.status}`}>{localResultRecoveryLabel(job,true)||galleryStatus[job.status]||job.status}</span>{agentSource&&(onSendToAgent?<button className="pg-agent-source" title="返回 Agent 会话" aria-label="返回 Agent 会话" onClick={()=>onSendToAgent(job,'conversation')}>来自 Agent</button>:<span>来自 Agent</span>)}{!dimensions&&<span title="实际文件尺寸">尺寸未返回</span>}{typeof job.parameters?.quality==='string'&&job.parameters.quality!=='auto'&&<span title="请求质量">{job.parameters.quality}</span>}</div>
+          <small className="pg-card-model" title={job.model||'模型未报告'}>{job.model||'模型未报告'}</small>
+          {localResultRecovery(job)&&<LocalResultRecovery job={job} onRecovered={onRecovered}/>}
+          <footer><button title="恢复完整配方" aria-label="恢复完整配方" disabled={Boolean(localResultRecovery(job))} onClick={()=>{if(!localResultRecovery(job))onReuse(job);}}><RotateCcw size={15}/></button><button title="使用结果继续编辑" aria-label="使用结果继续编辑" disabled={!hasImage} onClick={()=>onReuse(job,true)}><ImagePlus size={15}/></button>{hasImage&&onSendToAgent&&<button title="带到 Agent 继续" aria-label="带到 Agent 继续" onClick={()=>onSendToAgent(job,'reference')}><MessageSquare size={15}/></button>}<button className={`pg-copy-prompt ${copied?.id===job.id?'is-copied':''}`} title={copied?.id===job.id?'已复制提示词':'复制提示词'} aria-label={copied?.id===job.id?'已复制提示词':'复制提示词'} onClick={()=>void copyPrompt(job)}>{copied?.id===job.id?<Check size={15}/>:<Copy size={15}/>}<span className="pg-copy-feedback" role="status">{copied?.id===job.id?'已复制':''}</span></button>{hasImage&&<a href={mediaUrl(job.result_path!)} download title="下载原图" aria-label="下载原图"><Download size={15}/></a>}<time dateTime={job.created_at} title={created.toLocaleString()}>{dateLabel}</time></footer>
+        </div>
+      </article>;
+    });
+  }, [
+    visibleJobs, now, selected, copied, onSelection, onOpen, onReuse, onRecovered, onSendToAgent, copyPrompt,
+  ]);
   return <div className="pg-task-grid" ref={gridRef} style={{paddingTop,paddingBottom}} onPointerDown={event=>{
     if(event.button!==0||(event.target as Element).closest('button,a,input'))return;
     const rect=event.currentTarget.getBoundingClientRect();start.current={x:event.clientX-rect.left,y:event.clientY-rect.top,initial:new Set(event.ctrlKey||event.metaKey?selected:[])};event.currentTarget.setPointerCapture(event.pointerId);
   }} onPointerMove={event=>{if(!start.current)return;const rect=event.currentTarget.getBoundingClientRect(),point={x:event.clientX-rect.left,y:event.clientY-rect.top},origin=start.current;if(Math.hypot(point.x-origin.x,point.y-origin.y)<6)return;const left=Math.min(point.x,origin.x),top=Math.min(point.y,origin.y),right=Math.max(point.x,origin.x),bottom=Math.max(point.y,origin.y);setBox({left,top,width:right-left,height:bottom-top});const next=new Set(origin.initial);getIndexesInRect(jobs.length,metricsRef.current,{left,top,right,bottom}).forEach(index=>next.add(jobs[index].id));onSelection(next);}} onPointerUp={()=>{start.current=null;setBox(undefined);}} onPointerCancel={()=>{start.current=null;setBox(undefined);}}>
-    {visibleJobs.map(job=>{const hasImage=Boolean(job.result_path&&['succeeded','accepted'].includes(job.status)),preview=streamPreview(job),dimensions=hasImage?galleryImageDimensions(job):undefined,elapsed=galleryTaskElapsed(job,now),agentSource=agentJobSource(job);return <article key={job.id} className={`pg-task-card ${selected.has(job.id)?'selected':''}`}>
-      <button className="pg-select-card" aria-label={`选择任务 ${job.id}`} aria-pressed={selected.has(job.id)} onClick={()=>{const next=new Set(selected);if(next.has(job.id))next.delete(job.id);else next.add(job.id);onSelection(next);}}>{selected.has(job.id)?<Check size={14}/>:null}</button>
-      <button className="pg-card-image" aria-label={`查看任务 ${job.id}`} onClick={()=>onOpen(job)}>
-        {hasImage?<img src={mediaUrl(job.result_path!)} alt={galleryJobPrompt(job)} loading="lazy"/>:localResultRecovery(job)?<span className="pg-job-state">{localResultRecoveryLabel(job)}</span>:preview?<><img src={preview} alt="生成中预览，非最终结果"/><span className="pg-stream-preview-label">生成中 · 预览</span></>:<span className={`pg-job-state ${job.status}`}>{job.status==='failed'&&<CircleAlert size={28} strokeWidth={1.8} aria-hidden="true"/>}<span>{galleryStatus[job.status]||job.status}</span></span>}
-        {dimensions&&<span className="pg-image-badges"><span className="pg-image-ratio" title={`实际宽高比 ${dimensions.exactRatio}`} aria-label={`实际宽高比 ${dimensions.ratio}`}>{dimensions.ratio}</span><span className="pg-image-dimensions" title="实际文件尺寸">{dimensions.pixels}</span></span>}
-        {elapsed&&<span className={`pg-task-duration ${hasImage||preview?'has-image':''}`} title={`${elapsed.running?'已运行':'任务耗时'}（不含排队）`} aria-label={`${elapsed.running?'已运行':'任务耗时'} ${elapsed.label}`}><Clock3 size={12} aria-hidden="true"/>{elapsed.label}</span>}
-      </button>
-      <div className="pg-card-copy">
-        <p title={galleryJobPrompt(job)}>{galleryJobPrompt(job)}</p>
-        <div className="pg-card-tags"><span className={`pg-status-tag ${job.status}`}>{localResultRecoveryLabel(job,true)||galleryStatus[job.status]||job.status}</span>{agentSource&&(onSendToAgent?<button className="pg-agent-source" title="返回 Agent 会话" aria-label="返回 Agent 会话" onClick={()=>onSendToAgent(job,'conversation')}>来自 Agent</button>:<span>来自 Agent</span>)}{!dimensions&&<span title="实际文件尺寸">尺寸未返回</span>}{typeof job.parameters?.quality==='string'&&job.parameters.quality!=='auto'&&<span title="请求质量">{job.parameters.quality}</span>}</div>
-        <small className="pg-card-model" title={job.model||'模型未报告'}>{job.model||'模型未报告'}</small>
-        {localResultRecovery(job)&&<LocalResultRecovery job={job} onRecovered={onRecovered}/>}
-        <footer><button title="恢复完整配方" aria-label="恢复完整配方" disabled={Boolean(localResultRecovery(job))} onClick={()=>{if(!localResultRecovery(job))onReuse(job);}}><RotateCcw size={15}/></button><button title="使用结果继续编辑" aria-label="使用结果继续编辑" disabled={!hasImage} onClick={()=>onReuse(job,true)}><ImagePlus size={15}/></button>{hasImage&&onSendToAgent&&<button title="带到 Agent 继续" aria-label="带到 Agent 继续" onClick={()=>onSendToAgent(job,'reference')}><MessageSquare size={15}/></button>}<button className={`pg-copy-prompt ${copied?.id===job.id?'is-copied':''}`} title={copied?.id===job.id?'已复制提示词':'复制提示词'} aria-label={copied?.id===job.id?'已复制提示词':'复制提示词'} onClick={()=>void copyPrompt(job)}>{copied?.id===job.id?<Check size={15}/>:<Copy size={15}/>}<span className="pg-copy-feedback" role="status">{copied?.id===job.id?'已复制':''}</span></button>{hasImage&&<a href={mediaUrl(job.result_path!)} download title="下载原图" aria-label="下载原图"><Download size={15}/></a>}<time dateTime={job.created_at} title={new Date(job.created_at).toLocaleString()}>{new Date(job.created_at).toLocaleDateString(undefined,{month:'numeric',day:'numeric'})}</time></footer>
-      </div>
-    </article>;})}
+    {cards}
     {box&&<div className="pg-selection-box" style={box}/>}
   </div>;
 }
