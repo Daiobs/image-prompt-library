@@ -225,7 +225,7 @@ function inputHarness(t, overrides = {}, apiOverrides = {}, environment = {}) {
     '../../utils/agentGalleryBridge': agentGalleryBridge,
     '../../utils/profileSettings': profileSettings,
     '../../utils/promptTemplateVariables': templates,
-    '../../utils/galleryDraft': { readGalleryDraft: environment.readGalleryDraft || (async () => undefined), saveGalleryDraft: async value => state.persisted.push(value) },
+    '../../utils/galleryDraft': { readGalleryDraft: environment.readGalleryDraft || (async () => undefined), saveGalleryDraft: environment.saveGalleryDraft || (async value => state.persisted.push(value)) },
     './ReferencePicker': { __esModule: true, default: 'ReferencePicker' },
     './SizeDialog': { __esModule: true, default: 'SizeDialog' },
     '../NativeImageParameters': { __esModule: true, default: 'NativeImageParameters' },
@@ -2386,6 +2386,69 @@ for (const roundtrip of [false, true]) test(`old gallery callbacks cannot replac
   assert.equal(sessionStorage.getItem('image-prompt-library:gallery-history:v1'), cache);
   assert.equal(h.node('div', p => p.role === 'alert'), undefined);
   assert.ok(h.node('InputBar').draftRevision.current > revision);
+});
+
+for (const stage of ['providers', 'draft', 'no connection']) test(`first library resolution preserves the saved Gallery draft during ${stage}`, async t => {
+  const { stored } = await seedLegacyDraft(t);
+  const saved = await drafts.readGalleryDraft();
+  const gate = deferred(), receiptReads = [], writes = [];
+  const profiles = stage === 'no connection' ? { profiles: [] } : {
+    profiles: [{ id: 'original-api', configured: true, model: 'default-model' }], default_profile_id: 'original-api',
+  };
+  let settings;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const workspace = workspaceHarness(t, {}, {
+    active: false, preferences: { persistInputOnRestart: true }, onImageSettingsChange: value => { settings = value; },
+  });
+  await workspace.flush();
+  const bar = inputHarness(t, workspace.node('InputBar'), {
+    openAICompatibleProfiles: async () => stage === 'draft' ? profiles : gate.promise,
+    pendingGeneration: (origin, id) => { if (id) receiptReads.push([origin, id]); },
+  }, {
+    readGalleryDraft: async () => { if (stage === 'draft') await gate.promise; return saved; },
+    saveGalleryDraft: value => { const write = drafts.saveGalleryDraft(value); writes.push(write); return write; },
+  });
+  await bar.flush();
+  workspace.update({ libraryScope: 'known-A' }); await workspace.flush();
+  bar.update(workspace.node('InputBar')); await bar.flush();
+  gate.resolve(profiles); await bar.flush(); await bar.flush();
+  t.mock.timers.tick(400); await bar.flush(); await Promise.all(writes);
+  assert.equal(writes.length, 1);
+  const disk = await stored();
+  assert.equal(disk.prompt, originalPrompt);
+  assert.deepEqual(disk.inputs.map(i => i.dataUrl), saved.inputs.map(i => i.dataUrl));
+  assert.equal(disk.draftId, saved.draftId);
+  assert.equal(bar.find('textarea', '画廊提示词').value, originalPrompt);
+  assert.deepEqual(receiptReads, [['gallery', saved.draftId]]);
+  assert.equal(settings.profileId, 'original-api');
+  assert.equal(settings.model, saved.recipe.model);
+  assert.equal(!!settings.unavailable, stage === 'no connection');
+  assert.deepEqual(bar.state.posts, []);
+});
+
+for (const oauth of [false, true]) test(`first library resolution selects the available provider without persistence (OAuth ${oauth})`, async t => {
+  const gate = deferred();
+  let settings;
+  const workspace = workspaceHarness(t, {}, { active: false, onImageSettingsChange: value => { settings = value; } });
+  await workspace.flush();
+  const bar = inputHarness(t, workspace.node('InputBar'), {
+    openAICompatibleProfiles: () => gate.promise,
+    ...(oauth && { generationProviders: async () => [{ provider: 'xai_grok_oauth', can_generate: true, default_image_model: 'oauth-model' }] }),
+  });
+  await bar.flush();
+  workspace.update({ libraryScope: 'known-A' }); await workspace.flush();
+  bar.update(workspace.node('InputBar'));
+  gate.resolve(oauth ? { profiles: [] } : {
+    profiles: [{ id: 'original-api', configured: true, model: 'default-model' }], default_profile_id: 'original-api',
+  });
+  await bar.flush();
+  assert.equal(settings.provider, oauth ? 'xai_grok_oauth' : 'openai_compatible');
+  assert.equal(settings.model, oauth ? 'oauth-model' : 'default-model');
+  if (!oauth) {
+    assert.equal(settings.profileId, 'original-api');
+    assert.equal(settings.unavailable, undefined);
+  }
+  assert.deepEqual(bar.state.posts, []);
 });
 
 test('initial library resolution reopens a focused job with fresh metadata and ignores the earlier response', async t => {

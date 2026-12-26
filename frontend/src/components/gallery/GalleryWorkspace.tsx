@@ -129,7 +129,8 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
   },[refreshKey]);
   useEffect(()=>{
     readSequence.current++;readLock.current=undefined;
-    const scopeChanged=displayedScope.current?.value!==libraryScope;
+    const previousLibrary=displayedScope.current?.value;
+    const scopeChanged=previousLibrary!==libraryScope;
     const firstRead=!displayedScope.current;
     if(scopeChanged)filterPages.current.clear();
     displayedScope.current=scope;
@@ -140,7 +141,9 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
       forceFresh.current=scopeChanged;
       setJobs(cached?.jobs||[]);setTotal(cached?.total||0);setLoading(!cached);setFromCache(Boolean(cached));
       if(scopeChanged){
-        if(!firstRead)draftRevision.current++;
+        // The first config response identifies the startup library. Treating
+        // it as an edit would skip the saved draft and persist an empty one.
+        if(previousLibrary!==undefined)draftRevision.current++;
         setError('');setMessage('');
         setBatch(undefined);setDetail(undefined);setLightbox(undefined);detailSequence.current++;detailMutation.current=Symbol();
       }

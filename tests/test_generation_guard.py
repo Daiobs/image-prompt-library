@@ -192,6 +192,35 @@ def test_legacy_empty_oauth_batch_cannot_starve_next_job_after_restart(gallery, 
     assert not pending
 
 
+def test_preflight_run_cannot_replace_an_explicit_empty_oauth_edit_with_the_original(gallery, monkeypatch):
+    repo, pending, sent = gallery
+    client = TestClient(create_app(repo.library_path))
+    provider = queue.CODEX_PROVIDER_ID
+    old = repo.create_job(GenerationJobCreate(provider=provider, prompt_text="Original"))
+    healthy = repo.create_job(GenerationJobCreate(provider=provider, prompt_text="Valid"))
+    with connect(repo.library_path) as db:
+        db.execute("UPDATE generation_jobs SET edited_prompt_text='' WHERE id=?", (old.id,))
+
+    def generate(_self, prompt, *args, **kwargs):
+        sent.append(prompt)
+        return base64.b64encode(png("green")).decode(), {}
+
+    monkeypatch.setattr(OpenAICodexNativeProvider, "_collect_image", generate)
+    queue.enqueue_generation_jobs(repo.library_path, provider=provider)
+    assert len(pending) == 2
+    for _ in range(2):
+        function, args = pending.pop(0)
+        function(*args)
+    rejected = repo.get_job(old.id)
+    assert rejected.status == "failed" and rejected.metadata["_generation_preflight_failed"]
+    assert repo.get_job(healthy.id).status == "succeeded" and sent == ["Valid"]
+    for action in ("retry", "run"):
+        response = client.post(f"{BASE}/{old.id}/{action}")
+        assert response.status_code == 409 and "prompt" in response.text.lower()
+        assert repo.get_job(old.id) == rejected
+    assert not pending and sent == ["Valid"]
+
+
 @pytest.mark.parametrize("provider", [queue.CODEX_PROVIDER_ID, queue.GROK_PROVIDER_ID, "openai_compatible"])
 def test_inconsistent_legacy_queue_keeps_evidence_and_leaves_slots_for_new_jobs(gallery, provider):
     repo, pending, sent = gallery
@@ -222,6 +251,8 @@ def test_inconsistent_legacy_queue_keeps_evidence_and_leaves_slots_for_new_jobs(
     '{"execution":{"timings":{"providerMs":0}}}', '{"recipeDispatch":{"step":1}}',
     '{"execution":null}', '{"execution":{"phase":"queued","timings":[]}}',
     '{"execution":{"phase":"unknown","timings":{}}}', '{"execution":{"phase":[],"timings":{}}}',
+    '{"failure":{"outcomeUnknown":true}}', '{"error_diagnostics":{"category":"read_timeout"}}',
+    '{"error_diagnostics":{"http_status":502}}', '{"stale_running_marked_failed":true}',
 ])
 def test_scan_claim_and_preflight_leave_conflicting_queue_metadata_intact(gallery, evidence):
     repo, _, sent = gallery

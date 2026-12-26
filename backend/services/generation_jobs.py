@@ -279,6 +279,11 @@ def _unclaimed_queue_metadata(metadata) -> bool:
     """Damaged execution records cannot be claimed, even for a preflight."""
     if not isinstance(metadata, dict):
         return False
+    # Failed attempts keep their receipts on the original job. A legitimate
+    # queued retry has its own identity and does not inherit these fields.
+    if (metadata.get("failure") is not None or metadata.get("error_diagnostics") is not None
+            or metadata.get("stale_running_marked_failed")):
+        return False
     if "execution" in metadata:
         execution = metadata["execution"]
         if (not isinstance(execution, dict) or execution.get("phase") != "queued"

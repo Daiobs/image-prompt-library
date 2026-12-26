@@ -200,13 +200,14 @@ def _run_provider_job(library, job_id, provider, *, allow_preflight_retry=False)
     job = repo.get_job(job_id)
     if repo.local_result_recovery(job_id) is not None:
         return repo.recover_local_result(job_id)
-    if job.status == "queued":
+    if job.status == "queued" or allow_preflight_retry:
         # Older queues can contain blank OAuth prompts. Both OAuth adapters
-        # reject these before claiming them, causing an endless queue wake.
+        # must honor an explicit empty edit, including a direct preflight retry.
         try:
             require_oauth_prompt(job)
         except GenerationJobConflict as error:
-            repo.mark_preflight_failed(job_id, str(error))
+            if job.status == "queued":
+                repo.mark_preflight_failed(job_id, str(error))
             raise
     if provider == CODEX_PROVIDER_ID and allow_preflight_retry:
         return _provider_for(provider).run_job(library, job_id, allow_preflight_retry=True)
