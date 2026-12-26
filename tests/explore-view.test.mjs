@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import test, { after, before } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createServer } from 'vite';
+import { createServer, resolveConfig } from 'vite';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const FRONTEND_ROOT = fileURLToPath(new URL('../frontend', import.meta.url));
@@ -156,6 +156,20 @@ before(async () => {
 
 after(async () => {
   await vite?.close();
+});
+
+test('only the read-only demo excludes the live Agent module graph', async () => {
+  const importer = fileURLToPath(new URL('../frontend/src/App.tsx', import.meta.url));
+  const specifier = './components/agent/AgentWorkspace';
+  const app = await readFile(importer, 'utf8');
+  assert.ok(app.includes(`import AgentWorkspace from '${specifier}'`));
+  assert.match(app, /\{!isDemoMode && <>\s*<GalleryWorkspace[^\n]*\s*<AgentWorkspace/);
+  for (const mode of ['production', 'demo']) {
+    const config = await resolveConfig({ mode, logLevel: 'silent' }, 'build');
+    const resolved = await config.createResolver()(specifier, importer);
+    const expected = config.env.VITE_DEMO_MODE === 'true' ? 'AgentWorkspace.demo.tsx' : 'AgentWorkspace.tsx';
+    assert.ok(resolved?.endsWith('/components/agent/' + expected), mode);
+  }
 });
 
 test('all workspaces keep the same main navigation and move Library search into a separate tool row', () => {
@@ -1070,7 +1084,7 @@ test('Explore wiring preserves Library management, semantic appearance, and rest
   assert.match(app, /const showFloatingActions = Boolean\(hasChosenUiLanguage/);
   assert.match(galleryWorkspace, /detailSequence\s*=\s*useRef\(0\)/);
   assert.match(galleryWorkspace, /sequence\s*===\s*detailSequence\.current[\s\S]*?setDetail/);
-  assert.match(galleryWorkspace, /const closeDetail\s*=\s*\(\)\s*=>\s*\{detailSequence\.current\+\+;setDetail\(undefined\)/);
+  assert.match(galleryWorkspace, /const closeDetail\s*=\s*useCallback\(\(\)\s*=>\s*\{if\(!ownsScope\(\)\)return;detailSequence\.current\+\+;setDetail\(undefined\);setLightbox\(undefined\)/);
   assert.match(app, /const clustersRequestRef = useRef\(0\)/);
   assert.match(app, /const libraryTotalRequestRef = useRef\(0\)/);
   assert.match(app, /if \(libraryTotalRequestRef\.current === requestId\) setLibraryTotal/);

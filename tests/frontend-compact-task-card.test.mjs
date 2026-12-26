@@ -10,10 +10,10 @@ async function compile(relative) {
 }
 function evaluate(js, dependencies, timers = globalThis) {
   const module = { exports: {} };
-  new Function('require', 'module', 'exports', 'setTimeout', 'clearTimeout', js)(name => {
+  new Function('require', 'module', 'exports', 'setTimeout', 'clearTimeout', 'document', js)(name => {
     if (name in localRecoveryDependencies) return localRecoveryDependencies[name]; assert.ok(name in dependencies, `unmocked dependency: ${name}`);
     return dependencies[name];
-  }, module, module.exports, timers.setTimeout, timers.clearTimeout);
+  }, module, module.exports, timers.setTimeout, timers.clearTimeout, { visibilityState: 'visible' });
   return module.exports;
 }
 const component = await compile('../frontend/src/components/gallery/TaskGrid.tsx');
@@ -62,9 +62,11 @@ function render(t, job, selected = new Set(), copy = async () => true) {
     } },
     '../../utils/clipboard': { copyTextToClipboard: async text => { events.copied.push(text); return copy(text); } },
   }, clock);
-  const update = () => {
+  const props = { jobs: Array.isArray(job) ? job : [job], selected, scrollRef, onOpen: value => events.opened.push(value), onReuse: (...values) => events.reused.push(values), onSelection: value => events.selected.push(value), onMessage: value => events.messages.push(value) };
+  const update = (next = {}) => {
     dirty = false; cursor = 0;
-    tree = TaskGrid({ jobs: [job], selected, scrollRef, onOpen: value => events.opened.push(value), onReuse: (...values) => events.reused.push(values), onSelection: value => events.selected.push(value), onMessage: value => events.messages.push(value) });
+    Object.assign(props, next);
+    tree = TaskGrid(props);
     effects.splice(0).forEach(effect => effect());
   };
   const flush = async () => { for (let i = 0; i < 10; i++) { if (dirty) update(); await Promise.resolve(); } if (dirty) update(); };
@@ -72,7 +74,7 @@ function render(t, job, selected = new Set(), copy = async () => true) {
   update();
   const unmount = () => slots.forEach(slot => slot?.cleanup?.());
   t.after(unmount);
-  return { get tree() { return tree; }, events, flush, advance, unmount, find: (type, predicate) => descendants(tree).find(node => node.type === type && predicate(node.props))?.props };
+  return { get tree() { return tree; }, events, flush, update, advance, unmount, find: (type, predicate) => descendants(tree).find(node => node.type === type && predicate(node.props))?.props };
 }
 const prompt = '  完整提示词\r\n\n原样保留\t ';
 const job = {
@@ -94,6 +96,28 @@ test('compact card retains actual dimensions, full model, exact prompt and origi
   assert.equal(h.find('small', props => props.className === 'pg-card-model').title, job.model);
   assert.equal(h.find('a', props => props['aria-label'] === '下载原图').href, '/media/generation-results/original.webp');
   assert.equal(h.find('time', () => true).dateTime, job.created_at);
+});
+
+test('ten running clocks keep ticking without rebuilding completed cards or freezing selection and actions', async t => {
+  const started_at = '2026-01-01T10:00:00Z';
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.parse(started_at) });
+  const active = Array.from({ length: 10 }, (_, i) => ({ ...job, id: `running-${i}`, status: 'running', started_at, result_path: null }));
+  const h = render(t, [...active, job]);
+  await h.flush();
+  const cards = () => h.tree.props.children[0];
+  const completed = cards()[10];
+  t.mock.timers.tick(1000); await h.flush();
+  assert.equal(descendants(h.tree).filter(node => node.props['aria-label'] === '已运行 00:01').length, 10);
+  assert.equal(cards()[10], completed);
+  const opened = [];
+  h.update({ selected: new Set([job.id]), onOpen: value => opened.push(value) });
+  assert.equal(h.find('button', p => p['aria-label'] === `选择任务 ${job.id}`)['aria-pressed'], true);
+  h.find('button', p => p['aria-label'] === `查看任务 ${job.id}`).onClick();
+  assert.deepEqual(opened, [job]);
+  h.update({ jobs: [{ ...job, id: active[0].id }, ...active.slice(1), job] });
+  t.mock.timers.tick(1000); await h.flush();
+  assert.equal(descendants(h.tree).filter(node => node.props['aria-label'] === '已运行 00:02').length, 9);
+  assert.ok(descendants(cards()[0]).some(node => node.type === 'a' && node.props.download));
 });
 
 test('running stream preview is labelled provisional and cannot be downloaded or reused as a result', t => {
