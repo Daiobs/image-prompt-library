@@ -1,0 +1,132 @@
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from backend import repositories
+from backend.db import connect
+from backend.repositories import ItemRepository
+from backend.routers.items import router
+from backend.schemas import ItemCreate, PromptIn
+
+
+def test_item_pages_bound_sqlite_limits_and_keep_count_only_requests(tmp_path):
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.state.library_path = tmp_path / "library"
+    repo = ItemRepository(app.state.library_path)
+    repo.create_item(ItemCreate(title="One"))
+    client = TestClient(app)
+    for params in ({"limit": -1}, {"offset": -1}, {"offset": 2**63}):
+        assert client.get("/api/items", params=params).status_code == 422
+    assert client.get("/api/items", params={"limit": 0}).json() == {
+        "items": [], "total": 1, "limit": 0, "offset": 0,
+    }
+    assert client.get("/api/items", params={"limit": 1001, "offset": 2**63 - 1}).json() == {
+        "items": [], "total": 1, "limit": 1000, "offset": 2**63 - 1,
+    }
+
+
+def test_keyword_search_keeps_substrings_and_fts_without_multiplying_relations(tmp_path, monkeypatch):
+    repo = ItemRepository(tmp_path / "library")
+    indexed = repo.create_item(ItemCreate(title="A", source_name="OnlyIndexed"))
+    fallback = repo.create_item(ItemCreate(
+        title="B", favorite=True, cluster_name="StudyRoom", notes="NotesText",
+        tags=[f"Topic{n}" for n in range(12)],
+        prompts=[PromptIn(text=f"山水画里的飞鸟{n}", language=f"example-{n}") for n in range(8)],
+    ))
+    with connect(repo.library_path) as conn:
+        conn.execute("DELETE FROM item_search WHERE item_id=?", (fallback.id,))
+
+    assert [x.id for x in repo.list_items(q="OnlyInd").items] == [indexed.id]
+    for query in ("画里的", "opic7", "udyR", "tesT", "tag:opic7 tag:opic8 fav:true 画里的"):
+        page = repo.list_items(q=query, cluster="StudyRoom", tag="Topic7")
+        assert page.total == 1 and page.items[0].id == fallback.id
+    assert repo.list_items(q="画里的", offset=1).total == 1
+    assert repo.list_items(q="画里的", favorite=False).total == 0
+
+    # Count actual prompt comparisons on a miss, including the work for total.
+    prompts_seen = []
+
+    def missing_keyword(pattern, value):
+        if value and value.startswith("山水画"):
+            prompts_seen.append(value)
+        return False
+
+    def traced_connect(library):
+        conn = connect(library)
+        conn.create_function("like", 2, missing_keyword)
+        return conn
+
+    monkeypatch.setattr(repositories, "connect", traced_connect)
+    assert repo.list_items(q="!!!").total == 0
+    assert sorted(prompts_seen) == sorted(prompt.text for prompt in fallback.prompts)
+
+
+def test_item_and_prompts_are_read_from_the_same_snapshot(tmp_path, monkeypatch):
+    repo = ItemRepository(tmp_path / "library")
+    item = repo.create_item(ItemCreate(title="Before", prompts=[PromptIn(text="Before")]))
+    writes = []
+
+    def edit_after_page(sql):
+        if not writes and "FROM prompts" in sql:
+            with connect(repo.library_path) as writer:
+                writer.execute("UPDATE items SET title='After' WHERE id=?", (item.id,))
+                writer.execute("UPDATE prompts SET text='After' WHERE item_id=?", (item.id,))
+            writes.append(item.id)
+
+    def traced_connect(library):
+        conn = connect(library)
+        conn.set_trace_callback(edit_after_page)
+        return conn
+
+    monkeypatch.setattr(repositories, "connect", traced_connect)
+    card, = repo.list_items().items
+    assert writes == [item.id]
+    assert (card.title, card.prompt_snippet) == ("Before", "Before")
+    assert repo.get_item(item.id).prompt_snippet == "After"
+
+
+def test_cluster_previews_are_batched_and_keep_one_image_per_visible_card(tmp_path, monkeypatch):
+    repo = ItemRepository(tmp_path / "library")
+    with connect(repo.library_path) as conn:
+        conn.executemany("INSERT INTO clusters(id,name,created_at,updated_at) VALUES(?1,?1,'2026','2026')",
+                         [(f"cluster-{i:02d}",) for i in range(20)])
+        conn.execute("""INSERT INTO items(id,title,slug,cluster_id,created_at,updated_at)
+                        SELECT id,id,id,id,'2026','2026' FROM clusters""")
+        conn.executemany("""INSERT INTO items(id,title,slug,cluster_id,archived,deleted_at,created_at,updated_at)
+                            VALUES(?1,?1,?1,'cluster-00',?2,?3,'2026','2026')""", [
+            ("archived", 1, None), ("trash", 0, "2026"), ("one", 0, None), ("two", 0, None),
+            ("three", 0, None), ("four", 0, None), ("five", 0, None),
+        ])
+        conn.executemany("""INSERT INTO images(id,item_id,original_path,thumb_path,preview_path,role,sort_order,created_at)
+                            VALUES(?1,?2,'originals/' || ?1,?3,?4,?5,?6,'2026')""", [
+            ("hidden", "archived", None, None, "result_image", 0),
+            ("deleted", "trash", None, None, "result_image", 0),
+            ("reference", "one", None, None, "reference_image", 0),
+            ("z-first", "one", "thumbs/shared", None, "result_image", 1),
+            ("a-tied", "one", "thumbs/second", None, "result_image", 1),
+            ("same-path", "two", "thumbs/shared", None, "result_image", 1),
+            ("preview", "three", "", "previews/three", "result_image", 2),
+            ("original", "four", None, None, "result_image", 3),
+            ("later", "five", None, None, "reference_image", 0),
+        ])
+        conn.executemany("INSERT INTO tags(id,name,created_at) VALUES(?1,?1,'2026')", [("shown",), ("hidden",)])
+        conn.execute("INSERT INTO item_tags(item_id,tag_id) SELECT id,'shown' FROM items")
+        conn.execute("INSERT INTO item_tags(item_id,tag_id) VALUES('archived','hidden'),('trash','hidden')")
+
+    assert [(t.name, t.count) for t in repo.list_tags()] == [("hidden", 0), ("shown", 25)]
+    reads = []
+
+    def traced_connect(library):
+        conn = connect(library)
+        conn.set_trace_callback(reads.append)
+        return conn
+
+    monkeypatch.setattr(repositories, "connect", traced_connect)
+    clusters = repo.list_clusters()
+    assert len([sql for sql in reads if sql.lstrip().upper().startswith(("SELECT", "WITH"))]) <= 2
+    assert [c.id for c in clusters] == [f"cluster-{i:02d}" for i in range(20)]
+    assert all(c.count == 1 and not c.preview_images for c in clusters[1:])
+    first = clusters[0]
+    assert first.count == 6
+    assert first.preview_item_ids == ["one", "two", "three", "four"]
+    assert first.preview_images == ["thumbs/shared", "thumbs/shared", "previews/three", "originals/original"]
