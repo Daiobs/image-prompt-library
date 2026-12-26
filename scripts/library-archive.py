@@ -34,6 +34,14 @@ def build_parser() -> argparse.ArgumentParser:
     backup.add_argument("--output", type=Path, help="archive path (outside the active library)")
     backup.add_argument("--backup-dir", type=Path, help="directory for a timestamped archive")
 
+    originals = commands.add_parser("export-originals", allow_abbrev=False,
+                                     help="export local Library originals into one new folder",
+                                     description="Close the app first. Export result and reference images without "
+                                                 "re-encoding. Excludes trash and merges identical files by SHA-256.")
+    originals.add_argument("--library", required=True, help="existing Library directory containing db.sqlite")
+    originals.add_argument("--output", required=True, help="new folder outside the Library, under an existing directory")
+    originals.add_argument("--include-archived", action="store_true", help="also include archived items")
+
     verify = commands.add_parser("verify-backup", help="validate archive structure, hashes, and SQLite")
     verify.add_argument("archive", type=Path)
     _common_library(verify)
@@ -59,6 +67,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "backup":
             path = backup_library(args.library, args.output, args.backup_dir)
             print(f"Backup created: {path}")
+        elif args.command == "export-originals":
+            from backend.services.library_originals import export_originals
+            result = export_originals(args.library, args.output, include_archived=args.include_archived)
+            print(f"Export complete (unique files={result.files}, image records={result.records}, "
+                  f"duplicates={result.records - result.files}, without stored SHA-256={result.without_hash}).")
         elif args.command == "verify-backup":
             manifest = verify_backup(args.archive, args.library)
             print(
