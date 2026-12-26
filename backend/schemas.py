@@ -289,6 +289,11 @@ class GenerationJobList(BaseModel):
     generation_sets: List[GenerationJobSetRecord] = Field(default_factory=list)
     provider_queue_states: List[GenerationProviderQueueState] = Field(default_factory=list)
 
+class GenerationGalleryPage(GenerationJobList):
+    gallery_revision: str
+    gallery_order: List[str] = Field(default_factory=list)
+    gallery_next_id: Optional[str] = None
+
 class GenerationJobAcceptResult(BaseModel):
     job: GenerationJobRecord
     item: ItemDetail

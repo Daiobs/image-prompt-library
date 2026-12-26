@@ -15,7 +15,7 @@ from pathlib import Path, PureWindowsPath
 from PIL import Image, UnidentifiedImageError
 
 from backend.config import resolve_library_storage_path
-from backend.db import connect, init_db
+from backend.db import connect
 from backend.repositories import ItemRepository, StoredImageInput, new_id, now
 from backend.schemas import (
     ImportDraftAcceptResult,
@@ -150,7 +150,6 @@ def resolve_import_staging_path(library_path: Path | str, staged_path: str, *, r
 class ImportDraftRepository:
     def __init__(self, library_path: Path | str):
         self.library_path = Path(library_path)
-        init_db(self.library_path)
         self.items = ItemRepository(self.library_path)
 
     def create_draft(self, payload: ImportDraftCreate) -> ImportDraftRecord:

@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Path, Query, Request
 from fastapi.responses import JSONResponse
 
-from backend.routers.generation_jobs import _sanitize_generation_job_record
+from backend.services.generation_presentation import public_job
 from backend.services.agent_image_retry import AgentImageRetryCreate, AgentImageRetryRepository
 from backend.services.generation_queue import enqueue_generation_jobs
 
@@ -9,7 +9,7 @@ router = APIRouter(prefix='/generation-jobs', tags=['agent'])
 
 
 def public_receipt(receipt):
-    return {**receipt, 'job': _sanitize_generation_job_record(receipt['job']).model_dump()}
+    return {**receipt, 'job': public_job(receipt['job']).model_dump()}
 
 
 @router.get('/retry-submissions/{retry_id}')

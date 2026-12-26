@@ -14,7 +14,7 @@ from uuid import uuid4
 from PIL import Image
 
 from backend.agent_schemas import ASTRA_MODEL, TERRA_MODEL, AgentConfig, AgentRoundCreate, reasoning_effort_issue
-from backend.db import connect, init_db
+from backend.db import connect
 from backend.schemas import GenerationJobCreate
 from backend.services.generation_jobs import (
     GenerationJobRepository, GenerationImageValidationError, resolve_generation_input_image_path,
@@ -27,10 +27,13 @@ from backend.services import agent_editing_task as editing
 from backend.services.agent_context_scope import addressed_rounds, freeze_addresses
 from backend.services import agent_task_state as task_state
 from backend.services import generation_retry_lineage as lineage
+from backend.services.generation_presentation import public_job
 from backend.services.agent_diagnostics import MISSING_FINAL_ANSWER, classify_failure, image_job_outcome_unknown, response_rejected, safe_diagnostics
 from backend.services.api_network import NETWORK_DEFAULTS, network_identity
 
 ACTIVE_STATES = {"queued", "running", "waiting_for_jobs", "stop_requested"}
+_SNAPSHOT_COLUMNS = """id, conversation_id, round_id, state, stop_requested, updated_at,
+                       upstream_outcome, body, error, frozen, usage"""
 MAX_REFERENCE_BYTES = 30 * 1024 * 1024
 ROUND_MENTION = re.compile(r"@(?:第)?(\d+)轮图(\d+)")
 REF_TAG = re.compile(r'<ref\b[^>]*\bid=[\"\'](round-\d+-(?:image|reference)-\d+)[\"\'][^>]*\s*/?>')
@@ -263,7 +266,6 @@ def aggregate_response_usage(steps):
 class AgentRepository:
     def __init__(self, library_path):
         self.library = Path(library_path)
-        init_db(self.library)
         self.jobs = GenerationJobRepository(self.library)
 
     def config(self):
@@ -359,15 +361,28 @@ class AgentRepository:
             ))"""
             parameters.extend([pattern, pattern, pattern])
         with connect(self.library) as conn:
-            rows = conn.execute(f"SELECT c.* FROM agent_conversations c WHERE {where} ORDER BY c.updated_at DESC,c.id LIMIT ? OFFSET ?",
-                                (*parameters, limit + 1, offset)).fetchall()
-            values = []
-            for row in rows[:limit]:
-                running = conn.execute("SELECT id FROM agent_requests WHERE conversation_id=? AND state IN ('queued','running','waiting_for_jobs','stop_requested') LIMIT 1", (row["id"],)).fetchone()
-                values.append({"id": row["id"], "title": row["title"], "activeRoundId": row["active_round_id"],
-                               "createdAt": row["created_at"], "updatedAt": row["updated_at"], "revision": row["revision"],
-                               "roundCount": conn.execute("SELECT count(*) FROM agent_rounds WHERE conversation_id=? AND deleted=0", (row["id"],)).fetchone()[0],
-                               "runningRequestId": running[0] if running else None})
+            conn.execute("BEGIN")
+            rows = conn.execute(f"""
+                WITH page AS (
+                    SELECT c.id,c.title,c.active_round_id,c.created_at,c.updated_at,c.revision
+                    FROM agent_conversations c WHERE {where}
+                    ORDER BY c.updated_at DESC,c.id LIMIT ? OFFSET ?
+                )
+                SELECT page.*, (SELECT COUNT(*) FROM agent_rounds r
+                    WHERE r.conversation_id=page.id AND r.deleted=0) AS round_count
+                FROM page ORDER BY updated_at DESC,id
+            """, (*parameters, limit + 1, offset)).fetchall()
+            running = {}
+            if rows:
+                for cid, rid in conn.execute("""SELECT conversation_id,id FROM agent_requests
+                        WHERE state IN ('queued','running','waiting_for_jobs','stop_requested')
+                        AND conversation_id IN (SELECT value FROM json_each(?))""",
+                        (encoded([row["id"] for row in rows[:limit]]),)):
+                    running.setdefault(cid, rid)
+            values = [{"id": row["id"], "title": row["title"], "activeRoundId": row["active_round_id"],
+                       "createdAt": row["created_at"], "updatedAt": row["updated_at"], "revision": row["revision"],
+                       "roundCount": row["round_count"], "runningRequestId": running.get(row["id"])}
+                      for row in rows[:limit]]
         return {"conversations": values, "nextCursor": str(offset + limit) if len(rows) > limit else None}
 
     def patch_conversation(self, cid, payload):
@@ -702,22 +717,30 @@ class AgentRepository:
 
     def image(self, asset_id):
         if asset_id.startswith("output_"):
-            job_id = asset_id[7:]
             try:
-                job = self.jobs.get_job(job_id)
-                path = job.result_path if job.status in {"succeeded", "accepted"} else None
-                available = bool(path and (self.library / path).is_file())
-                partial = (job.metadata or {}).get("agent", {}).get("partialImageId")
-                preview = self.image(partial) if partial and job.status in {"queued", "running"} else None
-                return {"id": asset_id, "source": {"kind": "job", "jobId": job_id},
-                        "status": "available" if available else "pending" if job.status in {"queued", "running"} else "removed",
-                        "url": "/media/" + quote(path, safe="/") if available else preview["url"] if preview else None, "thumbnailUrl": None,
-                        "width": job.result_width, "height": job.result_height, "sha256": job.result_sha256,
-                        "mimeType": Image.MIME.get({".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}.get(Path(path or "").suffix))}
+                job = self.jobs.get_job(asset_id[7:])
             except KeyError:
-                return {"id": asset_id, "source": {"kind": "job", "jobId": job_id}, "status": "removed",
-                        "url": None, "thumbnailUrl": None, "width": None, "height": None, "sha256": None, "mimeType": None}
-        asset = self.asset(asset_id)
+                job = None
+            return self._output_image(asset_id, job, self.image)
+        return self._asset_image(self.asset(asset_id))
+
+    def _output_image(self, asset_id, job, resolve_image):
+        source = {"kind": "job", "jobId": asset_id[7:]}
+        if job is None:
+            return {"id": asset_id, "source": source, "status": "removed",
+                    "url": None, "thumbnailUrl": None, "width": None, "height": None, "sha256": None, "mimeType": None}
+        path = job.result_path if job.status in {"succeeded", "accepted"} else None
+        available = bool(path and (self.library / path).is_file())
+        partial = (job.metadata or {}).get("agent", {}).get("partialImageId")
+        preview = resolve_image(partial) if partial and job.status in {"queued", "running"} else None
+        return {"id": asset_id, "source": source,
+                "status": "available" if available else "pending" if job.status in {"queued", "running"} else "removed",
+                "url": "/media/" + quote(path, safe="/") if available else preview["url"] if preview else None, "thumbnailUrl": None,
+                "width": job.result_width, "height": job.result_height, "sha256": job.result_sha256,
+                "mimeType": Image.MIME.get({".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}.get(Path(path or "").suffix))}
+
+    def _asset_image(self, asset):
+        asset_id = asset["id"]
         available = (self.library / asset["path"]).is_file()
         return {"id": asset_id, "source": json.loads(asset["source"]), "status": "available" if available else "removed",
                 "url": "/media/" + quote(asset["path"], safe="/") if available else None, "thumbnailUrl": None,
@@ -1852,20 +1875,46 @@ class AgentRepository:
             self._save_round(conn, round_data)
             self._touch(conn, request["conversation_id"])
 
+    @staticmethod
+    def _snapshot_fields(row):
+        value = dict(row)
+        for key in ('body', 'frozen', 'usage', 'error'):
+            value[key] = json.loads(value[key]) if value[key] else None
+        return value
+
+    def _snapshot_request(self, conn, request_id):
+        # Execution needs the frozen input history and all step outputs. A view
+        # uses the round's public receipts and only the request fields below.
+        row = conn.execute(f"SELECT {_SNAPSHOT_COLUMNS} FROM agent_requests WHERE id=?", (request_id,)).fetchone()
+        if row is None:
+            raise AgentError("not_found", "请求不存在。", 404)
+        return self._snapshot_fields(row)
+
     def snapshot(self, cid=None, request_id=None):
-        request = self.request(request_id) if request_id else None
-        cid = cid or request["conversation_id"]
         with connect(self.library) as conn:
+            conn.execute("BEGIN")
+            request = self._snapshot_request(conn, request_id) if request_id else None
+            if request and cid is not None and request["conversation_id"] != cid:
+                raise AgentError("not_found", "请求不存在。", 404)
+            cid = cid or request["conversation_id"]
             conversation = self._conversation(conn, cid)
             rounds = self._rounds(conn, cid)
             # Read historical identities from their own request, never today's
             # profile. Older requests do not claim a provider name was recorded.
-            historical_requests = {row['id']: {**dict(row), 'body': json.loads(row['body']), 'frozen': json.loads(row['frozen']),
-                                                'usage': json.loads(row['usage']), 'error': json.loads(row['error']) if row['error'] else None}
-                                   for row in conn.execute('SELECT id,state,stop_requested,updated_at,upstream_outcome,body,error,frozen,usage FROM agent_requests WHERE conversation_id=?', (cid,))}
-            completed_text = dict(conn.execute(
-                "SELECT s.request_id, MAX(s.step) FROM agent_steps s JOIN agent_requests r ON r.id=s.request_id "
-                "WHERE r.conversation_id=? AND s.state='completed' GROUP BY s.request_id", (cid,)))
+            visible = [r["requestId"] for r in rounds]
+            historical_requests = {}
+            if request:
+                historical_requests[request_id] = request
+            remaining = [rid for rid in visible if rid not in historical_requests]
+            if remaining:
+                historical_requests.update((row["id"], self._snapshot_fields(row)) for row in conn.execute(
+                    f"""SELECT {_SNAPSHOT_COLUMNS} FROM agent_requests
+                        WHERE id IN (SELECT value FROM json_each(?)) AND conversation_id=?""",
+                    (encoded(remaining), cid)))
+            completed_text = dict(conn.execute("""
+                SELECT request_id, MAX(step) FROM agent_steps
+                WHERE request_id IN (SELECT value FROM json_each(?)) AND state='completed' GROUP BY request_id
+            """, (encoded(visible),)))
             missing = _legacy_missing_answers(conn, rounds, historical_requests)
             task = editing.current_task(conversation, rounds, conversation['active_round_id'])
             for round_data in rounds:
@@ -1873,10 +1922,71 @@ class AgentRepository:
                 round_data["modelInfo"] = model_info(own.get("frozen", {}), round_data)
             if request is None and rounds:
                 current = next((r for r in rounds if r["id"] == conversation["active_round_id"]), rounds[-1])
-                request = self.request(current["requestId"])
-        return self._public_snapshot(conversation, rounds, request, historical_requests, completed_text, task, missing)
+                request = historical_requests.get(current["requestId"])
+                if request is None:
+                    raise AgentError("not_found", "请求不存在。", 404)
+            if request:
+                current = next((r for r in rounds if r["id"] == request["round_id"]), None)
+                if current is None:
+                    # A direct request lookup can outlive its visible round.
+                    stored = conn.execute(
+                        "SELECT data FROM agent_rounds WHERE id=? AND request_id=? AND conversation_id=?",
+                        (request["round_id"], request["id"], cid),
+                    ).fetchone()
+                    if stored is None:
+                        raise AgentError("not_found", "请求不存在。", 404)
+                    current = json.loads(stored["data"])
+                request = dict(request, round=current)
+            return self._public_snapshot(conn, conversation, rounds, request, historical_requests, completed_text, task, missing)
 
-    def _public_snapshot(self, conversation, rounds, request, historical_requests, completed_text, task, missing):
+    def _snapshot_media(self, conn, rounds, task, context):
+        """Resolve each job and each local asset once, in first-reference order."""
+        job_ids = dict.fromkeys(jid for row in rounds for jid in editing.all_output_ids(row))
+        records = self.jobs.records_by_ids(conn, list(job_ids))
+        image_ids = {}
+        for row in rounds:
+            for aid in editing.all_input_ids(row):
+                image_ids[aid] = None
+            if row["maskImageId"]:
+                image_ids[row["maskImageId"]] = None
+            for jid in editing.all_output_ids(row):
+                job = records.get(jid)
+                preview = job and (job.metadata or {}).get("agent", {}).get("partialImageId")
+                if preview:
+                    image_ids[preview] = None
+                image_ids["output_" + jid] = None
+        for aid in editing.required_asset_ids(task) + editing.required_asset_ids(context):
+            image_ids[aid] = None
+
+        # An older round may retain a reference to an output that isn't in
+        # its tool list. Read it in the same transaction, but do not expose
+        # its job or preview as a separate result of this conversation.
+        inputs = self.jobs.records_by_ids(conn, [
+            aid[7:] for aid in image_ids if aid.startswith("output_") and aid[7:] not in job_ids
+        ])
+        local = [aid for aid in image_ids if not aid.startswith("output_")]
+        for job in inputs.values():
+            preview = (job.metadata or {}).get("agent", {}).get("partialImageId")
+            if preview and job.status in {"queued", "running"}:
+                local.append(preview)
+        images = {}
+        if local:
+            images = {row["id"]: self._asset_image(row) for row in conn.execute("""
+                SELECT id,source,path,mime_type,width,height,sha256 FROM agent_assets
+                WHERE id IN (SELECT value FROM json_each(?))
+            """, (encoded(local),))}
+
+        def resolve(aid):
+            if aid not in images:
+                if not aid.startswith("output_"):
+                    raise AgentError("reference_missing", "参考图片不存在。", 404)
+                jid = aid[7:]
+                images[aid] = self._output_image(aid, records.get(jid) or inputs.get(jid), resolve)
+            return images[aid]
+
+        return records, [resolve(aid) for aid in image_ids]
+
+    def _public_snapshot(self, conn, conversation, rounds, request, historical_requests, completed_text, task, missing):
         """Shared public projection for complete history and one observed round."""
         cid = conversation['id']
         context = task_state.current(conversation, rounds, conversation['active_round_id'])
@@ -1884,7 +1994,9 @@ class AgentRepository:
             context = {key: value for key, value in context.items() if not key.startswith('_')}
         from backend.services.agent_branch_context import branch_revision
         task_drafts = json.loads(conversation['editing_tasks'])
-        jobs, assets, messages = {}, {}, []
+        records, images = self._snapshot_media(conn, rounds, task, context)
+        jobs = {jid: job.model_dump() for jid, job in records.items()}
+        messages = []
         for r in rounds:
             r['branchTaskRevision'] = branch_revision(task_drafts, r)
             r.pop('_taskInputState', None)
@@ -1893,17 +2005,6 @@ class AgentRepository:
             if r.get('taskContext'):
                 r['taskContext'] = {key: value for key, value in r['taskContext'].items() if not key.startswith('_')}
             r.pop('_taskPromptArchive', None)  # Exact old drafts remain restorable without bloating public context.
-            for aid in editing.all_input_ids(r) + ([r["maskImageId"]] if r["maskImageId"] else []):
-                assets[aid] = self.image(aid)
-            for jid in editing.all_output_ids(r):
-                try:
-                    jobs[jid] = self.jobs.get_job(jid).model_dump()
-                    preview = (jobs[jid].get("metadata") or {}).get("agent", {}).get("partialImageId")
-                    if preview:
-                        assets[preview] = self.image(preview)
-                except KeyError:
-                    pass
-                assets["output_" + jid] = self.image("output_" + jid)
             own_request = historical_requests.get(r['requestId'])
             if own_request:
                 outcome = _request_outcome(own_request, r, last_completed_step=completed_text.get(r['requestId']))
@@ -1950,8 +2051,7 @@ class AgentRepository:
             ])
         request_view = None
         if request:
-            with connect(self.library) as conn:
-                links = conn.execute("SELECT * FROM agent_tool_jobs WHERE request_id=? ORDER BY step,rowid", (request["id"],)).fetchall()
+            links = conn.execute("SELECT * FROM agent_tool_jobs WHERE request_id=? ORDER BY step,rowid", (request["id"],))
             calls = {}
             for link in links:
                 key = (link["step"], link["call_id"])
@@ -1970,22 +2070,17 @@ class AgentRepository:
                             "params": request["body"]["params"], "imageCount": request["body"].get('imageCount', 1),
                             "authorization": request["body"]["authorization"], "usage": request["usage"], "toolCalls": list(calls.values()),
                             "canResume": request["state"] == "interrupted" and request["upstream_outcome"] != "unknown" and not request["stop_requested"]
-                                         and not self._receipts_block_resume(request['id']),
+                                         and any(r["id"] == request["round_id"] and r["requestId"] == request["id"] for r in rounds)
+                                         and not self._receipts_block_resume(request['id'], connection=conn),
                             "recoveryReason": request["error"]["message"] if request["error"] else None,
                             "upstreamOutcome": request["upstream_outcome"], "stopRequested": bool(request["stop_requested"]),
                             "upstreamMayContinue": bool(request["stop_requested"] and request["upstream_outcome"] == "unknown"), "error": request["error"]}
-        from backend.routers.generation_jobs import _sanitize_generation_job_record
-        from backend.schemas import GenerationJobRecord
-        for aid in editing.required_asset_ids(task):
-            assets[aid] = self.image(aid)
-        for aid in editing.required_asset_ids(context):
-            assets[aid] = self.image(aid)
         return {"schemaVersion": 1, "revision": conversation["revision"],
                 "conversation": {"id": cid, "title": conversation["title"], "activeRoundId": conversation["active_round_id"],
                                  "createdAt": conversation["created_at"], "updatedAt": conversation["updated_at"], "rounds": rounds, "messages": messages},
                 "request": request_view, "editingTask": task, "taskContext": context,
                 "contextMode": 'task' if context else 'legacy',
-                "jobs": [_sanitize_generation_job_record(GenerationJobRecord(**j)).model_dump() for j in jobs.values()], "images": list(assets.values())}
+                "jobs": [public_job(job).model_dump() for job in records.values()], "images": images}
 
     def progress_view(self, request_id):
         """Read only the observed round; never parse its frozen full history.
@@ -1996,13 +2091,7 @@ class AgentRepository:
         from backend.services.agent_progress import limited_view
         with connect(self.library) as conn:
             conn.execute('BEGIN')
-            row = conn.execute('''SELECT id,conversation_id,round_id,body,frozen,state,usage,error,
-                stop_requested,upstream_outcome FROM agent_requests WHERE id=?''', (request_id,)).fetchone()
-            if row is None:
-                raise AgentError('not_found', '请求不存在。', 404)
-            request = dict(row)
-            for key in ('body', 'frozen', 'usage', 'error'):
-                request[key] = json.loads(request[key]) if request[key] else None
+            request = self._snapshot_request(conn, request_id)
             conversation = self._conversation(conn, request['conversation_id'])
             if conversation['active_round_id'] != request['round_id']:
                 raise AgentError('progress_branch_changed', '当前分支已改变，请重新读取状态。')
@@ -2018,7 +2107,8 @@ class AgentRepository:
                 (request_id,)))
             missing = _legacy_missing_answers(conn, [round_data], {request_id: request})
             task = editing.current_task(conversation, [round_data], request['round_id'])
-        return limited_view(self._public_snapshot(conversation, [round_data], request, {request_id: request}, completed_text, task, missing))
+            return limited_view(self._public_snapshot(conn, conversation, [round_data], request, {request_id: request},
+                                                      completed_text, task, missing))
 
     def progress_structure(self, request_id):
         """Small structural marker, excluding text and current-round progress.

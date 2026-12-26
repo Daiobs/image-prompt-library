@@ -19,6 +19,24 @@ registration, and a registered successful image remain distinct. Stream previews
 and images accompanying failed or incomplete Native responses are not evidence of
 a successful final result. Unknown requests are not automatically replayed.
 
+### When a submission is interrupted
+
+The Gallery saves the job or batch and its idempotency receipt together. If
+SQLite reports a write error after the transaction committed, the server checks
+the original action and payload on a new connection. Only a matching receipt can
+wake its existing queue. A read of the receipt alone never starts work.
+
+Queue wake, job claim and preflight rejection all check that a queued record
+has no previous start, terminal state, saved result or conflicting execution
+evidence. A suspicious legacy record may remain visible as queued. Check the
+original task and supplier receipt before deciding what to do. Other eligible
+jobs can proceed. Blank OAuth prompts fail locally.
+
+Immediately before sending an image request, the worker checks retained local
+results and rechecks cancellation. If a result appeared during preparation,
+use local recovery. A request that has already left the machine can still
+complete at the provider after a stop.
+
 ## Checking an older request with no final receipt
 
 Gallery can show **结果待核对** for an old failed job that started but has no

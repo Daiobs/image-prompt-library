@@ -21,12 +21,13 @@ from threading import RLock
 from PIL import Image, UnidentifiedImageError
 
 from backend.config import resolve_library_storage_path
-from backend.db import connect, init_db
+from backend.db import connect
 from backend.repositories import ItemImageFileMissing, ItemRepository, StoredImageInput, new_id, now
 from backend.schemas import (
     GenerationJobAcceptAsNewItemRequest,
     GenerationJobAcceptResult,
     GenerationJobCreate,
+    GenerationGalleryPage,
     GenerationJobList,
     GenerationJobRecord,
     GenerationJobSetRecord,
@@ -37,6 +38,7 @@ from backend.schemas import (
 )
 from backend.services.credential_safety import contains_embedded_credential, sanitize_structured_credentials
 from backend.services import generation_retry_lineage as lineage
+from backend.services.gallery_history import gallery_delta
 from backend.services.image_store import MAX_IMAGE_PIXELS, _atomic_write_bytes, _file_sha256, store_image
 from backend.services.agent_diagnostics import (
     classify_failure, duration_ms, image_dispatch_possible, image_outcome_unknown, legacy_interruption, record_measurement, safe_diagnostics,
@@ -600,7 +602,7 @@ class GenerationJobRepository:
 
     def __init__(self, library_path: Path | str):
         self.library_path = Path(library_path)
-        init_db(self.library_path)
+        # ItemRepository initializes the shared library and runs migrations.
         self.items = ItemRepository(self.library_path)
 
     def _freeze_compatible_request(self, payload: GenerationJobCreate, *, queue_metadata=None) -> GenerationJobCreate:
@@ -1354,6 +1356,24 @@ class GenerationJobRepository:
             jobs=[self._record_from_row(row) for row in rows] if include_jobs else [],
         )
 
+    @staticmethod
+    def _rows_by_ids(conn, job_ids: list[str]) -> list[sqlite3.Row]:
+        """Fetch only the requested recipes, once each and in caller order."""
+        ids = list(dict.fromkeys(job_ids))
+        by_id = {}
+        for start in range(0, len(ids), 500):
+            batch = ids[start:start + 500]
+            rows = conn.execute(
+                f"SELECT * FROM generation_jobs WHERE id IN ({','.join('?' for _ in batch)})",
+                batch,
+            ).fetchall()
+            by_id.update((row["id"], row) for row in rows)
+        return [by_id[job_id] for job_id in ids if job_id in by_id]
+
+    def records_by_ids(self, conn, job_ids: list[str]) -> dict[str, GenerationJobRecord]:
+        return {row["id"]: self._record_from_row(row, connection=conn)
+                for row in self._rows_by_ids(conn, job_ids)}
+
     def list_jobs(
         self,
         *,
@@ -1362,6 +1382,8 @@ class GenerationJobRepository:
         source_item_id: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        gallery: bool = False,
+        gallery_revision: str | None = None,
     ) -> GenerationJobList:
         conditions = []
         params: list[object] = []
@@ -1378,27 +1400,35 @@ class GenerationJobRepository:
             params.append(source_item_id)
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         with connect(self.library_path) as conn:
+            # Counts, page identity, recipes and retry parents must agree even
+            # when the queue is committing results during the read.
+            conn.execute("BEGIN")
             total = conn.execute(f"SELECT COUNT(*) FROM generation_jobs {where}", params).fetchone()[0]
             status_rows = conn.execute(
                 "SELECT status, COUNT(*) AS count FROM generation_jobs GROUP BY status"
             ).fetchall()
+            status_counts = {row["status"]: int(row["count"]) for row in status_rows}
             # Select/sort only IDs before reading large recipe records. Sorting
             # full rows spills historical inline image payloads into SQLite's
             # temporary sorter, even when the requested page is very small.
             page_ids = [row["id"] for row in conn.execute(
-                f"SELECT id FROM generation_jobs {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
-                (*params, limit, offset),
+                f"SELECT id FROM generation_jobs {where} ORDER BY created_at DESC, rowid LIMIT ? OFFSET ?",
+                (*params, limit + 1 if gallery else limit, offset),
             ).fetchall()]
-            rows_by_id = {}
-            for start in range(0, len(page_ids), 500):
-                ids = page_ids[start:start + 500]
-                for row in conn.execute(
-                    f"SELECT * FROM generation_jobs WHERE id IN ({','.join('?' for _ in ids)})",
-                    ids,
-                ).fetchall():
-                    rows_by_id[row["id"]] = row
-            # Preserve the page's ordering without sorting large rows again.
-            rows = [rows_by_id[job_id] for job_id in page_ids if job_id in rows_by_id]
+            # An item may enter and another leave a filter between two GETs,
+            # keeping all counts identical. Check continuity with one ID only.
+            next_id = page_ids.pop() if gallery and len(page_ids) > limit else None
+            rows = self._rows_by_ids(conn, page_ids)
+            if gallery:
+                revision, order, changed = gallery_delta(
+                    rows, revision=gallery_revision, library=self.library_path, status=status,
+                    statuses=statuses, source_item_id=source_item_id, offset=offset,
+                )
+                return GenerationGalleryPage(
+                    jobs=[self._record_from_row(row, connection=conn) for row in changed],
+                    gallery_revision=revision, gallery_order=order, gallery_next_id=next_id, total=total,
+                    limit=limit, offset=offset, status_counts=status_counts,
+                )
             page_group_ids = list(dict.fromkeys(
                 row["generation_group_id"] for row in rows if row["generation_group_id"]
             ))
@@ -1470,18 +1500,6 @@ class GenerationJobRepository:
             )
             for row in set_rows
         ]
-        status_counts = {
-            "queued": 0,
-            "running": 0,
-            "succeeded": 0,
-            "failed": 0,
-            "accepted": 0,
-            "discarded": 0,
-            "cancelled": 0,
-        }
-        for row in status_rows:
-            if row["status"] in status_counts:
-                status_counts[row["status"]] = int(row["count"])
         return GenerationJobList(
             jobs=jobs,
             total=total,
@@ -3533,10 +3551,12 @@ class GenerationJobRepository:
         return result
 
     def _record_from_row(self, row, *, connection=None) -> GenerationJobRecord:
-        active_key = (str(self.library_path.resolve()),row['id'])
-        with _RESULT_STATE_LOCK:
-            staging_epoch = _RESULT_STAGING_EPOCH
-            was_staging = active_key in _RESULT_STAGING_ACTIVE
+        inspect_staging = row['status'] not in {'succeeded', 'accepted'}
+        if inspect_staging:
+            active_key = (str(self.library_path.resolve()), row['id'])
+            with _RESULT_STATE_LOCK:
+                staging_epoch = _RESULT_STAGING_EPOCH
+                was_staging = active_key in _RESULT_STAGING_ACTIVE
         data = dict(row)
         data["reference_image_ids"] = [str(value) for value in _from_json(data.get("reference_image_ids"), [])]
         params = _from_json(data.get("parameters"), {})
@@ -3579,8 +3599,7 @@ class GenerationJobRepository:
                 data['error'] = _failure_message(data['provider'], data['metadata']['error_diagnostics'], failure, data['error'])
         record = GenerationJobRecord(**data)
         from backend.services.generation_result_recovery import describe_evidence
-        if (record.status not in {'succeeded','accepted'}
-                and not was_staging):
+        if inspect_staging and not was_staging:
             state = describe_evidence(self.library_path,record)
             if state is not None:
                 # The row may have been read just before another worker
