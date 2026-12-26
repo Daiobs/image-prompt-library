@@ -29,11 +29,6 @@ def response_stream(client, *args, is_complete, text_provider=None, **kwargs):
         else:
             stream = client.stream(*args, **kwargs)
         with stream as response:
-            if response.status_code == 206 or (response.is_success and "content-range" in response.headers):
-                # These POSTs never request a range. Even a parseable JSON or
-                # SSE suffix cannot prove a full delivery.
-                raise AgentError("upstream_outcome_unknown", "仅收到部分 Responses 数据；请核对原请求，不会自动重试。",
-                                 diagnostics={"category": "incomplete_stream"})
             yield response
     except httpx.TransportError:
         if not is_complete():
@@ -65,11 +60,19 @@ def validate_response_payload(payload, *, require_completed=False, secrets=()):
     return payload
 
 
+def _reject_partial_response(response):
+    # These POSTs never request a range. Check framing before either reader
+    # consumes bytes, even when a suffix could parse as a complete result.
+    if response.status_code == 206 or "content-range" in response.headers:
+        raise AgentError("upstream_outcome_unknown", "仅收到部分 Responses 数据；请核对原请求，不会自动重试。",
+                         diagnostics={"category": "incomplete_stream"})
+
+
 def _complete_body(response, size):
     """On interruption never read ahead to see whether a JSON prefix was final."""
     headers = response.headers
-    if (not 0 < size <= MAX_RESPONSE_BYTES or response.status_code == 206 or "content-range" in headers
-            or "transfer-encoding" in headers or headers.get("content-encoding", "identity").lower() != "identity"):
+    if (not 0 < size <= MAX_RESPONSE_BYTES or "transfer-encoding" in headers
+            or headers.get("content-encoding", "identity").lower() != "identity"):
         return False
     length = headers.get("content-length")
     if length is not None:
@@ -85,6 +88,7 @@ def _complete_body(response, size):
 
 def read_response_json(response, check_running, *, too_large, on_interrupted=None):
     """Check every chunk, but protect an already delivered final before unwinding."""
+    _reject_partial_response(response)
     size = 0
     chunks = []
     try:
@@ -187,6 +191,7 @@ def _buffered_final(event, rest, known_items, *, require_status):
 
 
 def response_events(response, check_running, *, too_large, known_items, on_interrupted, require_status):
+    _reject_partial_response(response)
     for batch in _sse_batches(response, too_large):
         checked = False
         for raw, event_id in batch:
