@@ -93,6 +93,13 @@ def check_active(repo, request_id):
     return request
 
 
+def _check_active_status(repo, request_id):
+    """Check every wait and response chunk without loading the frozen transcript."""
+    with connect(repo.library) as conn:
+        row = conn.execute("SELECT state,stop_requested FROM agent_requests WHERE id=?", (request_id,)).fetchone()
+        _require_active(repo, row)
+
+
 def _require_active(repo, request):
     if request is None:
         raise AgentError("not_found", "请求不存在。", 404)
@@ -109,17 +116,15 @@ def _register_client(repo, key, client, *, job=None):
     def before_send(_request):
         # HTTPX runs this after building the request, just before transport.
         # Never hold a writer transaction or the registry lock across I/O.
-        with connect(repo.library) as conn:
-            row = conn.execute("SELECT state,stop_requested FROM agent_requests WHERE id=?", (key[1],)).fetchone()
-            try:
-                _require_active(repo, row)
-            except AgentError as exc:
-                if job is None:
-                    raise
-                # Image adapters preserve cancellation conflicts, but would
-                # otherwise report an Agent stop as a network failure.
-                from backend.services.generation_jobs import GenerationJobConflict
-                raise GenerationJobConflict(exc.message) from None
+        try:
+            _check_active_status(repo, key[1])
+        except AgentError as exc:
+            if job is None:
+                raise
+            # Image adapters preserve cancellation conflicts, but would
+            # otherwise report an Agent stop as a network failure.
+            from backend.services.generation_jobs import GenerationJobConflict
+            raise GenerationJobConflict(exc.message) from None
         # Hybrid uses the shared Images adapter's job guard. Native batch
         # calls go through Responses and need their own child check.
         if job is not None and job.provider == "agent_native_batch":
@@ -455,7 +460,7 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
                 except (OSError,RecoveryConflict):
                     continue
             raise preservation_errors[0]
-        check_active(repo, request_id)
+        _check_active_status(repo, request_id)
         with suppress(sqlite3.Error):
             measured.event(receiving=True)
             record_model(payload)
@@ -518,7 +523,7 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
             if "text/event-stream" not in response.headers.get("content-type", ""):
                 chunks = []
                 for chunk in response.iter_bytes():
-                    check_active(repo, request_id)
+                    _check_active_status(repo, request_id)
                     byte_count += len(chunk)
                     if byte_count > MAX_RESPONSE_BYTES:
                         raise AgentError("upstream_error", "Responses 数据过大。")
@@ -542,8 +547,7 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
                         with suppress(sqlite3.Error):
                             measured.event(receiving=kind.startswith(('response.output_', 'response.image_generation_call.')))
                     if kind != "response.completed":
-                        check_active(repo, request_id)
-                    if kind != "response.completed":
+                        _check_active_status(repo, request_id)
                         with suppress(sqlite3.Error):
                             record_model(event.get("response"))
                     if kind in {"error", "response.failed", "response.incomplete"}:
@@ -924,9 +928,9 @@ def run_request(library, request_id):
             try:
                 if native:
                     while not _provider_slots.acquire(timeout=0.1):
-                        check_active(repo, request_id)
+                        _check_active_status(repo, request_id)
                     acquired = True
-                check_active(repo, request_id)
+                _check_active_status(repo, request_id)
                 call_responses(repo, request_id, step, refs)
             finally:
                 if acquired:
@@ -1090,7 +1094,7 @@ class NativeAgentImageProvider:
                 if not response.is_success:
                     raise AgentError("upstream_error", f"原生图片接口返回 HTTP {response.status_code}。",
                         diagnostics=safe_http_failure(response, secrets=(profile['api_key'], job.prompt_text)))
-                payload = read_native_response(response, lambda: check_active(repo, request_id), secrets=(profile['api_key'], job.prompt_text))
+                payload = read_native_response(response, lambda: _check_active_status(repo, request_id), secrets=(profile['api_key'], job.prompt_text))
                 provider_ms = timing.elapsed(provider_started)
             result_started = timing.monotonic()
             images = [item for item in payload.get("output", []) if isinstance(item, dict) and item.get("type") == "image_generation_call"]

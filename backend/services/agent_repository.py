@@ -1726,15 +1726,23 @@ class AgentRepository:
     def update(self, request_id, *, state=None, output=None, text=None, response_id=None, error=None, outcome=None, returned_model=None):
         with connect(self.library) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM agent_requests WHERE id=?", (request_id,)).fetchone()
+            row = self._request_for_update(conn, request_id)
             self._update_request(conn, row, state=state, output=output, text=text,
                                  response_id=response_id, error=error, outcome=outcome, returned_model=returned_model)
+
+    @staticmethod
+    def _request_for_update(conn, request_id):
+        row = conn.execute("""SELECT id,conversation_id,round_id,state,stop_requested,upstream_outcome,
+                                     error,frozen,usage FROM agent_requests WHERE id=?""", (request_id,)).fetchone()
+        if row is None:
+            raise AgentError("not_found", "请求不存在。", 404)
+        return row
 
     def complete_response(self, request_id, step, *, output, response_id, combined, text):
         """A known model answer and its continuation must survive together."""
         with connect(self.library) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM agent_requests WHERE id=?", (request_id,)).fetchone()
+            row = self._request_for_update(conn, request_id)
             if row["stop_requested"] or row["state"] not in ACTIVE_STATES:
                 raise AgentError("interrupted", "本轮请求已停止，未继续执行。")
             # Standalone response parsing has no worker reservation. Every
@@ -1780,8 +1788,11 @@ class AgentRepository:
         if error:
             round_data["error"] = error["message"]
         self._save_round(conn, round_data)
-        conn.execute("UPDATE agent_requests SET state=?,error=?,upstream_outcome=? WHERE id=?",
-                     (state or row["state"], encoded(error) if error else row["error"], outcome or row["upstream_outcome"], request_id))
+        # _save_round already advanced the request marker in this transaction.
+        # A text-only delta has no other changes to the large request record.
+        if state is not None or error is not None or outcome is not None:
+            conn.execute("UPDATE agent_requests SET state=?,error=?,upstream_outcome=? WHERE id=?",
+                         (state or row["state"], encoded(error) if error else row["error"], outcome or row["upstream_outcome"], request_id))
         self._touch(conn, row["conversation_id"])
 
     def record_context_diagnostics(self, request_id, summary):

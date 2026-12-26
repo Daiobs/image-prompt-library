@@ -1,5 +1,6 @@
 """Paid Agent request boundaries, using synthetic HTTP and isolated libraries."""
 import json
+import sqlite3
 
 import httpx
 import pytest
@@ -9,8 +10,75 @@ from backend.services import agent_execution as execution
 from backend.services.agent_repository import AgentError, AgentRepository
 from backend.services.generation_jobs import GenerationJobConflict
 from test_agent_execution_correctness import (
-    delta, image_result, new_child, repo, start, terminal, text_result, transport,
+    ScriptedStream, delta, image_result, new_child, repo, start, terminal, text_result, transport,
 )
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_receiving_a_response_never_reloads_request_history(repo, monkeypatch, streaming):
+    start(repo)
+    parts = ["First", " 好", "🙂", " final"]
+    events = [*(delta(text, sequence=i) for i, text in enumerate(parts, 1)), terminal()]
+    body = terminal([text_result("".join(parts))])["response"]
+    calls = transport(monkeypatch, events=events if streaming else None, payload=body)
+    original_connect = sqlite3.connect
+    original_iter = ScriptedStream.__iter__
+    selected = []
+    checks = []
+    started = False
+
+    def observe(action, table, column, *_):
+        if started and action == sqlite3.SQLITE_READ and table == "agent_requests":
+            selected.append(column)
+        return sqlite3.SQLITE_OK
+
+    def traced(*args, **kwargs):
+        connection = original_connect(*args, **kwargs)
+        connection.set_authorizer(observe)
+        return connection
+
+    def stream(data):
+        nonlocal started
+        started = True
+        yield from original_iter(data)
+
+    require = execution._require_active
+    def active(*args):
+        if started:
+            checks.append(True)
+        return require(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", traced)
+        patch.setattr(ScriptedStream, "__iter__", stream)
+        patch.setattr(execution, "_require_active", active)
+        execution.call_responses(repo, "request", 1, {})
+    assert len(calls) == 1
+    assert repo.request("request")["round"]["assistantContent"] == "".join(parts)
+    assert len(checks) >= (len(parts) if streaming else 1) + 1
+    assert "state" in selected and "stop_requested" in selected and "history" not in selected
+
+
+def test_stop_between_stream_chunks_prevents_late_output_and_terminal_overwrite(repo, monkeypatch):
+    start(repo)
+    calls = transport(monkeypatch, events=[delta("First", 1), delta(" late", 2), terminal()])
+    original_iter = ScriptedStream.__iter__
+
+    def stream(data):
+        for index, chunk in enumerate(original_iter(data)):
+            if index == 1:
+                repo.stop("request")
+            yield chunk
+
+    monkeypatch.setattr(ScriptedStream, "__iter__", stream)
+    with pytest.raises(AgentError) as stopped:
+        execution.call_responses(repo, "request", 1, {})
+    assert stopped.value.code == "stopped"
+    saved = repo.request("request")
+    assert saved["state"] == "stopped" and saved["stop_requested"]
+    assert saved["round"]["assistantContent"] == "First"
+    assert not saved["round"].get("responseId")
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize('shutdown', [False, True])
