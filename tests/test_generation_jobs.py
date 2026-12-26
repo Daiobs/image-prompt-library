@@ -3047,11 +3047,13 @@ def test_queue_worker_does_not_record_same_rate_limit_twice(tmp_path, monkeypatc
         raise CodexNativeRateLimitError("Generation is temporarily rate limited", retry_after_seconds=0)
 
     monkeypatch.setattr(generation_queue.OpenAICodexNativeProvider, "run_job", raise_recorded_rate_limit)
-    monkeypatch.setattr(
-        generation_queue,
-        "_continue_generation_queue",
-        lambda library_path, queued_provider: continued.append((library_path, queued_provider)),
-    )
+    sweeps = []
+
+    def observe(library_path, queued_provider, *, sweep):
+        continued.append((library_path, queued_provider))
+        sweeps.append(sweep)
+
+    monkeypatch.setattr(generation_queue, "_continue_generation_queue", observe)
 
     generation_queue._run_job_and_continue(library, job.id, provider)
 
@@ -3070,6 +3072,8 @@ def test_queue_worker_does_not_record_same_rate_limit_twice(tmp_path, monkeypatc
         (library, "xai_grok_oauth"),
         (library, provider),
     ]
+    assert sweeps[0].repo.library_path == library
+    assert all(sweep is sweeps[0] for sweep in sweeps)
 
 
 def test_queue_worker_gives_other_provider_first_chance_at_released_slot(tmp_path, monkeypatch):

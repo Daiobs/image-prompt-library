@@ -17,6 +17,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from io import BytesIO
 from threading import RLock
+from types import SimpleNamespace
 
 from PIL import Image, UnidentifiedImageError
 
@@ -3514,46 +3515,85 @@ class GenerationJobRepository:
             backoff_seconds=int(row["backoff_seconds"] or 0),
         )
 
-    def next_queued_provider_jobs(self, provider: str, *, limit: int) -> list[GenerationJobRecord]:
-        wanted = max(0,int(limit))
-        if not wanted:
-            return []
-        result = []
-        with connect(self.library_path) as conn:
+    def queued_provider_candidates(self, providers: list[str], *, limit: int, active_ids: set[str],
+                                   connection=None) -> dict[str, list[sqlite3.Row]]:
+        """Read each candidate once. Only eligible rows can influence provider priority."""
+        from backend.services.generation_result_recovery import evidence
+
+        wanted = max(0, int(limit))
+        if not wanted or not providers:
+            return {}
+        result = {}
+        with (nullcontext(connection) if connection is not None else connect(self.library_path)) as conn:
             # A contradictory historical row cannot be claimed or declared
-            # never sent. Leave its evidence intact without consuming a slot.
-            cursor = conn.execute(
-                f"""
-                SELECT * FROM generation_jobs
-                WHERE provider=? AND status='queued'
-                  AND {_NEVER_STARTED}
-                  AND CASE WHEN json_valid(metadata) THEN json_type(metadata)='object'
-                  AND (json_extract(metadata, '$.agent.requestId') IS NULL OR EXISTS (
-                    SELECT 1 FROM agent_requests
-                    WHERE agent_requests.id=json_extract(generation_jobs.metadata, '$.agent.requestId')
-                      AND agent_requests.state IN ('queued','running','waiting_for_jobs')
-                      AND agent_requests.stop_requested=0
-                  )) ELSE 0 END
-                ORDER BY created_at ASC
-                """,
-                (provider,),
-            )
-            try:
-                while len(result) < wanted:
-                    rows = cursor.fetchmany(min(64,wanted))
-                    if not rows:
-                        break
-                    for row in rows:
-                        job = self._record_from_row(row)
-                        if (_unclaimed_queue_metadata(job.metadata)
-                                and not job.metadata.get('local_result_recovery')
-                                and not lineage.retry_dispatch_blocked(conn, self, job.id, provider, job.metadata)):
-                            result.append(job)
-                            if len(result) == wanted:
-                                break
-            finally:
-                cursor.close()
+            # never sent. An unreadable reference list or batch position also
+            # fails before the worker claim and would immediately requeue.
+            if connection is None:
+                conn.execute("BEGIN")
+            # Share one read snapshot. After a provider has enough candidates,
+            # exclude its backlog in SQLite and resume after this exact row.
+            # The status/created index is read backwards, including its rowid tie.
+            remaining = list(dict.fromkeys(providers))
+            resume, params = "", ()
+            while remaining:
+                cursor = conn.execute(
+                    f"""
+                    SELECT id, provider, created_at, rowid, metadata FROM generation_jobs
+                    WHERE provider IN ({','.join('?' for _ in remaining)}) AND status='queued' {resume}
+                      AND {_NEVER_STARTED}
+                      AND CASE WHEN json_valid(reference_image_ids) THEN json_type(reference_image_ids)='array' ELSE 0 END
+                      AND typeof(generation_group_index) IN ('integer','null')
+                      AND typeof(generation_group_size) IN ('integer','null')
+                      AND CASE WHEN json_valid(metadata) THEN json_type(metadata)='object'
+                        AND (json_type(metadata, '$.agent') IS NULL OR (
+                          json_type(metadata, '$.agent.requestId')='text'
+                          AND trim(json_extract(metadata, '$.agent.requestId'))!='' AND EXISTS (
+                            SELECT 1 FROM agent_requests
+                            WHERE agent_requests.id=json_extract(generation_jobs.metadata, '$.agent.requestId')
+                              AND agent_requests.state IN ('queued','running','waiting_for_jobs')
+                              AND agent_requests.stop_requested=0
+                          )
+                        ))
+                      ELSE 0 END
+                    ORDER BY created_at ASC, rowid DESC
+                    """,
+                    (*remaining, *params),
+                )
+                try:
+                    for row in cursor:
+                        job_id, provider = row["id"], row["provider"]
+                        if job_id in active_ids:
+                            continue
+                        metadata = _from_json(row["metadata"], None)
+                        if not _unclaimed_queue_metadata(metadata):
+                            continue
+                        # SQL guarantees these fields. Any local evidence on a
+                        # queued job blocks dispatch, even an unreadable receipt.
+                        # The worker independently validates a late result.
+                        job = SimpleNamespace(id=job_id, provider=provider, metadata=metadata,
+                                              status="queued", started_at=None, result_path=None)
+                        if evidence(self.library_path, job) or lineage.retry_dispatch_blocked(
+                                conn, self, job_id, provider, metadata):
+                            continue
+                        result.setdefault(provider, []).append(row)
+                        if len(result[provider]) == wanted:
+                            remaining.remove(provider)
+                            resume = "AND (created_at, -rowid) > (?, ?)"
+                            params = (row["created_at"], -row["rowid"])
+                            break
+                    else:
+                        return result
+                finally:
+                    cursor.close()
         return result
+
+    def next_queued_provider_jobs(self, provider: str, *, limit: int) -> list[GenerationJobRecord]:
+        with connect(self.library_path) as conn:
+            conn.execute("BEGIN")
+            rows = self.queued_provider_candidates([provider], limit=limit, active_ids=set(), connection=conn)
+            ids = [row["id"] for row in rows.get(provider, ())]
+            jobs = [self._record_from_row(row) for row in self._rows_by_ids(conn, ids)]
+        return [job for job in jobs if not job.metadata.get("local_result_recovery")]
 
     def _record_from_row(self, row, *, connection=None) -> GenerationJobRecord:
         inspect_staging = row['status'] not in {'succeeded', 'accepted'}
