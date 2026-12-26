@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import tarfile
 import tempfile
+import time
 import unicodedata
 import uuid
 import zlib
@@ -1254,6 +1255,7 @@ def _parse_manifest(manifest_data: bytes, members: dict[str, tarfile.TarInfo]) -
 
 
 def _extract_and_validate(archive: Path, stage_library: Path) -> dict[str, Any]:
+    """Unpack into an empty, private directory created by the caller."""
     members, manifest_data = _read_archive_members(archive)
     manifest = _parse_manifest(manifest_data, members)
     _require_free_space(
@@ -1265,7 +1267,6 @@ def _extract_and_validate(archive: Path, stage_library: Path) -> dict[str, Any]:
         entry["path"]: (entry["size"], entry["sha256"])
         for entry in manifest["files"]
     }
-    stage_library.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
         with tarfile.open(archive, mode="r:gz") as tar:
             for name, member in sorted(members.items()):
@@ -1338,6 +1339,7 @@ def _manifest_hashes(manifest: dict) -> dict[str, str]:
 
 def _verify_to_temp(archive: Path, temp_parent: Path) -> tuple[dict[str, Any], Path]:
     stage_library = temp_parent / "library"
+    stage_library.mkdir(mode=0o700)
     manifest = _extract_and_validate(archive, stage_library)
     return manifest, stage_library
 
@@ -1597,6 +1599,118 @@ def _hold_restored_work(library: Path) -> None:
         raise _error("Could not secure outstanding work in the staged restore") from exc
 
 
+def _restore_directory(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT:
+        raise OSError(f"Restore directory is unsafe: {path}")
+    return info
+
+
+def _require_restore_directory(path: Path, created: os.stat_result | None) -> None:
+    if created is None or not created.st_ino or not _same_file_identity(created, _restore_directory(path)):
+        raise OSError(f"Restore directory changed or its identity is unknown: {path}")
+
+
+def _missing(path: Path) -> bool:
+    """A broken link or an inaccessible path is not a free publication slot."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+@contextmanager
+def _verified_restore(
+    archive: Path, library: Path, preserve: Path | None,
+) -> Iterator[tuple[dict, Path, os.stat_result]]:
+    # Explicit cleanup avoids a TemporaryDirectory finalizer removing a swapped
+    # path or masking the publication/rollback failure with a sharing violation.
+    temp = Path(tempfile.mkdtemp(prefix=f".{library.name}.restore-", dir=str(library.parent)))
+    original = _restore_directory(temp)
+    stage = temp / "library"
+    created = None
+    failure = None
+    try:
+        stage.mkdir(mode=0o700)
+        created = _restore_directory(stage)
+        manifest = _extract_and_validate(archive, stage)
+        _require_restore_directory(stage, created)
+        yield manifest, stage, created
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            _require_restore_directory(temp, original)
+            if failure is not None and not _missing(stage):
+                _require_restore_directory(stage, created)
+                shutil.rmtree(stage)
+            temp.rmdir()
+        except OSError as cleanup:
+            if failure is not None:
+                status = f"Restore did not publish a library. {failure}"
+            else:
+                status = f"Restored library was published at {library}"
+                if preserve is not None:
+                    status += f". The original remains at: {preserve}"
+            message = f"{status}. Cleanup failed ({cleanup}). Inspect remaining staging path: {temp}"
+            raise _error(message) from (failure or cleanup)
+
+
+def _windows_publication_state(stage: Path, library: Path) -> tuple | None:
+    """Snapshot only stable, ordinary local paths eligible for a Windows retry."""
+    if os.name != "nt" or library.drive.startswith("\\\\"):
+        return None
+    try:
+        from ctypes import windll
+
+        # A drive letter can also denote a mapped network share.
+        if windll.kernel32.GetDriveTypeW(library.anchor) not in (2, 3):  # removable or fixed disk
+            return None
+        entries = [_restore_directory(path) for path in (library.parent, stage.parent, stage)]
+        database = (stage / "db.sqlite").lstat()
+        if (not stat.S_ISREG(database.st_mode) or database.st_nlink != 1
+                or getattr(database, "st_file_attributes", 0) & _REPARSE_POINT):
+            return None
+        entries.append(database)
+        # Even a read-only SQLite connection can create WAL sidecars.
+        if not all(_missing(stage / f"db.sqlite-{suffix}") for suffix in ("wal", "shm", "journal")):
+            return None
+        if not all(entry.st_ino for entry in entries) or not _missing(library):
+            return None
+        return tuple((entry.st_dev, entry.st_ino, entry.st_mtime_ns, entry.st_size) for entry in entries)
+    except (ImportError, OSError):
+        return None
+
+
+def _publish_restored_copy(stage: Path, library: Path) -> None:
+    if not _missing(library):
+        raise FileExistsError(f"Active path is no longer available: {library}")
+    state = _windows_publication_state(stage, library)
+    try:
+        os.replace(stage, library)
+    except PermissionError as exc:
+        if state is None or getattr(exc, "winerror", None) not in {5, 32}:
+            raise
+        # A reader of a staged file can briefly block moving its directory.
+        # Only retry this move, still under the lock. On Windows rename also
+        # refuses a destination that appears after the last identity check.
+        for delay in (0.01, 0.04):
+            time.sleep(delay)
+            if _windows_publication_state(stage, library) != state:
+                raise
+            try:
+                os.rename(stage, library)
+                return
+            except PermissionError as retry:
+                if getattr(retry, "winerror", None) not in {5, 32}:
+                    raise
+        raise
+
+
 def restore_library(
     archive_path: Path | str,
     library_path: Path | str | None = None,
@@ -1619,8 +1733,13 @@ def restore_library(
         preflight_manifest = _parse_manifest(preflight_data, preflight_members)
         required_space = int(preflight_manifest["total_size"]) + 1024 * 1024
         _require_free_space(library.parent, required_space, operation="restore")
-        with tempfile.TemporaryDirectory(prefix=f".{library.name}.restore-", dir=str(library.parent)) as temp_name:
-            manifest, stage_library = _verify_to_temp(archive, Path(temp_name))
+        preserve = (
+            library.parent
+            / f".{library.name}.pre-restore-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+            if active_exists
+            else None
+        )
+        with _verified_restore(archive, library, preserve) as (manifest, stage_library, stage_identity):
             ledger = manifest["migrations"]
             hashes = _manifest_hashes(manifest)
             if len(ledger) < len(db.MIGRATIONS):
@@ -1639,45 +1758,41 @@ def restore_library(
                 raise _error("Restored database migration ledger is not current")
             if _assert_active_library(library, must_exist=False) != active_exists:
                 raise _error("Active library appeared or disappeared during restore; nothing was replaced")
-            preserve = (
-                library.parent
-                / f".{library.name}.pre-restore-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
-                if active_exists
-                else None
-            )
             if preserve is not None and os.path.lexists(preserve):
                 raise _error(f"Restore preservation path already exists: {preserve}")
-            published = False
+            moved = False
             try:
                 # sqlite3.Connection's context manager commits but does not
                 # close the handle; collect short-lived fixture/app setup
                 # connections before Windows directory replacement.
                 gc.collect()
+                _require_restore_directory(stage_library, stage_identity)
                 if preserve is not None:
                     os.replace(library, preserve)
+                    moved = True
                     _sync_directory(library.parent)
-                os.replace(stage_library, library)
+                    _require_restore_directory(stage_library, stage_identity)
+                _publish_restored_copy(stage_library, library)
                 _sync_directory(library.parent)
-                published = True
                 LAST_PRESERVED_PATH = preserve
             except OSError as exc:
-                rollback_error: OSError | None = None
-                if preserve is not None and preserve.exists() and not library.exists():
-                    try:
-                        os.replace(preserve, library)
-                        _sync_directory(library.parent)
-                    except OSError as rollback_exc:
-                        rollback_error = rollback_exc
-                if rollback_error is not None:
-                    raise _error(
-                        f"Could not publish restored library ({exc}); automatic rollback also failed "
-                        f"({rollback_error}). The original remains at: {preserve}"
-                    ) from exc
-                if preserve is not None:
-                    raise _error(f"Could not publish restored library ({exc}); the active library was rolled back") from exc
-                raise _error(f"Could not publish restored library ({exc}); the active path remains empty") from exc
-            if not published:
-                raise _error("Restore did not publish a library")
+                message = f"Could not publish restored library ({exc})"
+                if preserve is not None and not moved:
+                    raise _error(f"{message}; the active library was not moved") from exc
+                if not _missing(library):
+                    message += "; the active path is occupied or inaccessible"
+                    if preserve is not None:
+                        message += f". The original remains at: {preserve}"
+                    raise _error(message) from exc
+                if preserve is None:
+                    raise _error(f"{message}; the active path remains empty") from exc
+                try:
+                    os.replace(preserve, library)
+                    _sync_directory(library.parent)
+                except OSError as rollback:
+                    raise _error(f"{message}; automatic rollback also failed ({rollback}). "
+                                 f"The original remains at: {preserve}") from exc
+                raise _error(f"{message}; the active library was rolled back") from exc
     return library
 
 

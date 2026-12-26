@@ -147,11 +147,24 @@ After successful validation, restore over an existing library:
 2. renames the staged library into the configured active path; and
 3. leaves the preserved pre-restore library in place for manual removal after review.
 
-If the second rename fails during a handled error, restore attempts to put the preserved original back. A sudden power loss between the two directory renames cannot be made transactionally atomic across every filesystem; the preserved original and staging paths are therefore never silently deleted.
+On a local Windows drive, a reader can briefly prevent the second rename.
+Restore can retry that rename up to twice under the same lock when the checked
+paths and database are unchanged and the destination is still vacant.
+It never repeats extraction, migration, or the move of the original library.
+
+If publication fails, restore attempts to put the preserved original back
+when the active path is vacant. If that fails or a different directory has
+appeared, keep the original at the reported preservation path. When cleanup
+also fails, the message includes the remaining staging path and the outcome
+of the switch. If the message says the restored library was published, check
+the active library before considering another restore.
 
 On a fresh machine, restore may publish directly to a configured active-library path that does not exist yet. There is no previous library to preserve in that case. Its parent directory must be writable, and the same credential-path boundary still applies.
 
-Full abrupt power-loss reconciliation is not part of this release. If the machine loses power during the final directory switch and the active path is missing afterward, do not start adding new items: inspect the sibling `.pre-restore-*` and `.restore-*` directories, keep both, and restore the original path manually before retrying. Normal handled failures perform automatic rollback.
+The two renames cannot guarantee recovery from sudden power loss. If power
+fails during the switch and the active path is missing, keep both the sibling
+`.pre-restore-*` and `.restore-*` directories. Check their contents and
+restore the original path manually before adding new items or retrying.
 
 Archives made by the former `backup.sh` format have no manifest, use machine-dependent paths, and omit generation storage. They are deliberately rejected rather than guessed at. Keep them for manual recovery, or open the old library with the current app stopped and create a new portable backup.
 
