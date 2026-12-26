@@ -111,6 +111,9 @@ jobs:
         run: >-
           python -m uv run --no-sync python -m pytest -p no:cacheprovider -q --durations=10
           tests/test_library_archives.py
+          tests/test_library_originals.py
+          tests/test_generation_guard.py
+          tests/test_generation_history_delta.py
           tests/test_legacy_gallery_inputs.py
           tests/test_repository_batch.py
           tests/test_import_atomicity.py
@@ -165,6 +168,9 @@ jobs:
         run: >-
           python -m uv run --no-sync python -m pytest -p no:cacheprovider -q --durations=10
           tests/test_library_archives.py
+          tests/test_library_originals.py
+          tests/test_generation_guard.py
+          tests/test_generation_history_delta.py
           tests/test_legacy_gallery_inputs.py
           tests/test_repository_batch.py
           tests/test_import_atomicity.py

@@ -219,6 +219,11 @@ npm run build
 ```
 
 On Windows use `.\.venv\Scripts\python.exe` instead of `.venv/bin/python`.
+Use Node 24 for the frontend and extension tests. Name new cases
+`tests/frontend-*.test.mjs` or `tests/browser-capture*.test.mjs`. The
+standalone Explore suite also runs with the frontend. The CI contract checks
+that every `.test.mjs` file is selected exactly once across both commands.
+
 For documentation changes:
 
 ```bash

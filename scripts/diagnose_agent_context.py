@@ -54,10 +54,27 @@ def block_network(*args, **kwargs):
 
 
 @contextmanager
+def _temporary_paths(environment):
+    # patch.dict clears the *entire* process environment on exit. On Windows
+    # recreating empty values via putenv removes them from child processes,
+    # which can break Git and other tools long after the benchmark finished.
+    previous = {key: os.environ.get(key) for key in environment}
+    try:
+        os.environ.update(environment)
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+@contextmanager
 def isolated_repository(root):
     environment = {"IMAGE_PROMPT_LIBRARY_" + key: str(root / "config" / (key + ".json")) for key in CONFIG_SUFFIXES}
     environment["IMAGE_PROMPT_LIBRARY_PATH"] = str(root / "library")
-    with patch.dict(os.environ, environment), patch.object(socket.socket, "connect", block_network), \
+    with _temporary_paths(environment), patch.object(socket.socket, "connect", block_network), \
             patch.object(socket.socket, "connect_ex", block_network), patch.object(httpx.HTTPTransport, "handle_request", block_network):
         repo = AgentRepository(root / "library")
         OpenAICompatibleConfig(library_path=repo.library).save({
