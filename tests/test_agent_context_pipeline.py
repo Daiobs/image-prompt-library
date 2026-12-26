@@ -7,6 +7,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import sqlite3
 from threading import Event
 
 import httpx
@@ -127,6 +128,63 @@ def test_full_branch_projection_preserves_repetitions_order_roles_and_originals(
     assert projection.diagnostics["budget"]["estimatedTextTokens"] is None
     assert projection.diagnostics["budget"]["estimatedImageTokens"] is None
     assert projection.diagnostics["budget"]["contextWindowTokens"] is None
+
+
+def test_asset_reads_use_one_short_lived_connection_per_phase_and_still_revalidate(repo, monkeypatch):
+    first, second = asset(repo, "blue"), asset(repo, "red")
+    add_round(repo, "pair", "Compare both.", assets=[first, second])
+    request = repo.request("pair")
+    opened, reads = [], []
+    original = sqlite3.connect
+
+    def trace(*args, **kwargs):
+        conn = original(*args, **kwargs)
+        opened.append(conn)
+        number = len(opened)
+        conn.set_trace_callback(lambda sql: reads.append(number)
+                                if sql.startswith("SELECT") and "FROM agent_assets" in sql else None)
+        return conn
+
+    def check_reads(operation, phases=1):
+        reads.clear()
+        result = operation()
+        assert len(reads) == 2 * phases and len(set(reads)) == phases
+        assert reads[::2] == reads[1::2]
+        for number in set(reads):
+            with pytest.raises(sqlite3.ProgrammingError):
+                opened[number - 1].execute("SELECT 1")
+        return result
+
+    monkeypatch.setattr(sqlite3, "connect", trace)
+    # prepare_context builds the input, then runs an independent validation pass.
+    projection = check_reads(lambda: prepare(repo, request), phases=2)
+    assert projection.attached_refs == ["round-1-reference-1", "round-1-reference-2"]
+    check_reads(projection.validate)
+    snapshot = check_reads(lambda: execution.native_reference_snapshot(repo, projection.refs, projection.attached_refs))
+    assert [ref["assetId"] for ref in snapshot["references"]] == [first, second]
+    with connect(repo.library) as conn:
+        conn.execute("UPDATE agent_assets SET sha256=? WHERE id=?", ("0" * 64, second))
+    with pytest.raises(AgentError) as changed:
+        projection.validate()
+    assert changed.value.code == "frozen_reference_invalid"
+
+
+def test_changed_asset_is_detected_between_uses_in_one_projection(repo, monkeypatch):
+    from backend.services import agent_image_inputs
+
+    aid, request = repeated_history(repo)
+    encode = agent_image_inputs.encode_verified_image
+
+    def replace_during_encode(*args):
+        result = encode(*args)
+        with connect(repo.library) as conn:
+            conn.execute("UPDATE agent_assets SET sha256=? WHERE id=?", ("0" * 64, aid))
+        return result
+
+    monkeypatch.setattr(agent_image_inputs, "encode_verified_image", replace_during_encode)
+    with pytest.raises(AgentError) as changed:
+        prepare(repo, request)
+    assert changed.value.code == "frozen_reference_invalid"
 
 
 def test_each_projection_reads_validates_and_base64_encodes_each_asset_once(repo, monkeypatch):

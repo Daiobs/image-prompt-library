@@ -113,7 +113,11 @@ def test_image_payload_counts_actual_repeated_bytes(small_baseline):
     assert third["historical_image_bytes"] == 2 * first["attached_image_bytes"]
     assert third["image_base64_bytes"] == 3 * first["image_base64_bytes"]
     assert third["request_json_bytes"] > third["image_base64_bytes"] > third["attached_image_bytes"]
-    assert third["context_including_request_and_refs"]["connections"] > first["context_including_request_and_refs"]["connections"]
+    # Request, encoding and revalidation each have their own connection.
+    # Additional pictures still require independent lookups in both passes.
+    costs = [row["context_including_request_and_refs"] for row in (first, third)]
+    assert [cost["connections"] for cost in costs] == [3, 3]
+    assert [cost["selects"] for cost in costs] == [5, 9]
     probes = {p["intent"]: p for p in third["reference_scope_probes"]}
     assert probes["new_image_with_implicit_history"]["image_occurrences"] == 3
     # The explicitly selected ancestor and the newly attached current image

@@ -69,6 +69,47 @@ def test_round_locator_restores_only_the_named_older_task_alongside_new_input(re
     assert pixels({'input': projection.input}) == [repo.data_url(aid) for aid in expected]
 
 
+def test_overlapping_visual_evidence_parses_locators_once_per_projection(repo, monkeypatch):
+    from backend.services import agent_context_scope as scope
+
+    request = chat_with_state_receipts(repo, 6)
+    originals = [asset(repo, color) for color in ('red', 'orange', 'yellow', 'green', 'blue', 'purple')]
+    dependencies = []
+    for row, aid in zip(request['history'], originals):
+        row.update(prompt='Compare @图1', inputImageIds=[aid])
+        row['taskContext']['historyDependencies'] = list(dependencies)
+        dependencies.append({'roundId': row['id'], 'reason': 'legacy_requirements_in_history'})
+    request['round']['taskContext']['historyDependencies'] = dependencies
+    frozen = copy.deepcopy(request)
+    parsed = []
+    parse = scope.exact_text_locators
+    traversed = []
+    visual = scope._SourceIndex.visual
+
+    def count(row, *args, **kwargs):
+        parsed.append(row['id'])
+        return parse(row, *args, **kwargs)
+
+    def visit(index, row):
+        traversed.append(row['id'])
+        return visual(index, row)
+
+    monkeypatch.setattr(scope, 'exact_text_locators', count)
+    monkeypatch.setattr(scope._SourceIndex, 'visual', visit)
+    projection = prepare_context(repo, request)
+    assert pixels({'input': projection.input}) == [repo.data_url(aid) for aid in originals]
+    assert projection.attached_refs == [f'round-{n}-reference-1' for n in range(1, 7)]
+    assert request == frozen
+    assert sorted(parsed) == sorted(row['id'] for row in request['history'])
+    assert sorted(traversed) == sorted(parsed)
+    # Identical round IDs on a second pass cannot reuse the prior authorization.
+    missing = dict(projection.refs)
+    del missing['round-2-reference-1']
+    with pytest.raises(AgentError) as invalid:
+        prepare_context(repo, request, missing)
+    assert invalid.value.code == 'reference_missing'
+
+
 def test_chinese_round_is_checked_against_frozen_branch_before_projection(repo):
     request = chat_with_state_receipts(repo, 10)
     request['round']['prompt'] = '请参考第十二轮的光线。'

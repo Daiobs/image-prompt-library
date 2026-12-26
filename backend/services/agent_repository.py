@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import time
+from contextlib import ExitStack, contextmanager
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
@@ -714,7 +715,25 @@ class AgentRepository:
 
     def asset(self, asset_id):
         with connect(self.library) as conn:
-            row = conn.execute("SELECT * FROM agent_assets WHERE id=?", (asset_id,)).fetchone()
+            return self._read_asset(conn, asset_id)
+
+    @contextmanager
+    def asset_reader(self):
+        """One lazy connection per pass. Each SELECT sees new commits, even on cache hits."""
+        with ExitStack() as stack:
+            conn = None
+
+            def read(asset_id):
+                nonlocal conn
+                if conn is None:
+                    conn = stack.enter_context(connect(self.library))
+                return self._read_asset(conn, asset_id)
+
+            yield read
+
+    @staticmethod
+    def _read_asset(conn, asset_id):
+        row = conn.execute("SELECT * FROM agent_assets WHERE id=?", (asset_id,)).fetchone()
         if row is None:
             raise AgentError("reference_missing", "参考图片不存在。", 404)
         return dict(row)

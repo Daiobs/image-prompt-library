@@ -246,15 +246,16 @@ def native_reference_snapshot(repo, refs, attached_refs):
     if attached_refs is None:
         return {'version': 1, 'complete': False, 'count': 0, 'references': [], 'reason': 'context_unavailable'}
     selected, seen = [], set()
-    for ref in attached_refs:
-        aid = refs.get(ref)
-        if not aid:
-            raise AgentError('reference_missing', '原生图片上下文引用无法冻结。', 400)
-        if aid in seen:
-            continue
-        seen.add(aid)
-        asset = repo.asset(aid)
-        selected.append({'ref': ref, 'assetId': aid, 'path': asset['path'], 'sha256': asset['sha256']})
+    with repo.asset_reader() as read_asset:
+        for ref in attached_refs:
+            aid = refs.get(ref)
+            if not aid:
+                raise AgentError('reference_missing', '原生图片上下文引用无法冻结。', 400)
+            if aid in seen:
+                continue
+            seen.add(aid)
+            asset = read_asset(aid)
+            selected.append({'ref': ref, 'assetId': aid, 'path': asset['path'], 'sha256': asset['sha256']})
     within_limit = len(selected) <= 4
     return {'version': 1, 'complete': within_limit, 'count': len(selected), 'references': selected,
             **({} if within_limit else {'reason': 'input_limit_exceeded'})}
