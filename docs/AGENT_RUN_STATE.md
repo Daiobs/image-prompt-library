@@ -71,10 +71,18 @@ history. It still checks the branch and history before and after projecting
 an update. The count of historical markers grows with the conversation.
 The first snapshot still includes the full visible conversation.
 
+Migration `022_agent_request_snapshot.sql` adds an index for historical
+request receipts. In each request record, the state, usage, error and other
+receipt fields follow the frozen transcript. The snapshot reads them from
+the index, then looks up the original row for the earlier request fields.
+The index contains no request body, frozen configuration or transcript.
+An edit, stop or recovery updates the receipt in the same SQLite transaction.
+Both this index and the smaller 021 progress index are kept on upgrade.
+
 Before upgrading an existing installation, stop the application and create
 and verify a complete backup with the previous version. Keep that backup and
-the old application together. Building this index reads existing requests
-once and needs additional disk space. The migration leaves request contents,
+the old application together. Building each new index reads existing requests
+once and needs additional disk space. Both migrations leave request contents,
 media and task identities intact. The older archive reader rejects an unknown
 migration ledger. Use the matching version when restoring a backup.
 

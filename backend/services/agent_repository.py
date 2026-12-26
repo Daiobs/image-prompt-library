@@ -1955,9 +1955,15 @@ class AgentRepository:
                 historical_requests[request_id] = request
             remaining = [rid for rid in visible if rid not in historical_requests]
             if remaining:
+                # Read each small receipt from the snapshot index, then use the
+                # same rowid for the three fields before history. Keeping this
+                # join order avoids SQLite walking long overflow chains to find
+                # status/error fields after the frozen transcript.
                 historical_requests.update((row["id"], self._snapshot_fields(row)) for row in conn.execute(
-                    f"""SELECT {_SNAPSHOT_COLUMNS} FROM agent_requests
-                        WHERE id IN (SELECT value FROM json_each(?)) AND conversation_id=?""",
+                    """SELECT r.id,r.conversation_id,p.round_id,r.state,r.stop_requested,r.updated_at,
+                              r.upstream_outcome,p.body,r.error,p.frozen,r.usage
+                         FROM agent_requests r CROSS JOIN agent_requests p ON p.rowid=r.rowid
+                        WHERE r.id IN (SELECT value FROM json_each(?)) AND r.conversation_id=?""",
                     (encoded(remaining), cid)))
             completed_text = dict(conn.execute("""
                 SELECT request_id, MAX(step) FROM agent_steps
@@ -2175,7 +2181,7 @@ class AgentRepository:
             # marker without walking SQLite overflow pages for frozen history.
             structure = [tuple(row), [tuple(value) for value in conn.execute('''SELECT a.id,a.parent_round_id,a.deleted,
                 CASE WHEN r.id!=? THEN r.updated_at ELSE NULL END
-                FROM agent_rounds a JOIN agent_requests r ON r.conversation_id=a.conversation_id AND r.id=a.request_id
+                FROM agent_rounds a CROSS JOIN agent_requests r ON r.conversation_id=a.conversation_id AND r.id=a.request_id
                 WHERE a.conversation_id=? ORDER BY a.rowid''', (request_id, row['id']))]]
             structure.append(lineage.progress_jobs(conn, row['id'], exclude_round=row['round_id']))
         return fingerprint(structure)

@@ -120,9 +120,10 @@ def test_portable_archive_restores_shared_frozen_branches_gallery_and_library(tm
     gc.collect()
 
 
-def test_index_upgrade_keeps_020_history_receipts_and_originals_portable(tmp_path, monkeypatch):
-    prefix = db.MIGRATIONS[:db.MIGRATIONS.index("021_agent_request_marker.sql")]
-    assert prefix[-1] == "020_generation_submissions.sql"
+@pytest.mark.parametrize("last_version", ["020_generation_submissions.sql", "021_agent_request_marker.sql"])
+def test_index_upgrade_keeps_020_history_receipts_and_originals_portable(tmp_path, monkeypatch, last_version):
+    prefix = db.MIGRATIONS[:db.MIGRATIONS.index(last_version) + 1]
+    assert prefix[-1] == last_version
     with monkeypatch.context() as legacy:
         legacy.setattr(db, "MIGRATIONS", prefix)
         with isolated_repository(tmp_path / "source") as repo:
@@ -135,14 +136,18 @@ def test_index_upgrade_keeps_020_history_receipts_and_originals_portable(tmp_pat
             request = repo.request("second")
             marker = repo.progress_structure("second")
             result = repo.jobs.get_job(jid)
-        old = backup_library(library, tmp_path / "schema-020.tar.gz")
+        old = backup_library(library, tmp_path / f"schema-{last_version[:3]}.tar.gz")
         assert verify_backup(old)["migrations"] == prefix
 
     upgraded = tmp_path / "from-old"
     restore_library(old, upgraded, confirm=True)
     with db.connect(library) as conn:
         assert [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY rowid")] == prefix
-        assert not conn.execute("PRAGMA index_info(idx_agent_request_marker)").fetchall()
+        assert not conn.execute("PRAGMA index_info(idx_agent_request_snapshot)").fetchall()
+        if last_version == "020_generation_submissions.sql":
+            assert not conn.execute("PRAGMA index_info(idx_agent_request_marker)").fetchall()
+        else:
+            assert conn.execute("PRAGMA index_info(idx_agent_request_marker)").fetchall()
     db.init_db(library)
     db.init_db(library)
     current = backup_library(library, tmp_path / "current.tar.gz")
@@ -153,6 +158,9 @@ def test_index_upgrade_keeps_020_history_receipts_and_originals_portable(tmp_pat
         with db.connect(root) as conn:
             assert [r[2] for r in conn.execute("PRAGMA index_info(idx_agent_request_marker)")] == [
                 "conversation_id", "id", "updated_at",
+            ]
+            assert [r[2] for r in conn.execute("PRAGMA index_info(idx_agent_request_snapshot)")] == [
+                "conversation_id", "id", "state", "stop_requested", "upstream_outcome", "updated_at", "usage", "error",
             ]
             assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
             assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -188,6 +196,7 @@ def test_legacy_backup_upgrades_only_restored_database_and_reuses_old_frozen_byt
             conn.execute("DROP INDEX idx_generation_agent_retry_conversation")
             conn.execute("ALTER TABLE agent_conversations DROP COLUMN editing_tasks")
             conn.execute("DROP TABLE generation_submissions")
+            conn.execute('DROP INDEX idx_agent_request_snapshot')
             conn.execute('DROP INDEX idx_agent_request_marker')
             conn.execute('DROP INDEX idx_generation_gallery_root')
             conn.executemany("DELETE FROM schema_migrations WHERE version=?", [(v,) for v in db.MIGRATIONS[17:]])
