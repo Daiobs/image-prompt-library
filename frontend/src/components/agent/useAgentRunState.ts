@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AgentApiError, agentApi, watchAgentRequest, type AgentConversationSummary, type AgentSnapshot } from '../../api/agentClient';
 import { isAgentRequestActive } from '../../utils/playground/agentAssistantBlocks';
 import { clearPendingAgentSubmission, getAgentResumeId, readPendingAgentSubmissions, savePendingAgentSubmission, type PendingAgentSubmission } from '../../utils/playground/agentSubmission';
@@ -120,12 +120,15 @@ export function useAgentRunState(options: Options) {
     const epoch = selection.current, token = ++observation.current, requestId = current.request.id;
     const live = () => mounted.current && selection.current === epoch && observation.current === token;
     const jobVersion = (value: AgentSnapshot) => JSON.stringify(value.jobs.map(job => [job.id, job.status, job.result_path, job.accepted_image_id, job.error]));
-    let lastJobs = jobVersion(current);
+    let observedJobs = current.jobs, lastJobs = jobVersion(current);
     const close = watchAgentRequest(requestId, value => {
       if (!live() || value.request?.id !== requestId || value.conversation.id !== activeIdRef.current) return;
       if (!apply(value)) return;
-      const nextJobs = jobVersion(value);
-      if (nextJobs !== lastJobs) { lastJobs = nextJobs; callbacks.current.onJobsChanged?.(); }
+      if (value.jobs !== observedJobs) {
+        observedJobs = value.jobs;
+        const nextJobs = jobVersion(value);
+        if (nextJobs !== lastJobs) { lastJobs = nextJobs; callbacks.current.onJobsChanged?.(); }
+      }
       if (!isAgentRequestActive(value.request?.state) && !completed.current.has(requestId)) {
         completed.current.add(requestId);
         if (readLocalPreferences().notifyOnCompletion) setNotice(value.request?.state === 'completed' ? 'Agent 本轮已完成' : 'Agent 本轮已结束，请查看状态');
@@ -134,9 +137,13 @@ export function useAgentRunState(options: Options) {
     observer.current = close;
     return () => { close(); if (observation.current === token) observation.current++; if (observer.current === close) observer.current = undefined; };
   }, [options.active, options.useStream, activeId, current?.request?.id, inFlight, observeVersion, apply, setError, setNotice]);
-  const retryProgress = current?.jobs.filter(job => !job.metadata?.retry_lineage_blocked
-    && (job.metadata?.agentRetry || current.conversation.rounds.some(round => round.retryTaskIds?.includes(job.id)))
-    && ['queued', 'running'].includes(job.status)).map(job => job.id).join(',') || '';
+  const retryProgress = useMemo(() => {
+    if (!options.active || inFlight || !current) return '';
+    const pendingJobs = current.jobs.filter(job => ['queued', 'running'].includes(job.status) && !job.metadata?.retry_lineage_blocked);
+    if (!pendingJobs.length) return '';
+    const retryIds = new Set(current.conversation.rounds.flatMap(round => round.retryTaskIds || []));
+    return pendingJobs.filter(job => job.metadata?.agentRetry || retryIds.has(job.id)).map(job => job.id).join(',');
+  }, [options.active, inFlight, current]);
   useEffect(() => {
     if (!options.active || !activeId || !retryProgress || inFlight) return;
     const epoch = selection.current, controller = new AbortController();
