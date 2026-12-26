@@ -257,6 +257,13 @@ def resolve_generation_input_image_path(
     return candidate, _verify_image_file(candidate)
 
 
+def require_oauth_prompt(job: GenerationJobCreate) -> None:
+    if job.provider in OAUTH_IMAGE_PROVIDERS:
+        prompt = job.edited_prompt_text if job.edited_prompt_text is not None else job.prompt_text
+        if not prompt.strip():
+            raise GenerationJobConflict("Generation prompt is required")
+
+
 def oauth_input_specs(job) -> list:
     """Upgrade Library IDs only for an edit, never a text job's provenance."""
     inputs = (job.parameters or {}).get("input_images")
@@ -573,6 +580,7 @@ class GenerationJobRepository:
         self.items = ItemRepository(self.library_path)
 
     def _freeze_compatible_request(self, payload: GenerationJobCreate, *, queue_metadata=None) -> GenerationJobCreate:
+        require_oauth_prompt(payload)
         if "input_images" in payload.parameters and not isinstance(payload.parameters["input_images"], list):
             raise GenerationJobConflict("Generation input_images must be a list")
         if payload.provider in OAUTH_IMAGE_PROVIDERS and not payload.parameters.get("input_images"):
@@ -1615,7 +1623,13 @@ class GenerationJobRepository:
             return result
 
     def assert_dispatch_allowed(self, job: GenerationJobRecord) -> None:
-        """A claim can be cancelled while preparing references or credentials."""
+        """Recheck cancellation and final images after preparing the request."""
+        from backend.services.generation_result_recovery import BLOCKED_MESSAGE, evidence
+
+        # A local upload can have durable bytes while SQLite still says running.
+        # Check disk first so cancellation during that I/O wins before the POST.
+        if evidence(self.library_path, job):
+            raise GenerationJobConflict(BLOCKED_MESSAGE)
         with connect(self.library_path) as conn:
             self._assert_result_owner_active(conn, job)
             if not conn.execute(
@@ -2998,6 +3012,7 @@ class GenerationJobRepository:
         return self._record_from_row(row)
 
     def _prepare_retry_inputs(self, job, retry_id: str, reason: str, *, created_files=None) -> tuple[dict, dict]:
+        require_oauth_prompt(job)
         parameters = sanitize_generation_parameters(job.parameters)
         specs = parameters.get("input_images")
         if job.provider == "openai_compatible":

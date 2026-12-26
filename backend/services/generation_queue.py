@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import BoundedSemaphore, RLock, Timer
 
 from backend.services.agent_diagnostics import INTERRUPTED_BY_BACKEND_RESTART_ERROR
-from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository
+from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, require_oauth_prompt
 from backend.services.openai_codex_native import (
     PROVIDER_ID as CODEX_PROVIDER_ID,
     OpenAICodexNativeProvider,
@@ -200,6 +200,14 @@ def _run_provider_job(library, job_id, provider, *, allow_preflight_retry=False)
     job = repo.get_job(job_id)
     if repo.local_result_recovery(job_id) is not None:
         return repo.recover_local_result(job_id)
+    if job.status == "queued":
+        # Older queues can contain blank OAuth prompts. Both OAuth adapters
+        # reject these before claiming them, causing an endless queue wake.
+        try:
+            require_oauth_prompt(job)
+        except GenerationJobConflict as error:
+            repo.mark_preflight_failed(job_id, str(error))
+            raise
     if provider == CODEX_PROVIDER_ID and allow_preflight_retry:
         return _provider_for(provider).run_job(library, job_id, allow_preflight_retry=True)
     if provider in {COMPATIBLE_PROVIDER_ID, "agent_native_batch"} and (job.metadata or {}).get("agentRetry"):
