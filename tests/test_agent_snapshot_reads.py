@@ -1,8 +1,10 @@
 """Bound the cost of observing Agent state without changing the stored request."""
 import json
 import sqlite3
+from io import BytesIO
 
 import pytest
+from PIL import Image
 
 from backend.db import connect
 from backend.schemas import GenerationJobCreate
@@ -109,6 +111,24 @@ def test_legacy_input_only_outputs_use_the_same_snapshot_without_publishing_thei
     connections.clear()
     assert repo.progress_view("request") == limited_view(full)
     assert len(connections) == 1
+
+
+@pytest.mark.parametrize("fmt, expected", [
+    ("PNG", "image/png"), ("JPEG", "image/jpeg"), ("WEBP", "image/webp"), ("GIF", "image/gif"),
+])
+def test_historical_result_type_survives_a_cold_process_without_decoding(repo, monkeypatch, fmt, expected):
+    repo.create_round("conversation", body(repo))
+    job = create_image_job(repo, "request", 1, "call", "single", "Synthetic image", {})
+    buf = BytesIO()
+    Image.new("RGB", (20, 18), "green").save(buf, fmt)
+    repo.jobs.stage_result(job.id, buf.getvalue(), "untrusted-filename.jpg")
+    monkeypatch.setattr(Image, "MIME", {})
+    monkeypatch.setattr(Image, "open", lambda *args, **kwargs: pytest.fail("Decoded image for a snapshot"))
+    full = repo.snapshot(request_id="request")
+    output, = full["images"]
+    assert output["id"] == "output_" + job.id and output["status"] == "available"
+    assert output["mimeType"] == expected
+    assert repo.progress_view("request") == limited_view(full)
 
 
 def test_conversation_page_uses_bounded_reads_without_loading_drafts(repo, monkeypatch):

@@ -35,6 +35,10 @@ ACTIVE_STATES = {"queued", "running", "waiting_for_jobs", "stop_requested"}
 _SNAPSHOT_COLUMNS = """id, conversation_id, round_id, state, stop_requested, updated_at,
                        upstream_outcome, body, error, frozen, usage"""
 MAX_REFERENCE_BYTES = 30 * 1024 * 1024
+# stage_result derives these extensions from verified bytes. Pillow's MIME
+# registry may still be empty when the first request opens a saved chat.
+_RESULT_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".webp": "image/webp", ".gif": "image/gif"}
 ROUND_MENTION = re.compile(r"@(?:第)?(\d+)轮图(\d+)")
 REF_TAG = re.compile(r'<ref\b[^>]*\bid=[\"\'](round-\d+-(?:image|reference)-\d+)[\"\'][^>]*\s*/?>')
 
@@ -737,7 +741,7 @@ class AgentRepository:
                 "status": "available" if available else "pending" if job.status in {"queued", "running"} else "removed",
                 "url": "/media/" + quote(path, safe="/") if available else preview["url"] if preview else None, "thumbnailUrl": None,
                 "width": job.result_width, "height": job.result_height, "sha256": job.result_sha256,
-                "mimeType": Image.MIME.get({".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}.get(Path(path or "").suffix))}
+                "mimeType": _RESULT_MIME.get(Path(path or "").suffix.lower())}
 
     def _asset_image(self, asset):
         asset_id = asset["id"]
