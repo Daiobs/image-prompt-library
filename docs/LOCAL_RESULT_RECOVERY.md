@@ -37,6 +37,19 @@ results and rechecks cancellation. If a result appeared during preparation,
 use local recovery. A request that has already left the machine can still
 complete at the provider after a stop.
 
+When a stop or a failed local status check coincides with a complete Native
+image, the worker can keep the original bytes and a recovery receipt. It
+inspects only bytes already delivered. For a streamed response this requires
+a complete, validated terminal event. For interrupted JSON it requires a
+fully buffered body or a matching, uncompressed byte count. A partial HTTP
+response (206 or a successful response with `Content-Range`) cannot confirm
+generation. Uploading a preview or finding an image-shaped prefix cannot
+establish success either.
+
+Stopping or deleting the owner still blocks registration. A local failure
+with a valid, active owner can be repaired after the request ends. Recovering
+an image does not complete unfinished text or authorize further model calls.
+
 ## Checking an older request with no final receipt
 
 Gallery can show **结果待核对** for an old failed job that started but has no

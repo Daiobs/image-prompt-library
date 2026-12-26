@@ -26,8 +26,8 @@ from backend.services.agent_repository import (
 )
 from backend.services.agent_skills import default_skill_sections, read_agent_skill, skill_catalog_instructions, skill_tool, validated_skill_preloads
 from backend.services.agent_responses import (
-    MAX_RESPONSE_BYTES, ResponseOutput, TerminalResponseError, response_stream, validate_response_payload, read_native_response, response_failure,
-    redact, safe_output, merge_output, output_text, has_answer_text,
+    ResponseOutput, TerminalResponseError, response_stream, response_events, validate_response_payload, read_native_response, response_failure,
+    read_response_json, redact, safe_output, merge_output, output_text, has_answer_text,
 )
 from backend.services.agent_protocol import function_tool, native_image_parameters, tools_for, response_body
 from backend.services.agent_context_pipeline import (
@@ -109,6 +109,19 @@ def _check_active_status(repo, request_id):
     """Check one wait or dispatch without loading the frozen transcript."""
     with connect(repo.library) as conn:
         _read_active_status(conn, repo, request_id)
+
+
+def _response_guard(readers, repo, request):
+    """Reuse a lazy reader, never a snapshot or permission across waits."""
+    reader = None
+
+    def check_receiving():
+        nonlocal reader
+        if reader is None:
+            reader = readers.enter_context(connect(repo.library))
+        _read_active_status(reader, repo, request["id"], request["conversation_id"])
+
+    return check_receiving
 
 
 def _require_active(repo, request):
@@ -412,7 +425,6 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
     completed = None
     pending_native_images = {}
     native_started = {}
-    byte_count = 0
 
     def publish(items):
         combined = output_state.publish(items)
@@ -448,16 +460,29 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
         # All valid images in one terminal are protected before the first
         # optional SQLite observation. Do not preserve failed/incomplete output.
         final_images = output if "output" in payload else list(pending_native_images.values())
+        retained = preserve_images(final_images)
+        try:
+            _check_active_status(repo, request_id)
+        except (sqlite3.Error, OSError):
+            if retained:
+                raise AgentError("local_result_pending", "图片已取得，本地保存记录待恢复；请检查原结果，不要重新生成。") from None
+            raise
+        return register_payload(payload, final_images)
+
+    def preserve_images(final_images):
         from backend.services.agent_native_result_recovery import preserve_native_final, native_job_id
         from backend.services.generation_result_recovery import RecoveryConflict, job_directory
         preservation_errors = []
         final_image_ids = []
+        retained = False
         for output_index,image_item in enumerate(final_images):
             if isinstance(image_item,dict) and image_item.get('type') == 'image_generation_call' and image_item.get('status') == 'completed':
                 safe_item = {**redact({k:v for k,v in image_item.items() if k != 'result'}, [secret]), 'result':image_item.get('result')}
                 final_image_ids.append(native_job_id(request_id,step,safe_item.get('id')))
                 try:
-                    preserve_native_final(repo.library, request, step, safe_item, native_context, output_index=output_index)
+                    saved = preserve_native_final(repo.library, request, step, safe_item, native_context, output_index=output_index)
+                    if saved is not None:
+                        retained = True
                 except (OSError,RecoveryConflict) as exc:
                     preservation_errors.append(exc)
         if preservation_errors:
@@ -472,7 +497,16 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
                 except (OSError,RecoveryConflict):
                     continue
             raise preservation_errors[0]
-        _check_active_status(repo, request_id)
+        return retained
+
+    def preserve_interrupted(payload):
+        # Never finalize a step, create jobs, or authorize another tool here.
+        if (request["body"]["authorization"]["allowImageGeneration"] and config["apiConfigMode"] != "hybrid"
+                and preserve_images(payload.get("output", []))):
+            raise AgentError("local_result_pending", "图片已取得，本地保存记录待恢复；请检查原结果，不要重新生成。") from None
+
+    def register_payload(payload, final_images):
+        output = payload.get("output", [])
         with suppress(sqlite3.Error):
             measured.event(receiving=True)
             record_model(payload)
@@ -480,7 +514,7 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
         with suppress(sqlite3.Error):
             measured.finish(completed=True)
         result_started = timing.monotonic()
-        for item in output if "output" in payload else pending_native_images.values():
+        for item in final_images:
             if isinstance(item, dict) and item.get("type") == "image_generation_call":
                 duration = timing.elapsed(native_started[item['id']]) if item.get('id') in native_started else None
                 job = native_image(repo, request_id, step, item, refs, [secret], native_context=native_context, terminal=True, request_snapshot=request)
@@ -532,48 +566,23 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
                 diagnostics = safe_http_failure(response, secrets=error_secrets)
                 repo.update(request_id, outcome='unknown' if classify_failure(diagnostics)['outcomeUnknown'] else 'known')
                 raise AgentError("upstream_error", f"Responses 返回 HTTP {response.status_code}；请求不会自动重试。", diagnostics=diagnostics)
-            # Open lazily, so an already returned Native terminal is preserved
-            # before any additional database work. Reuse only the connection,
-            # with no transaction or cursor held across waits for more bytes.
-            status_reader = None
-
-            def check_receiving():
-                nonlocal status_reader
-                if status_reader is None:
-                    status_reader = readers.enter_context(connect(repo.library))
-                _read_active_status(status_reader, repo, request_id, request['conversation_id'])
-
+            check_receiving = _response_guard(readers, repo, request)
             if "text/event-stream" not in response.headers.get("content-type", ""):
-                chunks = []
-                for chunk in response.iter_bytes():
-                    check_receiving()
-                    byte_count += len(chunk)
-                    if byte_count > MAX_RESPONSE_BYTES:
-                        raise AgentError("upstream_error", "Responses 数据过大。")
-                    chunks.append(chunk)
-                payload = json.loads(b"".join(chunks))
+                payload = read_response_json(response, check_receiving, too_large="Responses 数据过大。",
+                                             on_interrupted=preserve_interrupted)
                 completed = handle_payload(payload)
             else:
-                data_lines, sse_event_id = [], None
-                def consume():
-                    nonlocal completed, sse_event_id
-                    if not data_lines:
-                        return
-                    data = "\n".join(data_lines)
-                    data_lines.clear()
-                    event_id, sse_event_id = sse_event_id, None
-                    if data == "[DONE]":
-                        return
-                    event = json.loads(data)
+                for event, event_id in response_events(response, check_receiving, too_large="Responses 数据过大。",
+                                                       known_items=pending_native_images, on_interrupted=preserve_interrupted,
+                                                       require_status=False):
                     kind = event.get("type")
                     if isinstance(kind, str) and kind.startswith('response.') and kind != 'response.completed':
                         with suppress(sqlite3.Error):
                             measured.event(receiving=kind.startswith(('response.output_', 'response.image_generation_call.')))
                     if kind != "response.completed":
-                        check_receiving()
                         with suppress(sqlite3.Error):
                             record_model(event.get("response"))
-                    if kind in {"error", "response.failed", "response.incomplete"}:
+                    if kind in {"error", "response.failed", "response.incomplete", "response.cancelled"}:
                         repo.record_response_details(request_id, step, event.get("response"), secrets=[secret])
                         source = event.get('response') if isinstance(event.get('response'), dict) else event
                         failure = response_failure(source, event_type=kind, secrets=error_secrets)
@@ -625,25 +634,8 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
                         publish([{"type": "web_search_call", "id": event.get("item_id"),
                                   "status": "completed" if kind.endswith("completed") else "failed" if kind.endswith("failed") else "in_progress"}])
                     if kind == "response.completed":
-                        payload = event.get("response")
-                        # The event supplies finality for gateways omitting status.
-                        if isinstance(payload, dict) and "status" not in payload:
-                            payload = {**payload, "status": "completed"}
-                        completed = handle_payload(payload)
-                for line in response.iter_lines():
-                    byte_count += len(line.encode("utf-8"))
-                    if byte_count > MAX_RESPONSE_BYTES:
-                        raise AgentError("upstream_error", "Responses 数据过大。")
-                    if line == "":
-                        consume()
-                        if completed is not None:
-                            break
-                    elif line.startswith("data:"):
-                        data_lines.append(line[5:].lstrip(" "))
-                    elif line.startswith("id:"):
-                        sse_event_id = line[3:].strip()
-                if completed is None:
-                    consume()
+                        completed = handle_payload(event.get("response"))
+                        break
         if completed is None:
             raise AgentError("upstream_outcome_unknown", "Responses 流已断开，未收到最终结果；不会自动重试。")
         final = output_state.current_output
@@ -1059,6 +1051,33 @@ def run_compatible_agent_job(library, job_id):
         raise
 
 
+def decode_native_image(item):
+    from io import BytesIO
+    from PIL import Image
+    value = item["result"]
+    if isinstance(value, dict):
+        value = next((value[k] for k in ("b64_json", "base64", "image", "data") if isinstance(value.get(k), str)), None)
+    try:
+        if not isinstance(value, str) or not value:
+            raise ValueError("missing image bytes")
+        data = base64.b64decode(value.split(",", 1)[-1] if value.startswith("data:") else value, validate=True)
+        with Image.open(BytesIO(data)) as image:
+            image.verify()
+            extension = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}.get(image.format, "png")
+    except (ValueError, OSError):
+        raise AgentError("upstream_error", "原生图片结果无法解码。") from None
+    return data, extension
+
+
+def retain_native_single(jobs, job, payload):
+    """Batch children and independent retries each authorize exactly one image."""
+    images = [item for item in payload.get("output", [])
+              if isinstance(item, dict) and item.get("type") == "image_generation_call"]
+    if len(images) == 1 and images[0].get("status") == "completed" and images[0].get("result"):
+        data, _ = decode_native_image(images[0])
+        jobs.retain_interrupted_result(job, data)
+
+
 class NativeAgentImageProvider:
     """One native batch image occupies one existing generation queue slot."""
     def run_job(self, library, job_id):
@@ -1113,11 +1132,13 @@ class NativeAgentImageProvider:
                 record_recipe_dispatch(library, job)
             # No image is staged until a successful final response is validated.
             with response_stream(client, "POST", profile["base_url"].rstrip("/") + "/responses", is_complete=lambda: payload is not None, text_provider=text_provider_for_profile(profile),
-                                 headers={"Authorization": "Bearer " + profile["api_key"]}, json=body) as response:
+                                 headers={"Authorization": "Bearer " + profile["api_key"]}, json=body) as response, ExitStack() as readers:
                 if not response.is_success:
                     raise AgentError("upstream_error", f"原生图片接口返回 HTTP {response.status_code}。",
                         diagnostics=safe_http_failure(response, secrets=(profile['api_key'], job.prompt_text)))
-                payload = read_native_response(response, lambda: _check_active_status(repo, request_id), secrets=(profile['api_key'], job.prompt_text))
+                payload = read_native_response(response, _response_guard(readers, repo, request),
+                    secrets=(profile['api_key'], job.prompt_text),
+                    on_interrupted=lambda final: retain_native_single(repo.jobs, job, final))
                 provider_ms = timing.elapsed(provider_started)
             result_started = timing.monotonic()
             images = [item for item in payload.get("output", []) if isinstance(item, dict) and item.get("type") == "image_generation_call"]
@@ -1127,20 +1148,7 @@ class NativeAgentImageProvider:
                     {'error': images[0].get('error')}, secrets=(profile['api_key'], job.prompt_text), allow_message=True))
             if len(images) != 1 or images[0].get("status") != "completed" or not images[0].get("result"):
                 raise AgentError("upstream_error", "原生单图任务未返回恰好一张图片。")
-            value = images[0]["result"]
-            if isinstance(value, dict):
-                value = next((value[k] for k in ("b64_json", "base64", "image", "data") if isinstance(value.get(k), str)), None)
-            from PIL import Image
-            from io import BytesIO
-            try:
-                if not isinstance(value, str) or not value:
-                    raise ValueError("missing image bytes")
-                data = base64.b64decode(value.split(",", 1)[-1] if value.startswith("data:") else value, validate=True)
-                with Image.open(BytesIO(data)) as image:
-                    image.verify()
-                    extension = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}.get(image.format, "png")
-            except (ValueError, OSError):
-                raise AgentError("upstream_error", "原生图片结果无法解码。") from None
+            data, extension = decode_native_image(images[0])
             revised = redact(images[0].get('revised_prompt'), [profile['api_key']])
             repo.jobs.stage_result(job_id, data, "native." + extension,
                                          {"provider": "agent_native_batch", "requested": {k: v for k, v in image_tool.items() if k not in {"type", "action"}},

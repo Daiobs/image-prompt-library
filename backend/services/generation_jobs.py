@@ -1915,6 +1915,14 @@ class GenerationJobRepository:
 
     def stage_result(self, job_id: str, data: bytes, filename: str, metadata: dict | None = None,
                      *, job_snapshot: GenerationJobRecord | None = None, local_upload: bool = False) -> GenerationJobRecord:
+        return self._stage_result_bytes(job_id, data, metadata, job_snapshot=job_snapshot,
+                                        local_upload=local_upload, register=True)
+
+    def retain_interrupted_result(self, job: GenerationJobRecord, data: bytes) -> None:
+        """Keep a complete paid image without claiming success for an interrupted owner."""
+        self._stage_result_bytes(job.id, data, None, job_snapshot=job, local_upload=False, register=False)
+
+    def _stage_result_bytes(self, job_id, data, metadata, *, job_snapshot, local_upload, register):
         global _RESULT_STAGING_EPOCH
         from backend.services.generation_result_recovery import write_receipt
         job = job_snapshot or self.get_job(job_id)
@@ -1977,7 +1985,8 @@ class GenerationJobRepository:
                 except OSError:
                     logger.error('Could not persist local recovery receipt for %s; final image retained but automatic recovery evidence is incomplete',job_id,exc_info=True)
                     raise
-                return self._register_local_result(job_id, receipt, metadata)
+                if register:
+                    return self._register_local_result(job_id, receipt, metadata)
             finally:
                 with _RESULT_STATE_LOCK:
                     _RESULT_STAGING_ACTIVE.discard(active_key)
