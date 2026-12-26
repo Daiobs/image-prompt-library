@@ -1746,6 +1746,15 @@ class AgentRepository:
         with connect(self.library) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = self._request_for_update(conn, request_id)
+            # stop() may have won the write lock after an event was parsed.
+            # Keep its answer and terminal receipt. Late observations can
+            # still identify the model or add evidence of an unknown outcome.
+            if row["state"] == "stopped":
+                uncertainty = outcome == "unknown" and row["upstream_outcome"] != "unknown"
+                if uncertainty or returned_model is not None:
+                    self._update_request(conn, row, returned_model=returned_model,
+                                         outcome="unknown" if uncertainty else None)
+                return
             self._update_request(conn, row, state=state, output=output, text=text,
                                  response_id=response_id, error=error, outcome=outcome, returned_model=returned_model)
 
