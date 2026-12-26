@@ -220,6 +220,8 @@ def test_inconsistent_legacy_queue_keeps_evidence_and_leaves_slots_for_new_jobs(
 @pytest.mark.parametrize("evidence", [
     "{damaged", "[]", '{"restored_outcome_unknown":true}', '{"retried_by_generation_job_id":"next"}',
     '{"execution":{"timings":{"providerMs":0}}}', '{"recipeDispatch":{"step":1}}',
+    '{"execution":null}', '{"execution":{"phase":"queued","timings":[]}}',
+    '{"execution":{"phase":"unknown","timings":{}}}', '{"execution":{"phase":[],"timings":{}}}',
 ])
 def test_scan_claim_and_preflight_leave_conflicting_queue_metadata_intact(gallery, evidence):
     repo, _, sent = gallery
@@ -240,4 +242,26 @@ def test_scan_claim_and_preflight_leave_conflicting_queue_metadata_intact(galler
     with connect(repo.library_path) as db:
         unchanged = db.execute("SELECT status,metadata FROM generation_jobs WHERE id=?", (first.id,)).fetchone()
     assert tuple(unchanged) == ("queued", evidence)
+    assert not sent
+
+
+def test_terminal_receipts_on_queued_rows_cannot_be_sent_or_overwritten(gallery):
+    repo, pending, sent = gallery
+    payload = GenerationJobCreate(provider="openai_compatible", prompt_text="Synthetic image")
+    old = repo.create_job_set(payload, 5)
+    healthy = repo.create_job(payload)
+    with connect(repo.library_path) as db:
+        for job, field in zip(old.jobs, ("cancelled_at", "completed_at", "discarded_at", "accepted_at", "result_sha256"),
+                              strict=True):
+            db.execute(f"UPDATE generation_jobs SET {field}=? WHERE id=?", ("a" * 64, job.id))
+    # Either wake or an explicit claim could otherwise resubmit this job.
+    queue.enqueue_generation_jobs(repo.library_path, provider=payload.provider)
+    assert [args[1] for _, args in pending] == [healthy.id]
+    for job in old.jobs:
+        before = repo.get_job(job.id)
+        with pytest.raises(GenerationJobConflict):
+            queue.run_generation_job_now(repo.library_path, job.id)
+        with pytest.raises(GenerationJobConflict):
+            repo.mark_preflight_failed(job.id, "Synthetic rejection")
+        assert repo.get_job(job.id) == before
     assert not sent
