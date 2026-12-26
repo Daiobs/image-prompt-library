@@ -74,10 +74,10 @@ class ImageInputSession:
                         "imageCacheHits": 0, "imageCacheBytes": 0,
                         "imageCacheLimitBytes": self.max_bytes}
 
-    def _inspect(self, asset_id):
+    def _inspect(self, asset_id, read_asset):
         self.metrics["imageValidations"] += 1
         try:
-            asset = self.repo.asset(asset_id)
+            asset = read_asset(asset_id)
             path = resolve_generation_input_image_file(self.repo.library, asset["path"])
             return asset, path, _file_version(path)
         except AgentError:
@@ -89,8 +89,8 @@ class ImageInputSession:
     def _receipt(asset_id, asset, path, mime, version):
         return (asset_id, asset["sha256"], mime, ENCODING_POLICY), (str(path), version)
 
-    def _checked(self, asset_id):
-        asset, path, version = self._inspect(asset_id)
+    def _checked(self, asset_id, read_asset):
+        asset, path, version = self._inspect(asset_id, read_asset)
         previous = self._seen.get(asset_id)
         # MIME is trusted only after verifying original bytes, never from the
         # database label. Cache hits use that receipt after checking its version.
@@ -103,9 +103,9 @@ class ImageInputSession:
             raise AgentError("frozen_reference_invalid", "已冻结的参考图片缺失或损坏；不会用其他图片替换。", 400)
         return path, receipt
 
-    def data_url(self, asset_id):
+    def data_url(self, asset_id, *, read_asset=None):
         with self._lock:
-            path, receipt = self._checked(asset_id)
+            path, receipt = self._checked(asset_id, read_asset or self.repo.asset)
             if asset_id in self._cache:
                 self.metrics["imageCacheHits"] += 1
                 return self._cache[asset_id]
@@ -139,6 +139,6 @@ class ImageInputSession:
 
     def validate(self):
         """Check every used source immediately before POST, including uncached ones."""
-        with self._lock:
+        with self._lock, self.repo.asset_reader() as read_asset:
             for asset_id in self._seen:
-                self._checked(asset_id)
+                self._checked(asset_id, read_asset)

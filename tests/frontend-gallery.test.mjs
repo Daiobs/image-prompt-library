@@ -225,7 +225,7 @@ function inputHarness(t, overrides = {}, apiOverrides = {}, environment = {}) {
     '../../utils/agentGalleryBridge': agentGalleryBridge,
     '../../utils/profileSettings': profileSettings,
     '../../utils/promptTemplateVariables': templates,
-    '../../utils/galleryDraft': { readGalleryDraft: environment.readGalleryDraft || (async () => undefined), saveGalleryDraft: async value => state.persisted.push(value) },
+    '../../utils/galleryDraft': { readGalleryDraft: environment.readGalleryDraft || (async () => undefined), saveGalleryDraft: environment.saveGalleryDraft || (async value => state.persisted.push(value)) },
     './ReferencePicker': { __esModule: true, default: 'ReferencePicker' },
     './SizeDialog': { __esModule: true, default: 'SizeDialog' },
     '../NativeImageParameters': { __esModule: true, default: 'NativeImageParameters' },
@@ -1799,6 +1799,251 @@ test('actual history load-more callbacks can reach entries beyond 1000 through b
   assert.ok(calls.every(call => call.limit <= 1000)); assert.ok(calls.some(call => call.offset > 0));
 });
 
+test('a delayed double click and a failed page do not advance the gallery limit before retry', async t => {
+  const rows = Array.from({ length: 240 }, (_, index) => historicalJob({ id: `job-${index}` }));
+  const pending = deferred(), calls = [];
+  const h = workspaceHarness(t, { generationJobs: async ({ limit, offset = 0 }) => {
+    calls.push({ limit, offset });
+    if (calls.length === 2) return pending.promise;
+    return { jobs: rows.slice(offset, offset + limit), total: rows.length };
+  } });
+  await h.flush();
+  const more = () => h.node('button', props => props.className === 'pg-load-more');
+  const firstClick = more().onClick;
+  firstClick(); firstClick(); await h.flush();
+  assert.equal(more().disabled, true);
+  assert.equal(calls.length, 2, 'only one next-page request is allowed at a time');
+  pending.reject(Error('page unavailable')); await h.flush();
+  assert.equal(more().disabled, false);
+  assert.deepEqual(h.node('TaskGrid').jobs, rows.slice(0, 48));
+  assert.match(h.node('div', props => props.role === 'alert').children[0].props.children, /page unavailable/);
+  more().onClick(); await h.flush();
+  assert.deepEqual(calls[2], calls[1], 'retry reads the same page');
+  assert.deepEqual(h.node('TaskGrid').jobs, rows.slice(0, 96));
+  assert.equal(h.node('div', props => props.role === 'alert'), undefined);
+});
+
+test('large gallery pages reuse only server-confirmed history across offsets and refresh all ten running jobs', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  historyStorage(t);
+  const rows = Array.from({ length: 1201 }, (_, index) => historicalJob({
+    id: `job-${index}`, status: index < 10 ? 'running' : 'succeeded',
+  }));
+  const calls = [];
+  const h = workspaceHarness(t, { generationJobs: async ({ limit, offset = 0, gallery, gallery_revision, prepare_references }) => {
+    const page = rows.slice(offset, offset + limit);
+    const prefix = gallery_revision ? Number(gallery_revision.split(':')[1]) : 0;
+    const jobs = page.filter((job, i) => i >= prefix || job.status === 'running');
+    calls.push({ offset, gallery, gallery_revision, prepare_references, sent: jobs.length });
+    return {
+      total: rows.length, offset, limit, jobs: structuredClone(jobs), gallery_revision: `${offset}:${page.length}`,
+      gallery_next_id: rows[offset + page.length]?.id ?? null,
+      gallery_order: prefix ? page.map(job => job.id) : [],
+    };
+  } }, { libraryScope: 'test-library' }, { document: { visibilityState: 'visible' } });
+  await h.flush();
+  for (let i = 0; i < 25; i++) {
+    h.node('button', p => p.className === 'pg-load-more').onClick();
+    await h.flush();
+  }
+  assert.deepEqual(h.node('TaskGrid').jobs, rows);
+  assert.ok(calls.every(call => call.gallery === true && call.prepare_references === false));
+  assert.equal(calls.reduce((n, call) => n + call.sent, 0), 1201 + 25 * 10);
+  assert.deepEqual(calls.slice(-2).map(call => call.gallery_revision), ['0:1000', '1000:200']);
+  const oldCard = h.node('TaskGrid').jobs[1100];
+  for (let i = 0; i < 10; i++) rows[i].metadata = { stream_preview: {
+    path: `generation-results/${rows[i].id}/stream-preview/image.png`, version: String(i).repeat(64),
+  } };
+  t.mock.timers.tick(4000); await h.flush();
+  assert.deepEqual(calls.slice(-2).map(call => call.sent), [10, 0]);
+  assert.deepEqual(calls.slice(-2).map(call => call.gallery_revision), ['0:1000', '1000:201']);
+  assert.deepEqual(h.node('TaskGrid').jobs, rows, 'preview metadata can change without updated_at');
+  assert.equal(h.node('TaskGrid').jobs[1100], oldCard);
+  assert.equal(sessionStorage.getItem('image-prompt-library:gallery-history:v1').includes('gallery_revision'), false);
+});
+
+test('gallery deltas reconcile order, completion, cancellation and recovery, and mutations bypass revisions', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const jobs = ['running', 'queued', 'failed', 'succeeded', 'accepted'].map(status => historicalJob({ id: status, status }));
+  const changed = [
+    { ...jobs[0], status: 'succeeded', result_path: 'generation-results/running/result.png' },
+    { ...jobs[1], status: 'cancelled' },
+    { ...jobs[2], metadata: { local_result_recovery: { state: 'pending', can_recover: true } } },
+  ];
+  const calls = [], delayed = deferred();
+  const h = workspaceHarness(t, { generationJobs: async ({ gallery_revision }, options) => {
+    calls.push({ revision: gallery_revision, fresh: options.fresh });
+    if (calls.length === 1) return { total: 5, jobs, gallery_revision: 'page-1' };
+    if (calls.length === 2) return {
+      total: 5, jobs: changed, gallery_revision: 'page-2', gallery_order: ['accepted', 'succeeded', 'queued', 'running', 'failed'],
+    };
+    if (calls.length === 3) return delayed.promise;
+    return { total: 1, jobs: [changed[0]], gallery_revision: 'post-mutation' };
+  } }, { preferences: { notifyOnCompletion: true } }, { document: { visibilityState: 'visible' } });
+  await h.flush();
+  t.mock.timers.tick(4000); await h.flush();
+  assert.equal(calls[1].revision, 'page-1');
+  assert.deepEqual(h.node('TaskGrid').jobs, [jobs[4], jobs[3], changed[1], changed[0], changed[2]]);
+  assert.equal(h.node('div', p => p.className?.includes('pg-gallery-feedback')).role, 'status');
+  t.mock.timers.tick(4000); await h.flush();
+  assert.equal(calls[2].revision, 'page-2');
+  h.node('GenerationQueueDrawer').onChanged(); await h.flush();
+  assert.deepEqual(calls[3], { revision: undefined, fresh: true });
+  delayed.resolve({ jobs: [], total: 1, gallery_revision: 'stale', gallery_order: ['missing'] }); await h.flush();
+  assert.deepEqual(h.node('TaskGrid').jobs, [changed[0]]);
+  assert.equal(calls.length, 4, 'an obsolete delta cannot start a repair read or replace the new page');
+});
+
+for (const invalid of ['missing', 'dynamic', 'duplicate', 'extra']) test(`gallery delta with ${invalid} rows triggers one fresh full read before updating cards`, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const running = historicalJob({ id: 'running', status: 'running' }), stable = historicalJob({ id: 'stable' });
+  const calls = [], replacement = deferred();
+  const h = workspaceHarness(t, { generationJobs: async ({ gallery_revision }, { fresh }) => {
+    calls.push({ revision: gallery_revision, fresh });
+    if (calls.length === 1) return { jobs: [running, stable], total: 2, gallery_revision: 'initial' };
+    if (calls.length === 2) return {
+      jobs: invalid === 'extra' ? [running, historicalJob()] : invalid === 'missing' ? [running] : [],
+      total: 2, gallery_revision: 'invalid',
+      gallery_order: ['stable', invalid === 'missing' ? 'gone' : invalid === 'duplicate' ? 'stable' : 'running'],
+    };
+    return replacement.promise;
+  } }, {}, { document: { visibilityState: 'visible' } });
+  await h.flush();
+  t.mock.timers.tick(4000); await h.flush();
+  assert.deepEqual(calls.slice(1), [{ revision: 'initial', fresh: false }, { revision: undefined, fresh: true }]);
+  assert.deepEqual(h.node('TaskGrid').jobs, [running, stable]);
+  replacement.resolve({ jobs: [stable], total: 1, gallery_revision: 'valid' }); await h.flush();
+  assert.deepEqual(h.node('TaskGrid').jobs, [stable]);
+});
+
+test('gallery revisions cannot cross a manual refresh, filter, library or browser snapshot', async t => {
+  historyStorage(t);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const job = historicalJob({ status: 'accepted' }), calls = [];
+  history.saveGalleryHistory('first', '', { jobs: [job], total: 1 });
+  const key = 'image-prompt-library:gallery-history:v1';
+  sessionStorage.setItem(key, JSON.stringify({ ...JSON.parse(sessionStorage.getItem(key)), gallery_revision: 'from-storage' }));
+  const h = workspaceHarness(t, { generationJobs: async ({ gallery_revision }) => {
+    calls.push(gallery_revision);
+    return { jobs: [job], total: 1, gallery_revision: `read-${calls.length}` };
+  } }, { libraryScope: 'first' }, { document: { visibilityState: 'visible' } });
+  await h.flush();
+  const poll = async () => { t.mock.timers.tick(4000); await h.flush(); };
+  await poll();
+  h.node('button', p => p['aria-label'] === '刷新生成历史').onClick(); await h.flush();
+  await poll();
+  h.node('ToolbarSelect').onChange('accepted'); await h.flush();
+  await poll();
+  h.node('ToolbarSelect').onChange(''); await h.flush();
+  await poll();
+  h.update({ libraryScope: 'second' }); await h.flush();
+  await poll();
+  assert.deepEqual(calls, [undefined, 'read-1', undefined, 'read-3', undefined, 'read-5', undefined, 'read-7', undefined, 'read-9']);
+});
+
+test('an unchanged poll keeps the grid inputs stable but a replacement Agent action is immediately used', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const job = historicalJob(), targets = [];
+  const h = workspaceHarness(t, { generationJobs: async ({ gallery_revision }) => ({
+    jobs: gallery_revision ? [] : [job], total: 1, gallery_revision: 'unchanged', gallery_order: gallery_revision ? [job.id] : [],
+  }) }, { onSendToAgent: () => targets.push('old') }, { document: { visibilityState: 'visible' } });
+  await h.flush();
+  const before = h.node('TaskGrid');
+  t.mock.timers.tick(4000); await h.flush();
+  const after = h.node('TaskGrid');
+  for (const key of ['jobs', 'selected', 'onOpen', 'onReuse', 'onSendToAgent', 'onRecovered']) assert.equal(after[key], before[key], key);
+  h.update({ onSendToAgent: () => targets.push('new') }); await h.flush();
+  h.node('TaskGrid').onSendToAgent(job, 'reference');
+  assert.deepEqual(targets, ['new']);
+});
+
+test('a card recovery started under Failed refreshes the current All page without its old revision', async t => {
+  historyStorage(t); history.saveGalleryFilter('failed');
+  const pending = historicalJob({ id: 'recoverable', status: 'failed', metadata: { local_result_recovery: { state: 'pending', can_recover: true } } });
+  const recovered = historicalJob({ id: pending.id, result_path: 'generation-results/recoverable/result.png' });
+  const other = historicalJob({ id: 'unrelated' }), calls = [];
+  let rows = [pending, other];
+  const h = workspaceHarness(t, { generationJobs: async ({ statuses, gallery_revision }, { fresh }) => {
+    calls.push({ statuses, gallery_revision, fresh });
+    const jobs = rows.filter(job => statuses.split(',').includes(job.status));
+    return { jobs, total: jobs.length, gallery_revision: 'before-recovery' };
+  } });
+  await h.flush();
+  const complete = h.node('TaskGrid').onRecovered;
+  h.node('ToolbarSelect').onChange(''); await h.flush();
+  assert.deepEqual(h.node('TaskGrid').jobs, [pending, other]);
+  rows = [recovered, other];
+  complete(recovered); await h.flush();
+  assert.deepEqual(calls.at(-1), { statuses: allGalleryStatuses, gallery_revision: undefined, fresh: true });
+  assert.deepEqual(h.node('TaskGrid').jobs, rows);
+});
+
+test('a shifted gallery offset cannot publish duplicated cards or a partial second attempt', async t => {
+  const jobs = ['a', 'b', 'c', 'd'].map(id => historicalJob({ id }));
+  const reads = [];
+  let moving = false;
+  const h = workspaceHarness(t, { generationJobs: async ({ offset = 0 }, { fresh }) => {
+    reads.push({ offset, fresh });
+    if (!moving) return { jobs, total: jobs.length };
+    if (offset === 0) return { jobs: jobs.slice(0, 2), total: jobs.length };
+    return { jobs: jobs.slice(1, 3), total: jobs.length };
+  } });
+  await h.flush();
+  moving = true;
+  h.node('button', p => p['aria-label'] === '刷新生成历史').onClick(); await h.flush();
+  assert.deepEqual(reads.slice(1), [
+    { offset: 0, fresh: false }, { offset: 2, fresh: false },
+    { offset: 0, fresh: true }, { offset: 2, fresh: true },
+  ]);
+  assert.deepEqual(h.node('TaskGrid').jobs, jobs);
+  assert.match(h.node('div', p => p.role === 'alert').children[0].props.children, /生成历史已变化/);
+});
+
+test('a same-count filter change between 1000-row pages repairs missing rows without reusing obsolete revisions', async t => {
+  historyStorage(t); history.saveGalleryFilter('accepted');
+  const rows = Array.from({ length: 1003 }, (_, i) => historicalJob({ id: `r${i}`, status: i === 1002 ? 'succeeded' : 'accepted' }));
+  const reads = [];
+  let changed = false;
+  const h = workspaceHarness(t, { generationJobs: async ({ limit, offset = 0, statuses, gallery_revision }, { fresh }) => {
+    const filtered = rows.filter(job => statuses.split(',').includes(job.status));
+    const jobs = structuredClone(filtered.slice(offset, offset + limit));
+    const next = filtered[offset + limit]?.id ?? null;
+    reads.push({ offset, limit, fresh, revision: gallery_revision });
+    if (!changed && limit === 1000) {
+      changed = true;
+      rows[0].status = 'succeeded'; rows[1002].status = 'accepted';
+    }
+    return { jobs, offset, limit, total: filtered.length, gallery_next_id: next, gallery_revision: `r-${offset}-${limit}` };
+  } });
+  await h.flush();
+  for (let n = 0; n < 20; n++) {
+    h.node('button', p => p.className === 'pg-load-more').onClick();
+    await h.flush();
+  }
+  assert.deepEqual(reads.slice(-4), [
+    { offset: 0, limit: 1000, fresh: false, revision: 'r-0-960' },
+    { offset: 1000, limit: 8, fresh: false, revision: undefined },
+    { offset: 0, limit: 1000, fresh: true, revision: undefined },
+    { offset: 1000, limit: 8, fresh: true, revision: undefined },
+  ]);
+  assert.deepEqual(h.node('TaskGrid').jobs.map(job => job.id), rows.slice(1).map(job => job.id));
+});
+
+for (const key of ['offset', 'limit', 'gallery_next_id']) test(`inconsistent ${key} retains the prior gallery page when repair also fails`, async t => {
+  const rows = ['a', 'b', 'c'].map(id => historicalJob({ id }));
+  let moving = false;
+  const h = workspaceHarness(t, { generationJobs: async ({ offset = 0 }) => {
+    if (!moving) return { jobs: rows, total: rows.length };
+    if (!offset) return { jobs: rows.slice(1), total: 3, gallery_next_id: 'a',
+      [key]: key === 'gallery_next_id' ? 'other' : key === 'offset' ? 1 : 0 };
+    return { jobs: [rows[0]], total: 3 };
+  } });
+  await h.flush(); moving = true;
+  h.node('button', p => p['aria-label'] === '刷新生成历史').onClick(); await h.flush();
+  assert.deepEqual(h.node('TaskGrid').jobs, rows);
+  assert.match(h.node('div', p => p.role === 'alert').children[0].props.children, /生成历史已变化/);
+});
+
 test('a newer composer edit wins while the Gallery card is still fetching its full recipe', async t => {
   const original = historicalJob(), lookup = deferred();
   const workspace = workspaceHarness(t, {
@@ -2052,6 +2297,244 @@ test('mixed bulk cleanup only sends uncollected successful results and explains 
   assert.match(confirmations[0], /任务记录和原始请求仍保留/);
   assert.deepEqual(h.node('TaskGrid').jobs.map(job=>job.id), ['accepted','failed','running','missing','linked']);
   assert.equal(jobs.find(job=>job.id==='ready').status, 'discarded', 'cleanup retains the historical task');
+});
+
+for (const action of ['cleanup', 'download']) for (const change of ['switch', 'roundtrip', 'cancel', 'unmount']) {
+  test(`pending gallery ${action} cannot continue after ${change} or disturb a newer selection`, async t => {
+    historyStorage(t);
+    let scope = 'A', unmount, signals = [], queueChanged = 0, archives = 0;
+    const pending = deferred(), actions = [], reads = [];
+    const rows = () => ['first', 'second', 'keep'].map(id => historicalJob({
+      id, prompt_text: scope, result_path: `generation-results/${scope}/${id}.png`,
+    }));
+    const h = workspaceHarness({ after: fn => { unmount = fn; } }, {
+      generationJobs: async () => { reads.push(scope); return { jobs: rows(), total: 3 }; },
+      discardGenerationJob: async id => { actions.push([scope, id]); if (actions.length === 1) await pending.promise; },
+    }, { libraryScope: scope, onQueueChanged: () => queueChanged++ }, {
+      window: { confirm: () => true },
+      fetch: async (url, opts) => {
+        actions.push([scope, url]); signals.push(opts?.signal);
+        return { ok: true, arrayBuffer: async () => { if (actions.length === 1) await pending.promise; return new Uint8Array([1]).buffer; } };
+      },
+      zipSync: () => { archives++; throw Error('obsolete zip'); },
+    });
+    if (change !== 'unmount') t.after(() => unmount());
+    await h.flush();
+    const grid = () => h.node('TaskGrid');
+    const button = () => h.node('button', p => action === 'cleanup' ? p.className === 'pg-cleanup-action' : Array.isArray(p.children) && p.children.includes('打包原图'));
+    grid().onSelection(new Set(['first', 'second'])); await h.flush();
+    button().onClick(); await h.flush();
+    assert.equal(button().disabled, true);
+    if (change === 'unmount') unmount();
+    else if (change === 'cancel') { h.node('button', p => p.children === '取消选择').onClick(); await h.flush(); }
+    else {
+      scope = 'B'; h.update({ libraryScope: scope }); await h.flush();
+      if (change === 'roundtrip') { scope = 'A'; h.update({ libraryScope: scope }); await h.flush(); }
+    }
+    if (change !== 'unmount') {
+      grid().onSelection(new Set(['keep'])); await h.flush();
+    }
+    const priorReads = reads.slice(), cache = sessionStorage.getItem('image-prompt-library:gallery-history:v1');
+    if (change === 'cancel') pending.reject(Error('old failure'));
+    else pending.resolve();
+    await h.flush();
+    assert.deepEqual(actions, [['A', action === 'cleanup' ? 'first' : '/media/generation-results/A/first.png']]);
+    if (action === 'download') assert.equal(signals[0]?.aborted, true);
+    assert.equal(archives, 0);
+    assert.equal(queueChanged, 0);
+    assert.deepEqual(reads, priorReads);
+    assert.equal(sessionStorage.getItem('image-prompt-library:gallery-history:v1'), cache);
+    if (change !== 'unmount') {
+      assert.deepEqual([...grid().selected], ['keep']);
+      assert.equal(button().disabled, false);
+      assert.equal(h.node('div', p => p.role === 'alert'), undefined);
+    }
+  });
+}
+
+for (const roundtrip of [false, true]) test(`old gallery callbacks cannot replace another library, even after returning (${roundtrip})`, async t => {
+  historyStorage(t);
+  let scope = 'A', outage = false, queueChanges = 0, detailReads = 0;
+  const row = id => historicalJob({ id, prompt_text: scope });
+  const h = workspaceHarness(t, {
+    generationJobs: async () => {
+      if (outage) throw Error('simulated outage');
+      return { jobs: [row('shared')], total: 1 };
+    },
+    generationJob: async id => { detailReads++; return row(id); },
+  }, { libraryScope: scope, onQueueChanged: () => queueChanges++ });
+  await h.flush();
+  const bar = h.node('InputBar'), drawer = h.node('GenerationQueueDrawer'), grid = h.node('TaskGrid');
+  const revision = bar.draftRevision.current;
+  scope = 'B'; h.update({ libraryScope: scope }); await h.flush();
+  if (roundtrip) { scope = 'A'; h.update({ libraryScope: scope }); await h.flush(); }
+  const current = () => h.node('TaskGrid');
+  current().onSelection(new Set(['shared'])); await h.flush();
+  const cache = sessionStorage.getItem('image-prompt-library:gallery-history:v1');
+  outage = true;
+  bar.onCreated([historicalJob({ id: 'old-created', status: 'queued' })]); await h.flush();
+  assert.deepEqual(current()?.jobs.map(job => job.id), ['shared']);
+  grid.onRecovered({ ...row('shared'), prompt_text: 'old recovered' });
+  drawer.onOpenJob(row('old-detail'));
+  drawer.onOpenBatch([row('old-batch')], 1, 'old');
+  drawer.onChanged({ ...row('shared'), status: 'discarded' });
+  await h.flush();
+  assert.deepEqual(current()?.jobs, [row('shared')]);
+  assert.deepEqual([...current().selected], ['shared']);
+  assert.equal(queueChanges, 0);
+  assert.equal(detailReads, 0);
+  assert.equal(sessionStorage.getItem('image-prompt-library:gallery-history:v1'), cache);
+  assert.equal(h.node('div', p => p.role === 'alert'), undefined);
+  assert.ok(h.node('InputBar').draftRevision.current > revision);
+});
+
+for (const stage of ['providers', 'draft', 'no connection']) test(`first library resolution preserves the saved Gallery draft during ${stage}`, async t => {
+  const { stored } = await seedLegacyDraft(t);
+  const saved = await drafts.readGalleryDraft();
+  const gate = deferred(), receiptReads = [], writes = [];
+  const profiles = stage === 'no connection' ? { profiles: [] } : {
+    profiles: [{ id: 'original-api', configured: true, model: 'default-model' }], default_profile_id: 'original-api',
+  };
+  let settings;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const workspace = workspaceHarness(t, {}, {
+    active: false, preferences: { persistInputOnRestart: true }, onImageSettingsChange: value => { settings = value; },
+  });
+  await workspace.flush();
+  const bar = inputHarness(t, workspace.node('InputBar'), {
+    openAICompatibleProfiles: async () => stage === 'draft' ? profiles : gate.promise,
+    pendingGeneration: (origin, id) => { if (id) receiptReads.push([origin, id]); },
+  }, {
+    readGalleryDraft: async () => { if (stage === 'draft') await gate.promise; return saved; },
+    saveGalleryDraft: value => { const write = drafts.saveGalleryDraft(value); writes.push(write); return write; },
+  });
+  await bar.flush();
+  workspace.update({ libraryScope: 'known-A' }); await workspace.flush();
+  bar.update(workspace.node('InputBar')); await bar.flush();
+  gate.resolve(profiles); await bar.flush(); await bar.flush();
+  t.mock.timers.tick(400); await bar.flush(); await Promise.all(writes);
+  assert.equal(writes.length, 1);
+  const disk = await stored();
+  assert.equal(disk.prompt, originalPrompt);
+  assert.deepEqual(disk.inputs.map(i => i.dataUrl), saved.inputs.map(i => i.dataUrl));
+  assert.equal(disk.draftId, saved.draftId);
+  assert.equal(bar.find('textarea', '画廊提示词').value, originalPrompt);
+  assert.deepEqual(receiptReads, [['gallery', saved.draftId]]);
+  assert.equal(settings.profileId, 'original-api');
+  assert.equal(settings.model, saved.recipe.model);
+  assert.equal(!!settings.unavailable, stage === 'no connection');
+  assert.deepEqual(bar.state.posts, []);
+});
+
+for (const oauth of [false, true]) test(`first library resolution selects the available provider without persistence (OAuth ${oauth})`, async t => {
+  const gate = deferred();
+  let settings;
+  const workspace = workspaceHarness(t, {}, { active: false, onImageSettingsChange: value => { settings = value; } });
+  await workspace.flush();
+  const bar = inputHarness(t, workspace.node('InputBar'), {
+    openAICompatibleProfiles: () => gate.promise,
+    ...(oauth && { generationProviders: async () => [{ provider: 'xai_grok_oauth', can_generate: true, default_image_model: 'oauth-model' }] }),
+  });
+  await bar.flush();
+  workspace.update({ libraryScope: 'known-A' }); await workspace.flush();
+  bar.update(workspace.node('InputBar'));
+  gate.resolve(oauth ? { profiles: [] } : {
+    profiles: [{ id: 'original-api', configured: true, model: 'default-model' }], default_profile_id: 'original-api',
+  });
+  await bar.flush();
+  assert.equal(settings.provider, oauth ? 'xai_grok_oauth' : 'openai_compatible');
+  assert.equal(settings.model, oauth ? 'oauth-model' : 'default-model');
+  if (!oauth) {
+    assert.equal(settings.profileId, 'original-api');
+    assert.equal(settings.unavailable, undefined);
+  }
+  assert.deepEqual(bar.state.posts, []);
+});
+
+test('initial library resolution reopens a focused job with fresh metadata and ignores the earlier response', async t => {
+  const old = deferred(), current = deferred(), reads = [];
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({ jobs: [], total: 0 }),
+    generationJob: async (id, options) => { reads.push({ id, options }); return reads.length === 1 ? old.promise : current.promise; },
+  }, { focusJobId: 'shared' });
+  await h.flush();
+  h.update({ libraryScope: 'known-A' }); await h.flush();
+  assert.equal(reads.length, 2);
+  assert.notEqual(reads[0].options.revision, reads[1].options.revision);
+  const expected = historicalJob({ id: 'shared', prompt_text: 'current library' });
+  current.resolve(expected); await h.flush();
+  old.resolve({ ...expected, prompt_text: 'obsolete' }); await h.flush();
+  assert.deepEqual(h.node('DetailModal').job, expected);
+  h.update({ libraryScope: 'B' });
+  assert.equal(h.node('DetailModal'), undefined, 'do not paint old-library details before the scope effect has reset state');
+  await h.flush();
+  assert.equal(h.node('DetailModal'), undefined);
+  assert.equal(reads.length, 2, 'a previous library focus must not be replayed in another library');
+});
+
+test('gallery hides the old batch, cards and lightbox on the first render of another library', async t => {
+  const row = historicalJob({ id: 'old', generation_group_id: 'group-a', result_path: 'generation-results/old/result.png' });
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({ jobs: [], total: 0 }),
+    generationSet: async () => ({ jobs: [row], total: 1 }),
+    generationJob: async () => row,
+  }, { libraryScope: 'A' });
+  await h.flush();
+  h.node('GenerationQueueDrawer').onOpenBatch([row], 1, 'group-a'); await h.flush();
+  const card = h.node('TaskGrid');
+  card.onOpen(row); await h.flush();
+  h.node('DetailModal').onLightbox(); await h.flush();
+  assert.ok(h.node('Lightbox'));
+  h.update({ libraryScope: 'B' });
+  assert.equal(h.node('TaskGrid'), undefined);
+  assert.equal(h.node('Lightbox'), undefined);
+  assert.equal(h.node('div', p => p.className === 'pg-batch-scope'), undefined);
+  card.onMessage('old copy failure'); await h.flush();
+  assert.equal(h.node('div', p => p.role === 'alert'), undefined);
+});
+
+test('switching libraries keeps the live InputBar draft when an old confirmed receipt would clear it', async t => {
+  const pending = deferred(), posts = [];
+  const h = workspaceHarness(t, { generationJobs: async () => ({ jobs: [], total: 0 }) },
+    { libraryScope: 'A', preferences: { clearInputAfterSubmit: true } });
+  await h.flush();
+  const bar = inputHarness(t, h.node('InputBar'), {
+    createGenerationJob: payload => { posts.push(payload); return pending.promise; },
+  });
+  await bar.flush();
+  bar.find('textarea', '画廊提示词').onChange({ target: { value: originalPrompt } }); await bar.flush();
+  bar.find('button', '生成图片').onClick(); await bar.flush();
+  assert.equal(posts.length, 1);
+  h.update({ libraryScope: 'B' }); await h.flush();
+  bar.update(h.node('InputBar')); await bar.flush();
+  pending.resolve(historicalJob({ id: 'from-A', status: 'queued' })); await bar.flush(); await h.flush();
+  assert.equal(bar.find('textarea', '画廊提示词').value, originalPrompt);
+  assert.equal(h.node('TaskGrid'), undefined);
+  assert.equal(posts.length, 1);
+});
+
+test('an old cleanup receipt cannot unlock another library’s batch and allow duplicate dispatch', async t => {
+  const old = deferred(), latest = deferred(), calls = [];
+  let scope = 'A';
+  const job = historicalJob({ id: 'same-id', result_path: 'generation-results/sample.png' });
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({ jobs: [job], total: 1 }),
+    discardGenerationJob: async id => { calls.push([scope, id]); return scope === 'A' ? old.promise : latest.promise; },
+  }, { libraryScope: scope }, { window: { confirm: () => true } });
+  const button = () => h.node('button', p => p.className === 'pg-cleanup-action');
+  for (const libraryScope of ['A', 'B']) {
+    scope = libraryScope; h.update({ libraryScope }); await h.flush();
+    h.node('TaskGrid').onSelection(new Set([job.id])); await h.flush();
+    const click = button().onClick;
+    click(); click(); await h.flush();
+    assert.equal(button().disabled, true);
+  }
+  old.resolve(); await h.flush();
+  assert.equal(button().disabled, true);
+  assert.deepEqual([...h.node('TaskGrid').selected], [job.id]);
+  latest.reject(Error('B still referenced')); await h.flush();
+  assert.match(h.node('div', p => p.role === 'alert').children[0].props.children, /B still referenced/);
+  assert.deepEqual(calls, [['A', job.id], ['B', job.id]]);
 });
 
 test('an old queue batch refreshes outside the global page and uses its current original for download and cleanup', async t => {

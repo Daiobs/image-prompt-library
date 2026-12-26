@@ -196,7 +196,7 @@ def prepare_context(repo, request, refs=None, *, deduplicate_images=None):
         if ((selected is not None and aid not in selected)
                 or (plan.image_refs is not None and ref_id not in plan.image_refs)):
             return []
-        url = images.data_url(aid)
+        url = data_url(aid)
         identity = images.identity(aid)
         role = role_for(aid, ref_id)
         origin = 'generated' if '-image-' in ref_id else 'reference'
@@ -218,8 +218,12 @@ def prepare_context(repo, request, refs=None, *, deduplicate_images=None):
         return [{'type': 'input_image', 'image_url': url},
                 {'type': 'input_text', 'text': f'<ref id="{ref_id}" />'}]
 
-    items = _build_input(repo, request, refs, images=images, image_content=image_content,
-                         attached_refs=attached, skill_receipts=skills, plan=plan)
+    with repo.asset_reader() as read_asset:
+        def data_url(aid):
+            return images.data_url(aid, read_asset=read_asset)
+
+        items = _build_input(repo, request, refs, data_url=data_url, image_content=image_content,
+                             attached_refs=attached, skill_receipts=skills, plan=plan)
     if masked and request['round'].get('maskTargetImageId'):
         occurrences += 1
         attached_count += 1
@@ -285,7 +289,7 @@ def refs_for_request(repo, request):
     return refs
 
 
-def _build_input(repo, request, refs, *, images, image_content, attached_refs=None, skill_receipts=None, plan=None):
+def _build_input(repo, request, refs, *, data_url, image_content, attached_refs=None, skill_receipts=None, plan=None):
     try:
         validate_context_references(request, refs)
     except ValueError as exc:
@@ -301,7 +305,7 @@ def _build_input(repo, request, refs, *, images, image_content, attached_refs=No
             attached_refs.append(f'round-{request["round"]["index"]}-reference-{index}')
         items.append({"role": "user", "content": [
             {"type": "input_text", "text": f'The mask applies to <ref id="round-{request["round"]["index"]}-reference-{index}" />.'},
-            {"type": "input_image", "image_url": images.data_url(target)},
+            {"type": "input_image", "image_url": data_url(target)},
         ]})
     # Bare projections have no provider and are also used by offline diagnostics.
     allowed = repo.reasoning_sources(plan.history, request['frozen']) if 'frozen' in request else None

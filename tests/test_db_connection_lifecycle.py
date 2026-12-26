@@ -159,6 +159,30 @@ def test_repository_reads_release_all_owned_connections_without_collecting(tmp_p
         assert_closed(connection)
 
 
+@pytest.mark.parametrize("name", ["agent", "generation", "import"])
+def test_nested_repositories_initialize_a_fresh_library_once(tmp_path, name, monkeypatch):
+    from backend.services.agent_repository import AgentRepository
+    from backend.services.generation_jobs import GenerationJobRepository
+    from backend.services.import_drafts import ImportDraftRepository
+
+    allocated = []
+    original = sqlite3.connect
+
+    def trace(*args, **kwargs):
+        conn = original(*args, **kwargs)
+        allocated.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", trace)
+    library = tmp_path / name
+    repositories = {"agent": AgentRepository, "generation": GenerationJobRepository, "import": ImportDraftRepository}
+    repositories[name](library)
+    assert len(allocated) == 1
+    assert_closed(allocated[0])
+    with db.connect(library) as conn:
+        assert {row[0] for row in conn.execute("SELECT version FROM schema_migrations")} == set(db.MIGRATIONS)
+
+
 def test_inner_rollback_preserves_outer_owner_until_outer_exit(tmp_path):
     library = tmp_path / 'library'
     with db.connect(library) as connection:

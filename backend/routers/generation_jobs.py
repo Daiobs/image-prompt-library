@@ -10,6 +10,7 @@ from backend.schemas import (
     GenerationJobAcceptIntoItemRequest,
     GenerationJobAcceptResult,
     GenerationJobCreate,
+    GenerationGalleryPage,
     GenerationJobList,
     GenerationJobRecord,
     GenerationJobSetCreate,
@@ -22,8 +23,8 @@ from backend.services.generation_jobs import (
     GenerationImageValidationError,
     GenerationJobRepository,
     sanitize_generation_error,
-    sanitize_generation_parameters,
 )
+from backend.services.generation_presentation import public_job
 from backend.services.generation_queue import AUTOMATED_PROVIDER_IDS, _continue_generation_queue, enqueue_generation_jobs, run_generation_job_now
 from backend.services.openai_codex_native import (
     CodexNativeAuthError,
@@ -39,67 +40,16 @@ router = APIRouter(prefix="/generation-jobs", tags=["generation-jobs"])
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 
 
-def _sanitize_generation_input_image_spec(spec: object) -> object:
-    if not isinstance(spec, dict):
-        return sanitize_generation_parameters({"value": spec}, redact_image_data=True).get("value")
-    has_inline_image = any(
-        str(key).lower().replace("_", "").replace("-", "").endswith(("dataurl", "imageurl"))
-        or (isinstance(value, str) and value.lstrip().lower().startswith("data:image/"))
-        for key, value in spec.items()
-    )
-    sanitized = sanitize_generation_parameters(spec, redact_image_data=True)
-    if has_inline_image:
-        sanitized["has_data_url"] = True
-        sanitized["data_url_redacted"] = True
-    return sanitized
-
-
-def _sanitize_generation_job_parameters(parameters: object) -> object:
-    # Remove multi-megabyte inline image payloads before credential scanning.
-    # Scanning bytes which are never returned makes every history poll expensive.
-    redacted = sanitize_generation_parameters(parameters, redact_image_data=True)
-    input_images = parameters.get("input_images") if isinstance(parameters, dict) else None
-    if not isinstance(input_images, list):
-        return redacted
-    redacted["input_images"] = [
-        _sanitize_generation_input_image_spec(item) for item in input_images
-    ]
-    return redacted
-
-
-def _sanitize_generation_job_record(job: GenerationJobRecord, repository: GenerationJobRepository | None = None) -> GenerationJobRecord:
-    if repository is not None:
-        job = repository.prepare_recipe_references(job)
-    payload = job.model_dump()
-    payload["parameters"] = _sanitize_generation_job_parameters(payload.get("parameters"))
-    metadata = payload.get("metadata")
-    if isinstance(metadata, dict):
-        visible_metadata = {
-            key: value
-            for key, value in metadata.items()
-            if not key.startswith("_generation_accept_") and key != "_queued_target"
-        }
-        payload["metadata"] = sanitize_generation_parameters(visible_metadata, redact_image_data=True)
-    if payload.get("error"):
-        payload["error"] = sanitize_generation_error(str(payload["error"]))
-    return GenerationJobRecord(**payload)
-
-
 def _sanitize_generation_job_list(jobs: GenerationJobList, repository: GenerationJobRepository | None = None) -> GenerationJobList:
-    return GenerationJobList(
-        jobs=[_sanitize_generation_job_record(job, repository) for job in jobs.jobs],
-        total=jobs.total,
-        limit=jobs.limit,
-        offset=jobs.offset,
-        status_counts=jobs.status_counts,
-        generation_sets=[
+    return jobs.model_copy(update={
+        "jobs": [public_job(job, repository) for job in jobs.jobs],
+        "generation_sets": [
             GenerationJobSetRecord(
-                **{**group.model_dump(), "jobs": [_sanitize_generation_job_record(job, repository) for job in group.jobs]}
+                **{**group.model_dump(), "jobs": [public_job(job, repository) for job in group.jobs]}
             )
             for group in jobs.generation_sets
         ],
-        provider_queue_states=jobs.provider_queue_states,
-    )
+    })
 
 
 def repo(request: Request) -> GenerationJobRepository:
@@ -117,10 +67,10 @@ def _action_id(request: Request) -> str | None:
 
 def _public_receipt(record):
     if isinstance(record, GenerationJobAcceptResult):
-        return GenerationJobAcceptResult(job=_sanitize_generation_job_record(record.job), item=record.item)
+        return GenerationJobAcceptResult(job=public_job(record.job), item=record.item)
     if isinstance(record, GenerationJobSetRecord):
-        return record.model_copy(update={"jobs": [_sanitize_generation_job_record(job) for job in record.jobs]})
-    return _sanitize_generation_job_record(record)
+        return record.model_copy(update={"jobs": [public_job(job) for job in record.jobs]})
+    return public_job(record)
 
 
 @router.get("/submissions/{request_id}")
@@ -149,7 +99,7 @@ def create_generation_job(payload: GenerationJobCreate, request: Request):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if fresh and created.provider in AUTOMATED_PROVIDER_IDS:
         enqueue_generation_jobs(request.app.state.library_path, provider=created.provider)
-    return _sanitize_generation_job_record(created)
+    return public_job(created)
 
 
 @router.post("/sets", response_model=GenerationJobSetRecord)
@@ -170,15 +120,17 @@ def create_generation_job_set(payload: GenerationJobSetCreate, request: Request)
     return _public_receipt(created)
 
 
-@router.get("", response_model=GenerationJobList)
+@router.get("", response_model=GenerationGalleryPage | GenerationJobList)
 def list_generation_jobs(
     request: Request,
     status: str | None = None,
     source_item_id: str | None = None,
     limit: int = Query(100, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
     prepare_references: bool = True,
     statuses: str | None = None,
+    gallery: bool = False,
+    gallery_revision: str | None = None,
 ):
     selected_statuses = None
     if statuses is not None:
@@ -199,6 +151,8 @@ def list_generation_jobs(
             source_item_id=source_item_id,
             limit=limit,
             offset=offset,
+            gallery=gallery and not prepare_references,
+            gallery_revision=gallery_revision,
         ), repository if prepare_references else None
     )
 
@@ -208,7 +162,7 @@ def get_generation_job_set(generation_group_id: str, request: Request):
     try:
         created = repo(request).get_generation_set(generation_group_id)
         return GenerationJobSetRecord(
-            **{**created.model_dump(), "jobs": [_sanitize_generation_job_record(job) for job in created.jobs]}
+            **{**created.model_dump(), "jobs": [public_job(job) for job in created.jobs]}
         )
     except KeyError as exc:
         raise HTTPException(status_code=404) from exc
@@ -221,7 +175,7 @@ def cancel_remaining_generation_job_set(generation_group_id: str, request: Reque
         if created.provider in AUTOMATED_PROVIDER_IDS:
             _continue_generation_queue(request.app.state.library_path, created.provider)
         return GenerationJobSetRecord(
-            **{**created.model_dump(), "jobs": [_sanitize_generation_job_record(job) for job in created.jobs]}
+            **{**created.model_dump(), "jobs": [public_job(job) for job in created.jobs]}
         )
     except KeyError as exc:
         raise HTTPException(status_code=404) from exc
@@ -229,8 +183,9 @@ def cancel_remaining_generation_job_set(generation_group_id: str, request: Reque
 
 @router.get("/for-image/{image_id}", response_model=GenerationJobRecord)
 def get_generation_recipe_for_image(image_id: str, request: Request):
+    repository = repo(request)
     try:
-        return _sanitize_generation_job_record(repo(request).job_for_image(image_id), repo(request))
+        return public_job(repository.job_for_image(image_id), repository)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="No saved generation recipe for this image") from exc
 
@@ -245,8 +200,9 @@ def generation_versions(job_id: str, request: Request):
 
 @router.get("/{job_id}", response_model=GenerationJobRecord)
 def get_generation_job(job_id: str, request: Request):
+    repository = repo(request)
     try:
-        return _sanitize_generation_job_record(repo(request).get_job(job_id), repo(request))
+        return public_job(repository.get_job(job_id), repository)
     except KeyError as exc:
         raise HTTPException(status_code=404) from exc
 
@@ -268,7 +224,7 @@ async def upload_generation_result(
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="metadata must be a JSON object")
     try:
-        return _sanitize_generation_job_record(
+        return public_job(
             repo(request).stage_result(
                 job_id,
                 data,
@@ -290,7 +246,7 @@ def run_generation_job(job_id: str, request: Request):
     provider = ""
     try:
         provider = repo(request).get_job(job_id).provider
-        result = _sanitize_generation_job_record(run_generation_job_now(request.app.state.library_path, job_id))
+        result = public_job(run_generation_job_now(request.app.state.library_path, job_id))
         if provider in AUTOMATED_PROVIDER_IDS:
             _continue_generation_queue(request.app.state.library_path, provider)
         return result
@@ -313,7 +269,7 @@ def accept_generation_job(job_id: str, request: Request):
         result, _ = submissions.perform(
             repository, _action_id(request), "accept", [job_id, "source"],
             lambda action: repository.accept_result(job_id, submission=action))
-        return GenerationJobAcceptResult(job=_sanitize_generation_job_record(result.job), item=result.item)
+        return GenerationJobAcceptResult(job=public_job(result.job), item=result.item)
     except KeyError as exc:
         raise HTTPException(status_code=404) from exc
     except GenerationJobConflict as exc:
@@ -327,7 +283,7 @@ def accept_generation_job_into_item(job_id: str, payload: GenerationJobAcceptInt
         result, _ = submissions.perform(
             repository, _action_id(request), "accept", [job_id, "into", payload.item_id],
             lambda action: repository.accept_result(job_id, target_item_id=payload.item_id, submission=action))
-        return GenerationJobAcceptResult(job=_sanitize_generation_job_record(result.job), item=result.item)
+        return GenerationJobAcceptResult(job=public_job(result.job), item=result.item)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Item not found") from exc
     except GenerationJobConflict as exc:
@@ -344,7 +300,7 @@ def accept_generation_job_as_new_item(job_id: str, request: Request, payload: Ge
             lambda action: repository.accept_result_as_new_item(job_id, payload, submission=action))
         if fresh:
             enqueue_metadata_jobs(request.app.state.library_path)
-        return GenerationJobAcceptResult(job=_sanitize_generation_job_record(result.job), item=result.item)
+        return GenerationJobAcceptResult(job=public_job(result.job), item=result.item)
     except KeyError as exc:
         raise HTTPException(status_code=404) from exc
     except GenerationJobConflict as exc:
@@ -357,7 +313,7 @@ def cancel_generation_job(job_id: str, request: Request):
         cancelled = repo(request).cancel_job(job_id)
         if cancelled.provider in AUTOMATED_PROVIDER_IDS:
             enqueue_generation_jobs(request.app.state.library_path, provider=cancelled.provider)
-        return _sanitize_generation_job_record(cancelled)
+        return public_job(cancelled)
     except KeyError as exc:
         raise HTTPException(status_code=404) from exc
     except GenerationJobConflict as exc:
@@ -367,7 +323,7 @@ def cancel_generation_job(job_id: str, request: Request):
 @router.post("/{job_id}/mark-failed", response_model=GenerationJobRecord)
 def mark_generation_job_failed(job_id: str, request: Request):
     try:
-        return _sanitize_generation_job_record(repo(request).mark_stale_running_failed(job_id))
+        return public_job(repo(request).mark_stale_running_failed(job_id))
     except KeyError as exc:
         raise HTTPException(status_code=404) from exc
     except GenerationJobConflict as exc:
@@ -377,7 +333,7 @@ def mark_generation_job_failed(job_id: str, request: Request):
 @router.post("/{job_id}/discard", response_model=GenerationJobRecord)
 def discard_generation_job(job_id: str, request: Request):
     try:
-        return _sanitize_generation_job_record(repo(request).discard_job(job_id))
+        return public_job(repo(request).discard_job(job_id))
     except KeyError as exc:
         raise HTTPException(status_code=404) from exc
     except GenerationJobConflict as exc:
@@ -388,7 +344,7 @@ def discard_generation_job(job_id: str, request: Request):
 def recover_generation_job_result(job_id: str, request: Request):
     """Only register already obtained bytes; never dispatch a provider request."""
     try:
-        return _sanitize_generation_job_record(repo(request).recover_local_result(job_id))
+        return public_job(repo(request).recover_local_result(job_id))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Generation task not found") from exc
     except GenerationJobConflict as exc:
@@ -403,7 +359,7 @@ def retry_generation_job(job_id: str, request: Request):
         retry = repo(request).retry_failed_job(job_id)
         if retry.provider in AUTOMATED_PROVIDER_IDS:
             enqueue_generation_jobs(request.app.state.library_path, provider=retry.provider)
-        return _sanitize_generation_job_record(retry)
+        return public_job(retry)
     except KeyError as exc:
         raise HTTPException(status_code=404) from exc
     except GenerationJobConflict as exc:
@@ -417,8 +373,8 @@ def discard_and_retry_generation_job(job_id: str, request: Request):
         if result.retry_job.provider in AUTOMATED_PROVIDER_IDS:
             enqueue_generation_jobs(request.app.state.library_path, provider=result.retry_job.provider)
         return GenerationJobRetryResult(
-            discarded_job=_sanitize_generation_job_record(result.discarded_job),
-            retry_job=_sanitize_generation_job_record(result.retry_job),
+            discarded_job=public_job(result.discarded_job),
+            retry_job=public_job(result.retry_job),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404) from exc

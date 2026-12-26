@@ -646,8 +646,13 @@ class ItemRepository:
         where=["i.deleted_at IS NOT NULL" if trashed else "i.deleted_at IS NULL"]; params=[]
         if trashed: archived = None
         if archived is not None: where.append("i.archived=?"); params.append(int(archived))
-        if cluster: where.append("(i.cluster_id=? OR c.name=?)"); params += [cluster, cluster]
-        if tag: where.append("EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id WHERE it.item_id=i.id AND (t.id=? OR t.name=?))"); params += [tag, tag]
+        if cluster:
+            where.append("(i.cluster_id=? OR i.cluster_id=(SELECT id FROM clusters WHERE name=?))")
+            params += [cluster, cluster]
+        if tag:
+            where.append("""EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id=i.id
+                AND it.tag_id IN (SELECT id FROM tags WHERE id=? OR name=?))""")
+            params += [tag, tag]
         if favorite is not None: where.append("i.favorite=?"); params.append(int(favorite))
         if parsed_query.favorite is not None: where.append("i.favorite=?"); params.append(int(parsed_query.favorite))
         if parsed_query.created:
@@ -658,8 +663,17 @@ class ItemRepository:
             start, end = cls._date_filter_window(parsed_query.updated)
             where.append("i.updated_at>=?"); params.append(start)
             if end: where.append("i.updated_at<?"); params.append(end)
+        # For narrow views probe the item's own tag index instead of scanning
+        # the entire link table. The CAST keeps a broad LIKE from expanding
+        # into one item_id + tag_id lookup per matching tag per item.
+        if cluster or tag or archived or trashed or favorite or parsed_query.favorite or parsed_query.collections:
+            tag_match = """EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id=i.id
+                AND CAST(it.tag_id AS TEXT) IN (SELECT id FROM tags WHERE name LIKE ?))"""
+        else:
+            tag_match = """i.id IN (SELECT item_id FROM item_tags
+                WHERE tag_id IN (SELECT id FROM tags WHERE name LIKE ?))"""
         for tag_filter in parsed_query.tags:
-            where.append("EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id WHERE it.item_id=i.id AND t.name LIKE ?)")
+            where.append(tag_match)
             params.append(f"%{tag_filter}%")
         for collection_filter in parsed_query.collections:
             where.append("c.name LIKE ?")
@@ -682,59 +696,115 @@ class ItemRepository:
         if parsed_query.keyword:
             tokens = re.findall(r"[\w\u4e00-\u9fff]+", parsed_query.keyword)
             like = f"%{parsed_query.keyword}%"
+            # Keep the substring fallback for partial words and unindexed items.
+            # Test each relation independently, without multiplying prompts by tags.
+            matches = []
             if tokens:
-                where.append("i.id IN (SELECT item_id FROM item_search WHERE item_search MATCH ? UNION SELECT i2.id FROM items i2 LEFT JOIN prompts p2 ON p2.item_id=i2.id LEFT JOIN item_tags it2 ON it2.item_id=i2.id LEFT JOIN tags t2 ON t2.id=it2.tag_id LEFT JOIN clusters c2 ON c2.id=i2.cluster_id WHERE (i2.title LIKE ? OR p2.text LIKE ? OR t2.name LIKE ? OR c2.name LIKE ? OR i2.notes LIKE ?))")
+                matches.append("i.id IN (SELECT item_id FROM item_search WHERE item_search MATCH ?)")
                 # Input is plain text. FTS operators such as OR are also valid search words.
-                match = ' '.join(f'"{part}"*' for part in tokens)
-                params += [match, like, like, like, like, like]
-            else:
-                where.append("i.id IN (SELECT i2.id FROM items i2 LEFT JOIN prompts p2 ON p2.item_id=i2.id LEFT JOIN item_tags it2 ON it2.item_id=i2.id LEFT JOIN tags t2 ON t2.id=it2.tag_id LEFT JOIN clusters c2 ON c2.id=i2.cluster_id WHERE (i2.title LIKE ? OR p2.text LIKE ? OR t2.name LIKE ? OR c2.name LIKE ? OR i2.notes LIKE ?))")
-                params += [like, like, like, like, like]
+                params.append(' '.join(f'"{part}"*' for part in tokens))
+            matches.extend([
+                "i.title LIKE ?", "c.name LIKE ?", "i.notes LIKE ?",
+                "EXISTS (SELECT 1 FROM prompts p WHERE p.item_id=i.id AND p.text LIKE ?)",
+                tag_match,
+            ])
+            where.append("(" + " OR ".join(matches) + ")")
+            params += [like] * 5
         return "WHERE " + " AND ".join(where), params
 
     def list_items(self, q: str | None=None, cluster: str | None=None, tag: str | None=None, favorite: bool | None=None, archived: bool | None=False, sort: str="updated_desc", limit: int=100, offset: int=0, trashed: bool=False) -> ItemList:
         where_sql, params = self.item_filter_sql(
             q=q, cluster=cluster, tag=tag, favorite=favorite, archived=archived, trashed=trashed,
         )
-        order = {"created_desc":"i.created_at DESC", "created_asc":"i.created_at ASC", "title_asc":"i.title COLLATE NOCASE ASC", "title_desc":"i.title COLLATE NOCASE DESC", "source_asc":"i.source_name COLLATE NOCASE ASC", "model_asc":"i.model COLLATE NOCASE ASC", "rating_desc":"i.rating DESC, i.updated_at DESC"}.get(sort, "i.updated_at DESC")
+        order = {
+            "created_desc": "i.created_at DESC", "created_asc": "i.created_at ASC",
+            "title_asc": "i.title COLLATE NOCASE ASC", "title_desc": "i.title COLLATE NOCASE DESC",
+            "source_asc": "i.source_name COLLATE NOCASE ASC", "model_asc": "i.model COLLATE NOCASE ASC",
+            "rating_desc": "i.rating DESC, i.updated_at DESC",
+        }.get(sort, "i.updated_at DESC")
+        matches = f"FROM items i LEFT JOIN clusters c ON c.id=i.cluster_id {where_sql}"
         with connect(self.library_path) as conn:
-            total = conn.execute(f"SELECT COUNT(DISTINCT i.id) FROM items i LEFT JOIN clusters c ON c.id=i.cluster_id {where_sql}", params).fetchone()[0]
-            rows = conn.execute(f"""SELECT i.*, c.id cluster_id, c.name cluster_name, c.names cluster_names, c.description cluster_description, c.sort_order cluster_sort_order FROM items i LEFT JOIN clusters c ON c.id=i.cluster_id {where_sql} GROUP BY i.id ORDER BY {order}, i.id ASC LIMIT ? OFFSET ?""", (*params, limit, offset)).fetchall()
+            conn.execute("BEGIN")  # The page and its related rows must share one snapshot.
+            # Each item has at most one cluster. Count matches once, sort only keys,
+            # then load summary fields for the requested page.
+            rows = conn.execute(f"""
+                WITH page AS (
+                    SELECT i.rowid AS item_rowid, COUNT(*) OVER () AS total {matches}
+                    ORDER BY {order}, i.id ASC LIMIT ? OFFSET ?
+                )
+                SELECT page.total, i.id, i.title, i.slug, i.model, i.source_name, i.source_url,
+                       i.rating, i.favorite, i.archived, i.deleted_at, i.updated_at, i.created_at,
+                       c.id AS cluster_id, c.name AS cluster_name, c.names AS cluster_names,
+                       c.description AS cluster_description, c.sort_order AS cluster_sort_order
+                FROM page JOIN items i ON i.rowid=page.item_rowid
+                LEFT JOIN clusters c ON c.id=i.cluster_id
+                ORDER BY {order}, i.id ASC
+            """, (*params, limit, offset)).fetchall()
+            total = rows[0]["total"] if rows else 0
+            if not rows and (offset > 0 or limit == 0):
+                # An empty page past the end carries no window count.
+                total = conn.execute(f"SELECT COUNT(*) {matches}", params).fetchone()[0]
             return ItemList(items=self._list_summaries(conn, rows), total=total, limit=limit, offset=offset)
 
     def list_clusters(self) -> list[ClusterRecord]:
         with connect(self.library_path) as conn:
-            rows = conn.execute("""SELECT c.*, COUNT(i.id) count FROM clusters c LEFT JOIN items i ON i.cluster_id=c.id AND i.archived=0 AND i.deleted_at IS NULL GROUP BY c.id HAVING count > 0 ORDER BY c.sort_order, c.name""").fetchall()
-            out=[]
-            for r in rows:
-                preview_rows = conn.execute("""SELECT i.id AS item_id, COALESCE(img.thumb_path,img.preview_path,img.original_path) AS preview_path
-                    FROM images img JOIN items i ON i.id=img.item_id
-                    WHERE i.cluster_id=? AND i.archived=0 AND i.deleted_at IS NULL
-                      AND NOT EXISTS (
-                        SELECT 1 FROM images better
-                        WHERE better.item_id=img.item_id AND (
-                          CASE better.role WHEN 'result_image' THEN 0 ELSE 1 END < CASE img.role WHEN 'result_image' THEN 0 ELSE 1 END
-                          OR (CASE better.role WHEN 'result_image' THEN 0 ELSE 1 END = CASE img.role WHEN 'result_image' THEN 0 ELSE 1 END AND better.sort_order < img.sort_order)
-                          OR (CASE better.role WHEN 'result_image' THEN 0 ELSE 1 END = CASE img.role WHEN 'result_image' THEN 0 ELSE 1 END AND better.sort_order = img.sort_order AND better.created_at < img.created_at)
-                        )
-                      )
-                    ORDER BY CASE img.role WHEN 'result_image' THEN 0 ELSE 1 END, img.sort_order LIMIT 4""",(r["id"],)).fetchall()
-                preview_rows = [row for row in preview_rows if row["preview_path"]]
-                out.append(ClusterRecord(
+            conn.execute("BEGIN")
+            rows = conn.execute("""
+                SELECT c.*, visible.count FROM clusters c JOIN (
+                    SELECT cluster_id, COUNT(*) AS count FROM items
+                    WHERE archived=0 AND deleted_at IS NULL AND cluster_id IS NOT NULL
+                    GROUP BY cluster_id
+                ) visible ON visible.cluster_id=c.id
+                ORDER BY c.sort_order, c.name
+            """)
+            clusters = {
+                r["id"]: ClusterRecord(
                     id=r["id"],
                     name=r["name"],
                     names=self._cluster_names_from_row(r),
                     description=r["description"],
                     sort_order=r["sort_order"],
                     count=r["count"],
-                    preview_images=[row["preview_path"] for row in preview_rows],
-                    preview_item_ids=[row["item_id"] for row in preview_rows],
-                ))
-            return out
+                ) for r in rows
+            }
+            if not clusters:
+                return []
+            # Use the detail view's first image, including its tie-breaker. Rank
+            # cards, not images, so one card can fill only one of the four slots.
+            previews = conn.execute(f"""
+                WITH ranked AS (
+                    SELECT i.cluster_id, i.id AS item_id,
+                           COALESCE(NULLIF(img.thumb_path,''), NULLIF(img.preview_path,''), img.original_path) AS preview_path,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY i.cluster_id
+                               ORDER BY CASE img.role WHEN 'result_image' THEN 0 ELSE 1 END,
+                                        img.sort_order, i.rowid
+                           ) AS position
+                    FROM items i JOIN images img ON img.rowid=(
+                        SELECT rowid FROM images WHERE item_id=i.id ORDER BY {_IMAGE_ORDER} LIMIT 1
+                    )
+                    WHERE i.archived=0 AND i.deleted_at IS NULL AND i.cluster_id IS NOT NULL
+                )
+                SELECT cluster_id, item_id, preview_path FROM ranked
+                WHERE position<=4 ORDER BY cluster_id, position
+            """)
+            for row in previews:
+                cluster = clusters.get(row["cluster_id"])
+                if cluster and row["preview_path"]:
+                    cluster.preview_images.append(row["preview_path"])
+                    cluster.preview_item_ids.append(row["item_id"])
+            return list(clusters.values())
 
     def list_tags(self) -> list[TagRecord]:
         with connect(self.library_path) as conn:
-            rows = conn.execute("""SELECT t.id,t.name,t.kind,COUNT(i.id) count FROM tags t LEFT JOIN item_tags it ON it.tag_id=t.id LEFT JOIN items i ON i.id=it.item_id AND i.archived=0 AND i.deleted_at IS NULL GROUP BY t.id ORDER BY t.name""").fetchall()
+            rows = conn.execute("""
+                WITH counts AS (
+                    SELECT it.tag_id, COUNT(*) AS count FROM items i JOIN item_tags it ON it.item_id=i.id
+                    WHERE i.archived=0 AND i.deleted_at IS NULL GROUP BY it.tag_id
+                )
+                SELECT t.id, t.name, t.kind, COALESCE(counts.count,0) AS count
+                FROM tags t LEFT JOIN counts ON counts.tag_id=t.id ORDER BY t.name
+            """)
             return [TagRecord(**dict(r)) for r in rows]
 
     def rebuild_search(self, conn, item_id: str):

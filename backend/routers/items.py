@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from backend.repositories import ItemRepository
 from backend.schemas import ItemBatchRequest, ItemBatchResult, ItemCreate, ItemDetail, ItemList, ItemUpdate
 from backend.services.capture_organizer import gallery_title_status
@@ -10,7 +10,9 @@ def not_found(exc: KeyError):
     raise HTTPException(404, "Item not found") from exc
 
 @router.get("/items", response_model=ItemList)
-def list_items(request: Request, q: str | None=None, cluster: str | None=None, tag: str | None=None, favorite: bool | None=None, archived: bool | None=False, sort: str="updated_desc", limit: int=100, offset: int=0, trashed: bool=False):
+def list_items(request: Request, q: str | None = None, cluster: str | None = None, tag: str | None = None,
+               favorite: bool | None = None, archived: bool | None = False, sort: str = "updated_desc",
+               limit: int = Query(100, ge=0), offset: int = Query(0, ge=0, le=2**63 - 1), trashed: bool = False):
     return repo(request).list_items(q=q, cluster=cluster, tag=tag, favorite=favorite, archived=archived, sort=sort, limit=min(limit,1000), offset=offset, trashed=trashed)
 
 @router.post("/items", response_model=ItemDetail)

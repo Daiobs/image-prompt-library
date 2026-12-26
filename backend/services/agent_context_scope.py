@@ -106,20 +106,60 @@ def freeze_addresses(numbers, branch):
     return {str(n): branch[n - 1]['id'] if 1 <= n <= len(branch) else None for n in numbers}
 
 
-def _addressed_sources(row, rounds):
+class _SourceIndex:
+    """Facts local to one frozen projection, never a cache of traversal decisions."""
+
+    def __init__(self, history, current, refs):
+        self.rounds = {row['index']: row for row in [*history, current]}
+        self.by_id = {row['id']: row for row in self.rounds.values() if 'id' in row}
+        self.refs = refs
+        self.allowed = {aid for aid in refs.values() if aid}
+        self.by_round = {}
+        for ref, aid in refs.items():
+            parts = ref.split('-', 2)
+            if aid and len(parts) == 3 and parts[0] == 'round':
+                self.by_round.setdefault(parts[1], set()).add(ref)
+        self._locators = {}
+        self._visual = {}
+
+    def locators(self, row):
+        # Only resolve sources actually visited. An unrelated old message
+        # with an unavailable reference must not block the current task.
+        key = id(row)
+        if key not in self._locators:
+            self._locators[key] = exact_text_locators(row, self)
+        return self._locators[key]
+
+    def visual(self, row):
+        from backend.services.agent_repository import AgentError
+        key = id(row)
+        if key not in self._visual:
+            bound = set(editing.required_asset_ids(row.get('taskContext')))
+            bound.update(editing.required_asset_ids(row.get('editingTask')))
+            bound.update(pending_candidate_assets(row, self.allowed))
+            _, named, numeric = self.locators(row)
+            if not bound <= self.allowed:
+                raise AgentError('reference_missing', '必要历史来源的图片引用缺失或不属于当前分支，请重新选择有效来源。', 400)
+            # Do not modify the exact locator set used by text-only additions.
+            labels = named.union(self.by_round.get(str(row['index']), ()))
+            bound.update(self.refs[ref] for ref in labels)
+            self._visual[key] = bound, labels, numeric
+        return self._visual[key]
+
+
+def _addressed_sources(row, index):
     from backend.services.agent_repository import AgentError
     frozen = row.get('_roundSources')
     if frozen is None:
-        sources = [rounds.get(n) for n in addressed_rounds(row['prompt'])]
+        sources = [index.rounds.get(n) for n in addressed_rounds(row['prompt'])]
     else:
-        by_id = {part['id']: part for part in rounds.values()}
-        sources = [by_id.get(source) for source in frozen.values()]
+        sources = [index.by_id.get(source) for source in frozen.values()]
     if any(not source or source['index'] > row['index'] for source in sources):
         raise AgentError('reference_missing', '指定轮次的历史来源已删除或不在当前授权分支中，请重新选择有效来源。', 400)
     return sources
 
 
-def exact_text_locators(row, refs, rounds):
+def exact_text_locators(row, index):
     """Resolve only pictures explicitly named by this frozen user text."""
     from backend.services.agent_repository import AgentError
     if row.get('kind') == 'prompt_execution':
@@ -133,25 +173,25 @@ def exact_text_locators(row, refs, rounds):
         if not 0 < slot <= len(row.get('inputImageIds', [])):
             raise AgentError('reference_missing', '必要文字历史来源的图片引用缺失，请选择有效来源。', 400)
         named.add(f'round-{row["index"]}-reference-{slot}')
-    if any(not refs.get(ref) for ref in named):
+    if any(not index.refs.get(ref) for ref in named):
         raise AgentError('reference_missing', '必要文字历史来源的图片引用缺失或不属于当前分支，请选择有效来源。', 400)
-    return {refs[ref] for ref in named}, named, _addressed_sources(row, rounds)
+    return {index.refs[ref] for ref in named}, named, _addressed_sources(row, index)
 
 
-def pending_candidate_assets(row, refs):
+def pending_candidate_assets(row, allowed):
     """Unselected frozen candidates are evidence, never a guessed target."""
     task = editing.execution_task(row) or {}
     if not task.get('needsTargetSelection'):
         return set()
     candidates = {image.get('assetId') if isinstance(image, dict) else None
                   for image in task.get('candidates', [])}
-    if not candidates <= {aid for aid in refs.values() if aid}:
+    if not candidates <= allowed:
         from backend.services.agent_repository import AgentError
         raise AgentError('reference_missing', '待选择的候选图片缺失或不属于当前冻结分支，请重新选择有效来源。', 400)
     return candidates
 
 
-def visual_source_bindings(row, refs, rounds, current_task=None):
+def visual_source_bindings(row, index, current_task=None, *, resolved=None):
     """Close one required source over its frozen roles and exact locators.
 
     A discussion turn may inherit its subject without owning any new image.
@@ -161,8 +201,6 @@ def visual_source_bindings(row, refs, rounds, current_task=None):
     from backend.services.agent_repository import AgentError
     assets, selected, visited, text_sources = set(), set(), set(), set()
     pending = [(-row['index'], row['id'], row)]
-    allowed = {aid for aid in refs.values() if aid}
-    by_id = {source['id']: source for source in rounds.values()}
     # Only automatic role-change bookkeeping can be superseded by an effective
     # task graph. Explicit visual, unknown and legacy evidence belongs to the
     # selected historical source even if a later version of its task changed.
@@ -172,15 +210,10 @@ def visual_source_bindings(row, refs, rounds, current_task=None):
                    if active.get('taskId') and isinstance(active.get('historyDependencies'), list) else {})
     while pending:
         _, _, source = heapq.heappop(pending)
-        if source['id'] in visited:
+        if source['id'] in visited or (resolved is not None and source['id'] in resolved):
             continue
         visited.add(source['id'])
-        bound = set(editing.required_asset_ids(source.get('taskContext')))
-        bound.update(editing.required_asset_ids(source.get('editingTask')))
-        bound.update(pending_candidate_assets(source, refs))
-        _, named, numeric = exact_text_locators(source, refs, rounds)
-        if not bound <= allowed:
-            raise AgentError('reference_missing', '必要历史来源的图片引用缺失或不属于当前分支，请重新选择有效来源。', 400)
+        bound, named, numeric = index.visual(source)
         for ancestor in numeric:
             heapq.heappush(pending, (-ancestor['index'], ancestor['id'], ancestor))
         # Reading a source also requires the exact visual evidence its frozen
@@ -197,7 +230,7 @@ def visual_source_bindings(row, refs, rounds, current_task=None):
         for dependency in dependencies:
             if dependency['reason'] == ROLE_CHANGE and dependency['roundId'] not in role_graphs[task_key]:
                 continue
-            ancestor = by_id.get(dependency['roundId'])
+            ancestor = index.by_id.get(dependency['roundId'])
             if not ancestor or ancestor['index'] > source['index']:
                 raise AgentError('reference_missing', '必要历史来源依赖的图片轮次缺失或不属于当时分支，请选择有效历史来源。', 400)
             if dependency['reason'] in TEXT_DEPENDENCIES:
@@ -205,16 +238,17 @@ def visual_source_bindings(row, refs, rounds, current_task=None):
                 # unmentioned attachments or older task graph as visual data.
                 if ancestor['id'] not in text_sources:
                     text_sources.add(ancestor['id'])
-                    text_assets, _, text_rounds = exact_text_locators(ancestor, refs, rounds)
+                    text_assets, _, text_rounds = index.locators(ancestor)
                     assets.update(text_assets)
                     for text_round in text_rounds:
                         heapq.heappush(pending, (-text_round['index'], text_round['id'], text_round))
                 continue
             heapq.heappush(pending, (-ancestor['index'], ancestor['id'], ancestor))
-        named.update(ref for ref, aid in refs.items() if aid and ref.startswith(f'round-{source["index"]}-'))
         assets.update(bound)
-        assets.update(refs[ref] for ref in named)
         selected.update(named)
+    if resolved is not None:
+        # A text-only visit has not yet resolved this source's visual roles.
+        resolved.update(visited)
     return assets, selected, visited | text_sources
 
 
@@ -257,12 +291,11 @@ def choose_context(request, refs):
         reason = 'unresolved_task_evidence'
     # A numeric round address is a locator, not a natural-language classifier.
     # Keep every image of that exact authorized round if no slot is specified.
-    rounds = {r['index']: r for r in [*history, current]}
+    index = _SourceIndex(history, current, refs)
     numbers = numeric_sources(current['prompt'])
-    numeric_rows = [source for source in _addressed_sources(current, rounds) if source is not current]
-    chosen_ids = {r['id'] for r in rows} | {r['id'] for r in numeric_rows}
+    numeric_rows = [source for source in _addressed_sources(current, index) if source is not current]
     assets = set(current.get('inputImageIds', []))
-    assets.update(pending_candidate_assets(current, refs))
+    assets.update(pending_candidate_assets(current, index.allowed))
     implicit = set(current.get('taskImageIds', []))
     if task:
         required = set(editing.required_asset_ids(editing.execution_task(current)))
@@ -299,24 +332,26 @@ def choose_context(request, refs):
             reason = reason or 'recent_visual_context'
     # Exact text additions stay in the model view without implicitly attaching
     # all pixels owned by those turns. Explicit image locators still bind.
+    text_ids = dependent_ids - visual_ids
     for row in rows:
-        if row['id'] in dependent_ids - visual_ids:
-            named_assets, _, numeric = exact_text_locators(row, refs, rounds)
+        if row['id'] in text_ids:
+            named_assets, _, numeric = index.locators(row)
             assets.update(named_assets)
             image_rows.extend(numeric)
     image_rows.extend(numeric_rows)
-    source_refs, source_ids = set(), set()
+    image_refs, source_ids = set(), set()
+    # With a single task and a frozen active graph every root has identical
+    # role precedence. For legacy and multi-task histories, each root must
+    # independently choose the newest applicable graph of each older task.
+    single_graph = (task and task.get('taskId') and isinstance(task.get('historyDependencies'), list)
+                    and len(index.by_id) == len(history) + 1 and len(task_rows) == len(history))
+    resolved = set() if single_graph else None
     for r in image_rows:
-        source_assets, named, closure_ids = visual_source_bindings(r, refs, rounds, task)
+        source_assets, named, closure_ids = visual_source_bindings(r, index, task, resolved=resolved)
         assets.update(source_assets)
-        source_refs.update(named)
+        image_refs.update(named)
         source_ids.update(closure_ids)
     assets.update(aid for ref, aid in refs.items() if aid and ref.startswith(f"round-{current['index']}-image-"))
-    for ref, aid in refs.items():
-        if aid in assets:
-            match = re.match(r'round-(\d+)-', ref)
-            if match:
-                chosen_ids.update(r['id'] for r in history if r['index'] == int(match[1]))
     # Do not re-introduce unrelated historical text solely to label a selected
     # asset: it is attached in a separate binding message below by the builder.
     relevant = {r['id'] for r in rows} | {r['id'] for r in numeric_rows} | source_ids
@@ -324,9 +359,6 @@ def choose_context(request, refs):
     # text-only evidence turns; retaining its current use must not encode every
     # old occurrence again. This does not merge different business identities
     # or enable the separate experimental same-pixel deduplication option.
-    image_refs = {ref for row in image_rows for ref, aid in refs.items()
-                  if aid and ref.startswith(f"round-{row['index']}-")}
-    image_refs.update(source_refs)
     inputs = current.get('inputImageIds', [])
     required = set(editing.required_asset_ids(editing.execution_task(current)))
     for slot, aid in enumerate(editing.all_input_ids(current)):

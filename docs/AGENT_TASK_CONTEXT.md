@@ -53,6 +53,12 @@ This also applies when a read source depends on a text supplement: retain that
 supplement verbatim and recover its explicitly named images, without promoting
 its unrelated attachments or task bindings to visual evidence.
 
+During one [request](AGENT_RUN_STATE.md#reading-long-conversations), the
+backend resolves each visited message's explicit references once. Independent
+selections of older tasks can still use different image roles. The next
+request starts from its own authorized branch. Each pass rechecks the database
+record and file identity of every image it uses, including cache hits.
+
 While an editing target is genuinely undecided, its frozen candidate images
 remain available for the normal clarification reply. This does not restore all
 historical images, choose a target on the user's behalf or revive candidates

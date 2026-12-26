@@ -415,6 +415,13 @@ def test_transitive_source_supersedes_only_automatic_roles_independent_of_depend
     assert set(pixels({'input': projection.input})) == {repo.data_url(aid) for aid in expected}
     assert request == original
 
+    # Selecting the earlier source independently restores its own role graph.
+    # First visit it through the later source, where that role was superseded.
+    request['round']['prompt'] = '参考第3轮的光线。'
+    request['round']['_roundSources'] = {'3': earlier['id']}
+    direct = prepare_context(repo, request)
+    assert set(pixels({'input': direct.input})) == {repo.data_url(aid) for aid in [*expected, older[0]]}
+
 
 @pytest.mark.parametrize('reason', ['compare_original_pixel_lighting', 'target_changed_requires_prior_evidence'])
 def test_same_task_legacy_current_state_without_dependency_graph_uses_frozen_source_evidence(repo, reason):

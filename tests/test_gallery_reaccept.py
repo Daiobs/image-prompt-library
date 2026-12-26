@@ -99,6 +99,8 @@ def test_migration_repairs_legacy_deleted_receipt_once(tmp_path):
     legacy_boundary = db.MIGRATIONS.index('015_generation_reaccept.sql')
     with db.connect(library) as conn:
         conn.execute("DROP TABLE generation_submissions")
+        conn.execute("DROP INDEX idx_generation_gallery_root")
+        conn.execute("DROP INDEX idx_agent_request_marker")
         conn.execute("DROP INDEX idx_generation_agent_retry_conversation")
         conn.execute("ALTER TABLE agent_conversations DROP COLUMN editing_tasks")
         conn.execute("DROP TABLE agent_frozen_sources")

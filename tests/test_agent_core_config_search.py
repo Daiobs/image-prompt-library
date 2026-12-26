@@ -255,3 +255,12 @@ def test_search_treats_wildcards_and_sql_as_literal_text(library, query):
 def test_search_rejects_oversized_query(library):
     with TestClient(create_app(library)) as client:
         assert client.get("/api/agent/conversations", params={"q": "x" * 201}).status_code == 422
+
+
+def test_conversation_cursor_stays_in_sqlite_range(library):
+    client = TestClient(create_app(library), raise_server_exceptions=False)
+    url = "/api/agent/conversations"
+    for cursor in (str(2**63), "9" * 5000, "-1", "1.5"):
+        assert client.get(url, params={"cursor": cursor}).status_code == 422
+    for cursor in ("0", str(2**63 - 1)):
+        assert client.get(url, params={"cursor": cursor}).json() == {"conversations": [], "nextCursor": None}

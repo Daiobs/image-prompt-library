@@ -120,6 +120,50 @@ def test_portable_archive_restores_shared_frozen_branches_gallery_and_library(tm
     gc.collect()
 
 
+def test_index_upgrade_keeps_020_history_receipts_and_originals_portable(tmp_path, monkeypatch):
+    prefix = db.MIGRATIONS[:db.MIGRATIONS.index("021_agent_request_marker.sql")]
+    assert prefix[-1] == "020_generation_submissions.sql"
+    with monkeypatch.context() as legacy:
+        legacy.setattr(db, "MIGRATIONS", prefix)
+        with isolated_repository(tmp_path / "source") as repo:
+            parent = add_round(repo, "first")
+            original = synthetic_png(4)
+            jid = stage_output(repo, "first", original)
+            add_round(repo, "second", parent)
+            library = repo.library
+            before = repo.snapshot("synthetic")
+            request = repo.request("second")
+            marker = repo.progress_structure("second")
+            result = repo.jobs.get_job(jid)
+        old = backup_library(library, tmp_path / "schema-020.tar.gz")
+        assert verify_backup(old)["migrations"] == prefix
+
+    upgraded = tmp_path / "from-old"
+    restore_library(old, upgraded, confirm=True)
+    with db.connect(library) as conn:
+        assert [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY rowid")] == prefix
+        assert not conn.execute("PRAGMA index_info(idx_agent_request_marker)").fetchall()
+    db.init_db(library)
+    db.init_db(library)
+    current = backup_library(library, tmp_path / "current.tar.gz")
+    assert verify_backup(current)["migrations"] == db.MIGRATIONS
+    restored = tmp_path / "from-current"
+    restore_library(current, restored, confirm=True)
+    for root in (library, upgraded, restored):
+        with db.connect(root) as conn:
+            assert [r[2] for r in conn.execute("PRAGMA index_info(idx_agent_request_marker)")] == [
+                "conversation_id", "id", "updated_at",
+            ]
+            assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        reader = AgentRepository(root)
+        assert reader.snapshot("synthetic") == before
+        assert reader.request("second") == request
+        assert reader.progress_structure("second") == marker
+        assert reader.jobs.get_job(jid) == result
+        assert (root / result.result_path).read_bytes() == original
+
+
 def test_legacy_backup_upgrades_only_restored_database_and_reuses_old_frozen_bytes(tmp_path, monkeypatch):
     with isolated_repository(tmp_path / "source") as repo:
         image = synthetic_png(3)
@@ -144,7 +188,9 @@ def test_legacy_backup_upgrades_only_restored_database_and_reuses_old_frozen_byt
             conn.execute("DROP INDEX idx_generation_agent_retry_conversation")
             conn.execute("ALTER TABLE agent_conversations DROP COLUMN editing_tasks")
             conn.execute("DROP TABLE generation_submissions")
-            conn.execute("DELETE FROM schema_migrations WHERE version IN ('018_agent_frozen_sources.sql','019_agent_editing_tasks.sql','020_generation_submissions.sql')")
+            conn.execute('DROP INDEX idx_agent_request_marker')
+            conn.execute('DROP INDEX idx_generation_gallery_root')
+            conn.executemany("DELETE FROM schema_migrations WHERE version=?", [(v,) for v in db.MIGRATIONS[17:]])
         conn.close()
         archive = backup_library(repo.library, tmp_path / "legacy.tar.gz")
         legacy_migrations = db.MIGRATIONS[:db.MIGRATIONS.index('018_agent_frozen_sources.sql')]

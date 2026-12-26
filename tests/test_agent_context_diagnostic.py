@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
@@ -112,7 +113,11 @@ def test_image_payload_counts_actual_repeated_bytes(small_baseline):
     assert third["historical_image_bytes"] == 2 * first["attached_image_bytes"]
     assert third["image_base64_bytes"] == 3 * first["image_base64_bytes"]
     assert third["request_json_bytes"] > third["image_base64_bytes"] > third["attached_image_bytes"]
-    assert third["context_including_request_and_refs"]["connections"] > first["context_including_request_and_refs"]["connections"]
+    # Request, encoding and revalidation each have their own connection.
+    # Additional pictures still require independent lookups in both passes.
+    costs = [row["context_including_request_and_refs"] for row in (first, third)]
+    assert [cost["connections"] for cost in costs] == [3, 3]
+    assert [cost["selects"] for cost in costs] == [5, 9]
     probes = {p["intent"]: p for p in third["reference_scope_probes"]}
     assert probes["new_image_with_implicit_history"]["image_occurrences"] == 3
     # The explicitly selected ancestor and the newly attached current image
@@ -173,6 +178,39 @@ def test_isolation_restores_environment_blocks_network_and_keeps_cache_unknown(t
     assert socket.socket.connect is original_connect
     assert all(os.environ[variable] == str(sentinel) for variable in variables)
     assert sentinel.read_text(encoding="utf-8") == "must remain untouched"
+
+
+def test_isolation_restores_only_its_own_variables_on_failure(tmp_path, monkeypatch):
+    marker = "IPL_DIAGNOSTIC_TEST_PROCESS_STATE"
+    monkeypatch.setenv(marker, "before")
+    monkeypatch.delenv("IMAGE_PROMPT_LIBRARY_PATH", raising=False)
+    with pytest.raises(RuntimeError, match="fixture failure"):
+        with diagnostic.isolated_repository(tmp_path / "fixture"):
+            os.environ[marker] = "changed by another subsystem"
+            raise RuntimeError("fixture failure")
+    assert os.environ[marker] == "changed by another subsystem"
+    assert "IMAGE_PROMPT_LIBRARY_PATH" not in os.environ
+
+
+def test_progress_benchmark_uses_real_bound_images_and_an_offline_stream(monkeypatch):
+    from scripts import benchmark_agent_progress as progress
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    report = progress.run(root, [1], repeats=1, chunks=2)
+    assert report["network"] == "blocked; zero provider calls"
+    assert "uv.lock" in report["source"]["files"]
+    assert "backend/services/generation_presentation.py" in report["source"]["files"]
+    marker = "backend/migrations/021_agent_request_marker.sql"
+    assert report["source"]["files"][marker] == hashlib.sha256((root / marker).read_bytes()).hexdigest()
+    for temperature in ("cold", "warm"):
+        values = report["rows"][0][temperature]
+        assert values["total"]["snapshot_events"]["median"] == 1
+        assert values["total"]["patch_events"]["median"] == 2
+        assert values["total"]["image_read_bytes"]["median"] == 0
+        assert values["initial"]["sql_selects"]["median"] > 0
+        assert values["initial"]["instrumented_elapsed_ms"]["median"] > 0
+        assert values["after_initial"]["snapshot_calls"]["median"] == 0
 
 
 def test_output_snapshot_counts_actual_frozen_original_copies():

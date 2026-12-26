@@ -56,22 +56,83 @@ The 4 MiB limit is not a Python heap bound: temporary projections, serialized ou
 
 Implementation entry points: `backend/services/agent_progress.py`, `AgentRepository.progress_view/progress_structure/progress_token`, `backend/routers/agent.py`, `frontend/src/api/agentProgress.ts`, and `frontend/src/components/agent/useAgentRunState.ts`.
 
+## Reading long conversations
+
+Full snapshots batch visible jobs and assets in a single database read
+transaction. A reference to an older output can supply its image without
+inserting the older job into the current conversation. Result recovery still
+rechecks evidence on disk and can consult a fresh connection when a worker is
+committing a result.
+
+Migration `021_agent_request_marker.sql` indexes conversation ID, request ID
+and update time. The observer uses this covering index to detect edits to
+other rounds without following long chains of pages containing frozen request
+history. It still checks the branch and history before and after projecting
+an update. The count of historical markers grows with the conversation.
+The first snapshot still includes the full visible conversation.
+
+Before upgrading an existing installation, stop the application and create
+and verify a complete backup with the previous version. Keep that backup and
+the old application together. Building this index reads existing requests
+once and needs additional disk space. The migration leaves request contents,
+media and task identities intact. The older archive reader rejects an unknown
+migration ledger. Use the matching version when restoring a backup.
+
+The response reader checks live request state on each chunk without decoding
+the frozen transcript. A stop also wins against a preview already parsed but
+waiting for the write lock. Timing, usage and the recovery of an already
+obtained result remain separate from the displayed answer.
+
 ## Reproduce the offline benchmark
 
-Use the same locked Python environment and this version of the script for both source trees. Each invocation imports exactly one source checkout in a separate process. Run sequentially when comparing elapsed time:
+Use one locked Python environment. Run the current script in a fresh process
+for each checkout, sequentially. The example assumes an existing source
+checkout of `4754c5b33a8ed872d2755370e27cae502d020dca` at `../baseline`.
+The output includes hashes of backend Python, migration SQL, the benchmark,
+its fixture code and the locked Python inputs.
 
 ```sh
-git worktree add --detach ../agent-progress-b0 0f6dbab549ad7d63ad0e652071dc1dadfaad0b67
-uv sync --locked --python 3.11
-uv run --locked --python 3.11 python scripts/benchmark_agent_progress.py --source-root ../agent-progress-b0 --rounds 5 25 50 100 --repeats 3 --chunks 32 --output ../benchmark-results/progress-b0.json
-uv run --locked --python 3.11 python scripts/benchmark_agent_progress.py --source-root . --rounds 5 25 50 100 --repeats 3 --chunks 32 --output ../benchmark-results/progress-current.json
+uv sync --locked --extra dev --python 3.11
+uv run --no-sync python scripts/benchmark_agent_progress.py --source-root . --rounds 1 5 25 50 100 --repeats 3 --chunks 8 --output ../benchmark-results/current.json
+uv run --no-sync python scripts/benchmark_agent_progress.py --source-root ../baseline --rounds 1 5 25 50 100 --repeats 3 --chunks 8 --output ../benchmark-results/baseline.json
 ```
 
-The script creates only temporary synthetic libraries. It blocks provider/network connections, never invokes a model or queue worker, and calls the real `get_request_events` endpoint function and `StreamingResponse` iterator. Each history round has a synthetic input image and a local output job; the current answer is persisted in 32 chunks. Every sample validates the final completed state and exactly 33 published state events.
+Each turn contains one synthetic input and one local output job. The script
+runs the real `get_request_events` handler and drains its response iterator.
+It creates temporary libraries with external connections blocked. No provider
+or generation worker runs. Timings include instrumentation and omit fixture
+creation, synthetic writes and consumer-side JSON parsing. The polling interval
+is zero. Cold runs start with a fresh library copy and observer, without
+flushing OS caches. Warm runs first observe that copy once and reset the
+synthetic request.
 
-Cold means a fresh synthetic library copy and observer; OS caches are not flushed. Warm means the same synthetic copy after one complete unmeasured observation and resetting the synthetic current request. Each size has three measured cold and three measured warm observations. All tables include the initial snapshot and exclude fixture creation, synthetic durable writes and consumer JSON parsing. The polling interval is set to zero to measure processing rather than scheduled waiting.
+### Eight updates per answer
+
+Windows, Python 3.11.16, SQLite 3.53.1. Each cell shows the median of three
+observations. Candidate `e45393d` used migration 021 and the script with SHA-256
+`1a8c37b6957582203098ccceb6a4db3b8fe3fae3e250993e55c2d4a758679e27`.
+Every observation published one snapshot and eight patches, reached the
+completed state and read zero image bytes.
+
+| Rounds | Cold baseline ms | Cold candidate ms | Warm baseline ms | Warm candidate ms | SQLite connections, baseline → candidate |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 300.5 | 130.6 | 287.2 | 132.8 | 94 → 37 |
+| 5 | 329.8 | 132.5 | 559.5 | 137.0 | 106 → 37 |
+| 25 | 1,002.5 | 273.9 | 1,032.4 | 278.9 | 166 → 37 |
+| 50 | 1,907.7 | 381.1 | 1,913.8 | 355.6 | 241 → 37 |
+| 100 | 6,274.2 | 687.1 | 5,603.3 | 797.5 | 391 → 37 |
+
+At 100 rounds the cold ranges were 5,709–11,018 ms and 680–715 ms.
+The candidate's initial snapshot still occupied about 2.37 MB. The eight
+patches together occupied 4,392 bytes on both versions. Large histories
+still take more time to serialize. This measures local observation only.
+Supplier latency, model quality and provider cache hits remain unmeasured.
 
 ## Recorded comparison
+
+The following tables preserve the original 32-update experiment. Its earlier
+fixture, revisions and measurement script differ from the comparison above.
+Compare the two columns of each historical table only with each other.
 
 - Environment: Windows, Python 3.11.16, SQLite 3.53.1; identical interpreter/dependency environment for both sources.
 - Baseline B0: `0f6dbab549ad7d63ad0e652071dc1dadfaad0b67`.

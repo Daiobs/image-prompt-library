@@ -72,17 +72,75 @@ def test_stop_wins_once_and_a_late_completion_cannot_restart_request(repo, monke
         stopped = pool.submit(repo.stop, 'request')
         assert cancelling.wait(10)
         writer = AgentRepository(repo.library)
+        at_stop = writer.request('request')
         writer.update('request', state='completed', text='Late text receipt', outcome='known')
         finish.set()
         result = stopped.result(timeout=10)
     assert result['request']['state'] == 'stopped'
     assert result['request']['stopRequested'] is True
+    assert writer.request('request')['round'] == at_stop['round']
+    assert writer.request('request')['upstream_outcome'] == at_stop['upstream_outcome']
     assert writer.jobs.get_job(child.id).status == 'cancelled'
     before = writer.snapshot('conversation')
     assert writer.stop('request') == before
     run_request(repo.library, 'request')
     assert writer.request('request')['usage']['responseStepsStarted'] == 0
     assert writer.jobs.get_job(child.id).status == 'cancelled'
+
+
+def test_stop_preserves_late_uncertainty_and_usage_without_reopening_the_answer(repo):
+    repo.create_round('conversation', body(repo))
+    repo.update('request', state='running', text='Saved', outcome='known')
+    repo.stop('request')
+    saved = repo.request('request')
+    assert saved['upstream_outcome'] == 'known'
+    repo.update('request', state='failed', text='', error={'code': 'late', 'message': 'Late'},
+                returned_model='synthetic-model', outcome='unknown')
+    repo.record_response_details('request', 1, {'usage': {'output_tokens': 7}})
+    repo.update('request', state='completed', outcome='known', text='Replacement')
+    final = repo.request('request')
+    assert final['state'] == 'stopped' and final['upstream_outcome'] == 'unknown'
+    assert final['error'] == saved['error']
+    assert final['round']['assistantContent'] == 'Saved'
+    assert final['round']['finishedAt'] == saved['round']['finishedAt']
+    assert 'synthetic-model' in final['round']['modelInfo']['returnedModels']
+    assert final['round']['responseDetails']['steps'][0]['usage']['outputTokens'] == 7
+
+
+@pytest.mark.parametrize('late', ['delta', 'item', 'search'])
+def test_stop_after_parsing_before_preview_write_freezes_the_original_answer(repo, monkeypatch, late):
+    from backend.services import agent_execution as execution
+    from backend.services.agent_repository import AgentError
+    from test_agent_execution_correctness import start, transport, delta, terminal, text_result
+
+    start(repo)
+    update = repo.update
+    event = {
+        'delta': delta(' late', 2),
+        'item': {'type': 'response.output_item.done', 'output_index': 0, 'item': text_result('Late')},
+        'search': {'type': 'response.web_search_call.completed', 'item_id': 'late-search'},
+    }[late]
+    calls = transport(monkeypatch, events=[delta('First', 1), event, terminal()])
+    shown = []
+
+    def before_write(identity, **kwargs):
+        if 'output' in kwargs:
+            shown.append(kwargs['output'])
+            if len(shown) == 2:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    stopped = pool.submit(AgentRepository(repo.library).stop, identity).result(timeout=10)
+                assert stopped['conversation']['messages'][-1]['content'] == 'First'
+        return update(identity, **kwargs)
+
+    monkeypatch.setattr(repo, 'update', before_write)
+    with pytest.raises(AgentError) as stopped:
+        execution.call_responses(repo, 'request', 1, {})
+    assert stopped.value.code == 'stopped' and len(shown) == 2 and len(calls) == 1
+    saved = repo.request('request')
+    assert saved['state'] == 'stopped' and saved['error']['code'] == 'stopped'
+    assert saved['round']['assistantContent'] == 'First'
+    assert saved['round']['responseOutput'] == shown[0]
+    assert not saved['round'].get('responseId')
 
 
 def test_late_stop_does_not_hide_paid_native_recovery_and_repair_makes_no_new_call(repo, monkeypatch):

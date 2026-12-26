@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import sqlite3
 
 from backend.db import connect
 from backend.repositories import now
@@ -78,6 +79,16 @@ def perform(repository, request_id, kind, payload, create):
         return previous, False
     try:
         return create(action), True
+    except sqlite3.Error:
+        # A commit error can arrive after the receipt and jobs are durable.
+        # Verify the same action on a new connection. Never repeat creation.
+        if kind not in {"job", "set"}:
+            raise
+        previous = lookup(repository, request_id, action)
+        if previous is None:
+            raise
+        jobs = [previous] if kind == "job" else previous.jobs
+        return previous, any(job.status == "queued" and job.started_at is None for job in jobs)
     except (ReceiptExists, GenerationJobConflict, KeyError) as error:
         # Includes the case where the winning acceptance already finalized
         # between our lookup and acquiring its lease.

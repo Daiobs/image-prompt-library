@@ -40,6 +40,22 @@ image-prompt-library restore /safe/place/image-prompt-library-backup.tar.gz --ye
 
 Source checkouts may continue to use `./scripts/backup.sh`; it is now a compatibility wrapper around the same portable backup engine.
 
+## Export original images into a single folder
+
+Finish or check outstanding generation jobs, then close the app. From a source checkout with the locked dependencies installed, specify the existing Library and **a new folder outside it**. The output parent must already exist. Use local paths without links or junctions.
+
+```sh
+.venv/bin/python scripts/library-archive.py export-originals --library "/path/to/Library" --output "/path/to/new-originals"
+```
+
+On Windows use `.\.venv\Scripts\python.exe`. Add `--include-archived` to include archived items. The command takes the same lock as backup and reads registered result and reference images of visible Library items. It skips trash, thumbnails, standalone Gallery jobs and unregistered files. It never downloads a remote URL.
+
+- Files keep their exact bytes, including any embedded metadata. Check this metadata before sharing. Each unique file is named with its full SHA-256 and detected extension. The final counts distinguish duplicate records and originals without an older stored hash.
+- The command checks PNG, JPEG, WebP and GIF originals up to 64 MiB and 20 million pixels. A missing source, a mismatched stored hash or an unsafe path stops the export. An image error identifies the SQLite image row number.
+- Only a successful exit confirms completion. A partial folder can contain `.export-incomplete` and previously copied files. Keep the original Library intact, check the error, then retry into another new folder. Existing files are never overwritten.
+
+Use a [portable backup](#supported-commands) to retain prompts, relationships, job history and recovery records. The image folder alone cannot restore a Library.
+
 ## Repair one damaged result receipt
 
 If backup reports an invalid recovery record, keep the original files. Use the

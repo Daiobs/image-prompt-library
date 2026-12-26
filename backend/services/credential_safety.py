@@ -40,6 +40,9 @@ _SENSITIVE_STRUCTURED_KEYS = {
     "providers",
 }
 
+_SENSITIVE_PARTS = tuple(f"_{key}_" for key in _SENSITIVE_STRUCTURED_KEYS)
+_SENSITIVE_ENDINGS = tuple(key.replace("_", "") for key in _SENSITIVE_STRUCTURED_KEYS)
+
 _SAFE_STRUCTURED_KEYS = {
     "auth_mode",
     "header_style",
@@ -95,38 +98,39 @@ def normalize_structured_key(key: object) -> str:
     return _normalize_structured_key(key)[0]
 
 
-def _is_sensitive_structured_key(key: object) -> bool:
-    normalized_key, compact_key = _normalize_structured_key(key)
+def _sensitive_key(normalized_key: str, compact_key: str) -> bool:
     if normalized_key in _SAFE_STRUCTURED_KEYS:
         return False
     if normalized_key in _SENSITIVE_STRUCTURED_KEYS:
         return True
     padded_key = f"_{normalized_key}_"
-    if any(f"_{sensitive_key}_" in padded_key for sensitive_key in _SENSITIVE_STRUCTURED_KEYS):
+    if any(part in padded_key for part in _SENSITIVE_PARTS):
         return True
-    sensitive_compact_keys = {key.replace("_", "") for key in _SENSITIVE_STRUCTURED_KEYS}
-    variants = {compact_key}
-    changed = True
-    while changed:
-        changed = False
-        for variant in tuple(variants):
-            for suffix in _WRAPPER_SUFFIXES:
-                if variant.endswith(suffix) and len(variant) > len(suffix):
-                    stripped = variant[: -len(suffix)]
-                    if stripped not in variants:
-                        variants.add(stripped)
-                        changed = True
-    return any(
-        variant == sensitive_key or variant.endswith(sensitive_key)
-        for variant in variants
-        for sensitive_key in sensitive_compact_keys
-    )
+    if compact_key.endswith(_SENSITIVE_ENDINGS):
+        return True
+    if not compact_key.endswith(_WRAPPER_SUFFIXES):
+        return False
+    # Try every matching wrapper, including nested forms such as
+    # clientSecretValueLength. No user-provided names or values are cached.
+    pending = [compact_key]
+    seen = {compact_key}
+    while pending:
+        variant = pending.pop()
+        for suffix in _WRAPPER_SUFFIXES:
+            if variant.endswith(suffix) and len(variant) > len(suffix):
+                stripped = variant[:-len(suffix)]
+                if stripped.endswith(_SENSITIVE_ENDINGS):
+                    return True
+                if stripped not in seen:
+                    seen.add(stripped)
+                    pending.append(stripped)
+    return False
 
 
 def contains_embedded_credential(value: str) -> bool:
     if any(pattern.search(value) for pattern in _EMBEDDED_CREDENTIAL_PATTERNS):
         return True
-    return any(_is_sensitive_structured_key(match.group(1)) for match in _EMBEDDED_ASSIGNMENT_RE.finditer(value))
+    return any(_sensitive_key(*_normalize_structured_key(match.group(1))) for match in _EMBEDDED_ASSIGNMENT_RE.finditer(value))
 
 
 def _sanitize_structured_value(value, *, redact_image_data: bool):
@@ -134,7 +138,7 @@ def _sanitize_structured_value(value, *, redact_image_data: bool):
         sanitized = {}
         for key, item in value.items():
             normalized_key, compact_key = _normalize_structured_key(key)
-            if _is_sensitive_structured_key(key):
+            if _sensitive_key(normalized_key, compact_key):
                 continue
             if redact_image_data and (
                 normalized_key in {"data_url", "image_url"}
@@ -146,7 +150,7 @@ def _sanitize_structured_value(value, *, redact_image_data: bool):
     if isinstance(value, list):
         return [_sanitize_structured_value(item, redact_image_data=redact_image_data) for item in value]
     if isinstance(value, str):
-        if redact_image_data and value.lstrip().lower().startswith("data:image/"):
+        if redact_image_data and value.lstrip()[:11].lower() == "data:image/":
             return "[redacted image data]"
         if contains_embedded_credential(value):
             return "[redacted credential data]"

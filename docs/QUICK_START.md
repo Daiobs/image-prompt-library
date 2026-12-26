@@ -236,6 +236,20 @@ macOS/Linux 使用 `.venv/bin/python` 和 `$IMAGE_PROMPT_LIBRARY_PATH`。
 恢复是数据替换操作，不是日常验收步骤；先阅读[备份与恢复](BACKUP_AND_RESTORE.md)。
 不要仅复制运行中的 `db.sqlite` 而忽略 WAL；旧程序也未必能读取更新后数据。
 
+### 把 Library 原图集中导出到一个文件夹
+
+确认任务已结束并退出应用。进入源码根目录，把下面的图库路径换成含 `db.sqlite` 的实际目录，输出选在图库外已有目录下的**全新子目录**。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/library-archive.py export-originals --library "D:\MyLibrary" --output "$HOME\Library-originals"
+```
+
+默认包含可见条目的结果图和参考图，加 `--include-archived` 可包含已归档条目。回收站、未收录的 Gallery 任务和缩略图均不导出。相同文件按完整 SHA-256 去重，原图不重新编码，分享前请检查图片内嵌的元数据。
+
+只以命令成功退出为准。若看到 `.export-incomplete`，保留源图库，按提示核对异常记录后换一个新目录重试。导出文件夹不包含图库数据库，完整恢复仍需要上面的备份。详见[支持格式和校验规则](BACKUP_AND_RESTORE.md#export-original-images-into-a-single-folder)。
+
+### 常见问题
+
 | 现象 | 优先核对 |
 | --- | --- |
 | 首页 404、提示 Frontend build not found | 是否在根目录执行 `npm run build`；它应生成 `frontend/dist/index.html` |

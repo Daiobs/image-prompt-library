@@ -60,11 +60,11 @@ def test_progress_view_matches_public_snapshot_without_loading_historical_inputs
     add_round(repo, 'current', 'New task: explain database indexes', parent=parent)
     repo.update('current', state='running', text='Partial 🙂')
     expected = progress.limited_view(repo.snapshot(request_id='current'))
-    original_image = repo.image
-    def current_image(asset_id):
-        assert asset_id != old_image, 'Historical image resolved for a token'
-        return original_image(asset_id)
-    monkeypatch.setattr(repo, 'image', current_image)
+    original_image = repo._asset_image
+    def current_image(asset):
+        assert asset['id'] != old_image, 'Historical image resolved for a token'
+        return original_image(asset)
+    monkeypatch.setattr(repo, '_asset_image', current_image)
     monkeypatch.setattr(repo, 'request', lambda *args: pytest.fail('Loaded frozen full history'))
     monkeypatch.setattr(repo, '_rounds', lambda *args: pytest.fail('Parsed all rounds'))
     monkeypatch.setattr(repo, 'snapshot', lambda *args, **kwargs: pytest.fail('Assembled full snapshot'))
@@ -204,15 +204,15 @@ def test_safe_resume_during_initial_snapshot_never_publishes_stale_terminal(repo
     request_id = running(repo)
     repo.update(request_id, state='interrupted', outcome='known')
     token, structure = repo.progress_token(request_id), repo.progress_structure(request_id)
-    original_request = repo.request
-    def raced_request(value):
-        old = original_request(value)
+    original_request = repo._snapshot_request
+    def raced_request(conn, value):
+        old = original_request(conn, value)
         assert repo.resume(value, 'resume-during-snapshot')
         return old
-    monkeypatch.setattr(repo, 'request', raced_request)
+    monkeypatch.setattr(repo, '_snapshot_request', raced_request)
     snapshot = repo.snapshot(request_id=request_id)
     assert snapshot['request']['state'] == 'interrupted'
-    assert original_request(request_id)['state'] == 'queued'
+    assert repo.request(request_id)['state'] == 'queued'
     async def observe():
         return [parsed(frame) async for frame in routes.progress_events(Observer(), repo, request_id, token, snapshot, structure)]
     assert [kind for kind, _ in asyncio.run(observe())] == ['resync']
@@ -339,13 +339,14 @@ def test_progress_view_preserves_automatic_visual_object_without_parsing_history
     add_round(repo, 'follow-up', 'Make the lighting softer, keep everything else', parent=parent)
     repo.update('follow-up', state='running', text='Partial response')
     expected = progress.limited_view(repo.snapshot(request_id='follow-up'))
-    original_image = repo.image
+    original_image = repo._asset_image
     resolved = []
-    def task_image(asset_id):
+    def task_image(asset):
+        asset_id = asset['id']
         resolved.append(asset_id)
         assert asset_id == image
-        return original_image(asset_id)
-    monkeypatch.setattr(repo, 'image', task_image)
+        return original_image(asset)
+    monkeypatch.setattr(repo, '_asset_image', task_image)
     monkeypatch.setattr(repo, 'data_url', lambda *args: pytest.fail('Encoded image pixels for progress'))
     monkeypatch.setattr(repo, 'request', lambda *args: pytest.fail('Loaded frozen full history'))
     monkeypatch.setattr(repo, '_rounds', lambda *args: pytest.fail('Parsed all historical rounds'))

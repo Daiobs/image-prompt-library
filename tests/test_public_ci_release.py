@@ -1,5 +1,7 @@
+import json
 from pathlib import Path
 import re
+import shlex
 
 from readme_contract import assert_source_maintenance_notice, assert_upstream_release_history, assert_grok_readme_features
 
@@ -15,6 +17,19 @@ def test_source_maintenance_disables_publication_and_deployment_jobs():
             assert "    if: ${{ false }}" in job, filename
     pages = (ROOT / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")
     assert "  push:" not in pages
+
+
+def test_node_suites_discover_every_behavior_test_once():
+    scripts = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["scripts"]
+    suites = {}
+    for command in ("test:frontend", "test:extension"):
+        runner, flag, *patterns = shlex.split(scripts[command])
+        assert [runner, flag] == ["node", "--test"]
+        selected = [path for pattern in patterns for path in ROOT.glob(pattern)]
+        assert selected and len(set(selected)) == len(selected)
+        suites[command] = set(selected)
+    assert not suites["test:frontend"].intersection(suites["test:extension"])
+    assert set.union(*suites.values()) == set((ROOT / "tests").rglob("*.test.mjs"))
 
 
 def test_ci_workflow_runs_full_public_alpha_checks():

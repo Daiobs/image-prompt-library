@@ -85,6 +85,7 @@ Responses 进度会实时推送至浏览器，连接不可用时退回只读轮�
 | 我想做什么 | 使用入口 |
 | --- | --- |
 | 本机使用完整图库、画廊和 Agent | [详细快速开始](docs/QUICK_START.md) |
+| 退出应用后，将 Library 原图集中复制到一个新文件夹 | [导出原图](docs/QUICK_START.md#把-library-原图集中导出到一个文件夹) |
 | 本地开发、调试和测试 | [隔离开发与测试](docs/QUICK_START.md#5-隔离开发不要碰日常图库和-key) / [Development Guide](docs/DEVELOPMENT.md) |
 | 部署到 Cloudflare Pages / Vercel 展示公开示例 | [静态 demo 部署](docs/DEPLOYMENT.md#static-demo) |
 | 服务器上使用完整功能 | [持久化服务器部署](docs/DEPLOYMENT.md#persistent-server)，可选 Tunnel + Access |

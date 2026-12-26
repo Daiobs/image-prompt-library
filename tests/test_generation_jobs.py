@@ -218,7 +218,7 @@ def test_generation_job_can_stage_result_and_accept_into_source_item(tmp_path):
 
 
 def test_history_redacts_inline_bytes_before_credential_scanning(monkeypatch):
-    from backend.routers.generation_jobs import _sanitize_generation_job_parameters
+    from backend.services.generation_presentation import public_job_parameters
     from backend.services import credential_safety
 
     original_scan = credential_safety.contains_embedded_credential
@@ -230,7 +230,7 @@ def test_history_redacts_inline_bytes_before_credential_scanning(monkeypatch):
         return original_scan(value)
 
     monkeypatch.setattr(credential_safety, "contains_embedded_credential", inspect_scan)
-    result = _sanitize_generation_job_parameters({
+    result = public_job_parameters({
         "quality": "max",
         "input_images": [{
             "data_url": "data:image/png;base64," + "A" * 1_000_000,
@@ -3436,9 +3436,9 @@ def test_generation_job_api_filters_by_source_item_with_status_and_pagination(tm
 
 
 def test_history_redacts_malformed_reference_entries():
-    from backend.routers.generation_jobs import _sanitize_generation_job_parameters
+    from backend.services.generation_presentation import public_job_parameters
 
-    result = _sanitize_generation_job_parameters({"input_images": [
+    result = public_job_parameters({"input_images": [
         "Bearer abcdefghijklmnopqrstuvwxyz",
         ["data:image/png;base64,AAAA", {"api_key": "test-only-private-key"}],
     ]})

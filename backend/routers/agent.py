@@ -31,8 +31,11 @@ def save_config(payload: AgentConfigSave, request: Request):
 
 
 @router.get("/conversations")
-def list_conversations(request: Request, limit: int = Query(50, ge=1, le=100), cursor: str | None = Query(None, pattern=r"^\d+$"),
+def list_conversations(request: Request, limit: int = Query(50, ge=1, le=100),
+                       cursor: str | None = Query(None, pattern=r"^\d+$", max_length=19),
                        q: str | None = Query(None, max_length=200)):
+    if cursor and int(cursor) > 2**63 - 1:
+        raise HTTPException(status_code=422, detail="Conversation cursor is out of range")
     return repo(request).list_conversations(limit, cursor, q)
 
 

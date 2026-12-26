@@ -12,7 +12,7 @@ import { agentJobSource } from '../../utils/agentGalleryBridge';
 import { localResultRecovery, localResultRecoveryLabel } from '../../utils/localResultRecovery';
 import LocalResultRecovery from '../LocalResultRecovery';
 
-interface Props {active?:boolean;jobs:GenerationJobRecord[];selected:Set<string>;onSelection:(ids:Set<string>)=>void;onOpen:(job:GenerationJobRecord)=>void;onReuse:(job:GenerationJobRecord,edit?:boolean)=>void;onRecovered?:(job:GenerationJobRecord)=>void;onSendToAgent?:(job:GenerationJobRecord,intent:'reference'|'conversation')=>void;onMessage:(message:string)=>void;scrollRef?:RefObject<HTMLElement|null>}
+interface Props {active?:boolean;jobs:GenerationJobRecord[];selected:Set<string>;onSelection:(ids:Set<string>)=>void;onOpen:(job:GenerationJobRecord)=>void;onReuse:(job:GenerationJobRecord,edit?:boolean)=>void;onRecovered?:(job?:GenerationJobRecord)=>void;onSendToAgent?:(job:GenerationJobRecord,intent:'reference'|'conversation')=>void;onMessage:(message:string)=>void;scrollRef?:RefObject<HTMLElement|null>}
 function streamPreview(job:GenerationJobRecord):string|undefined {
   if(job.status!=='running')return;
   const preview=job.metadata?.stream_preview;
@@ -39,11 +39,9 @@ export default function TaskGrid({active=true,jobs,selected,onSelection,onOpen,o
   const visibleJobs = useMemo(() => jobs.slice(startIndex, endIndex), [jobs, startIndex, endIndex]);
   const hasRunning=active&&visibleJobs.some(job=>job.status==='running'&&galleryTaskElapsed(job));
   useEffect(()=>{if(!hasRunning)return;setNow(Date.now());const timer=setInterval(()=>{if(document.visibilityState==='visible')setNow(Date.now());},1000);return()=>clearInterval(timer);},[hasRunning]);
-  // Moving only the rectangle leaves the card inputs intact. A new page,
-  // range, timer tick, action handler or selection must still update the cards.
-  const cards = useMemo(() => {
+  const renderCard = useMemo(() => {
     const day = new Intl.DateTimeFormat(undefined, { month: 'numeric', day: 'numeric' });
-    return visibleJobs.map(job => {
+    return (job: GenerationJobRecord, now?: number) => {
       const created = new Date(job.created_at);
       const dateLabel = Number.isFinite(created.getTime()) ? day.format(created) : created.toLocaleDateString();
       const hasImage=Boolean(job.result_path&&['succeeded','accepted'].includes(job.status)),preview=streamPreview(job),dimensions=hasImage?galleryImageDimensions(job):undefined,elapsed=galleryTaskElapsed(job,now),agentSource=agentJobSource(job);
@@ -58,14 +56,20 @@ export default function TaskGrid({active=true,jobs,selected,onSelection,onOpen,o
           <p title={galleryJobPrompt(job)}>{galleryJobPrompt(job)}</p>
           <div className="pg-card-tags"><span className={`pg-status-tag ${job.status}`}>{localResultRecoveryLabel(job,true)||galleryStatus[job.status]||job.status}</span>{agentSource&&(onSendToAgent?<button className="pg-agent-source" title="返回 Agent 会话" aria-label="返回 Agent 会话" onClick={()=>onSendToAgent(job,'conversation')}>来自 Agent</button>:<span>来自 Agent</span>)}{!dimensions&&<span title="实际文件尺寸">尺寸未返回</span>}{typeof job.parameters?.quality==='string'&&job.parameters.quality!=='auto'&&<span title="请求质量">{job.parameters.quality}</span>}</div>
           <small className="pg-card-model" title={job.model||'模型未报告'}>{job.model||'模型未报告'}</small>
-          {localResultRecovery(job)&&<LocalResultRecovery job={job} onRecovered={onRecovered}/>}
+          {localResultRecovery(job)&&<LocalResultRecovery job={job} onRecovered={onRecovered} onRefreshRequired={onRecovered}/>}
           <footer><button title="恢复完整配方" aria-label="恢复完整配方" disabled={Boolean(localResultRecovery(job))} onClick={()=>{if(!localResultRecovery(job))onReuse(job);}}><RotateCcw size={15}/></button><button title="使用结果继续编辑" aria-label="使用结果继续编辑" disabled={!hasImage} onClick={()=>onReuse(job,true)}><ImagePlus size={15}/></button>{hasImage&&onSendToAgent&&<button title="带到 Agent 继续" aria-label="带到 Agent 继续" onClick={()=>onSendToAgent(job,'reference')}><MessageSquare size={15}/></button>}<button className={`pg-copy-prompt ${copied?.id===job.id?'is-copied':''}`} title={copied?.id===job.id?'已复制提示词':'复制提示词'} aria-label={copied?.id===job.id?'已复制提示词':'复制提示词'} onClick={()=>void copyPrompt(job)}>{copied?.id===job.id?<Check size={15}/>:<Copy size={15}/>}<span className="pg-copy-feedback" role="status">{copied?.id===job.id?'已复制':''}</span></button>{hasImage&&<a href={mediaUrl(job.result_path!)} download title="下载原图" aria-label="下载原图"><Download size={15}/></a>}<time dateTime={job.created_at} title={created.toLocaleString()}>{dateLabel}</time></footer>
         </div>
       </article>;
-    });
+    };
   }, [
-    visibleJobs, now, selected, copied, onSelection, onOpen, onReuse, onRecovered, onSendToAgent, copyPrompt,
+    selected, copied, onSelection, onOpen, onReuse, onRecovered, onSendToAgent, copyPrompt,
   ]);
+  // Only running cards have a live clock. Keep the other elements intact
+  // across ticks, and keep all cards intact when only the rectangle moves.
+  const staticCards = useMemo(() => visibleJobs.map(job => job.status === 'running' ? undefined : renderCard(job)),
+    [visibleJobs, renderCard]);
+  const cards = useMemo(() => staticCards.map((card, index) => card ?? renderCard(visibleJobs[index], now)),
+    [staticCards, visibleJobs, renderCard, now]);
   return <div className="pg-task-grid" ref={gridRef} style={{paddingTop,paddingBottom}} onPointerDown={event=>{
     if(event.button!==0||(event.target as Element).closest('button,a,input'))return;
     const rect=event.currentTarget.getBoundingClientRect();start.current={x:event.clientX-rect.left,y:event.clientY-rect.top,initial:new Set(event.ctrlKey||event.metaKey?selected:[])};event.currentTarget.setPointerCapture(event.pointerId);

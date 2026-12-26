@@ -130,6 +130,24 @@ browser capture extension. Input persistence is opt-in and local to this browser
 An unresolved Agent submission always retains its frozen request receipt so
 closing the page cannot accidentally turn it into a new paid request.
 
+### Gallery history refresh
+
+The open Gallery requests `GET /api/generation-jobs` with `gallery=true`
+and `prepare_references=false`. The first page includes a short-lived
+`gallery_revision`. On the next read of the same library, filters and offset,
+the browser may send that value to avoid downloading unchanged completed
+records. Pending jobs, failures and jobs with retry parents are read again.
+The ordinary endpoint and queue drawer continue to return complete records
+and queue summaries.
+
+When `gallery_order` is present and nonempty, use its order to merge returned
+jobs by ID with the exact in-memory page. An empty or missing order means the
+response is a full page. The browser checks totals, unique IDs and page
+boundaries using `gallery_next_id`. On a mismatch it makes one fresh read
+without the revision. If that also fails it keeps the last known view and
+reports the failure. Retrying this GET never queues work. A browser snapshot
+or a page from another library cannot stand in for that in-memory page.
+
 ## Agent requests and authorization
 
 Choose a full text model ID and a compatible API profile in Agent settings.

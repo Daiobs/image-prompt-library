@@ -21,6 +21,7 @@ import gc
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -108,7 +109,7 @@ def observed(repo, modules):
         meter.add('sql_connections')
         def trace(statement):
             meter.add('sql_statements')
-            meter.add('sql_selects', int(statement.lstrip().upper().startswith('SELECT')))
+            meter.add('sql_selects', int(statement.lstrip().upper().startswith(('SELECT', 'WITH'))))
         conn.set_trace_callback(trace)
         return conn
 
@@ -227,6 +228,7 @@ def observe_stream(repo, request_id, modules, chunks, meter):
                 terminal = state == 'completed'
                 if index == 0:
                     initial_counts = dict(meter.counts)
+                    initial_counts['instrumented_elapsed_ms'] = round(elapsed * 1000, 4)
                 if index < chunks:
                     index += 1
                     repo.update(request_id, text=('Synthetic streamed text 好🙂. ' * index),
@@ -236,7 +238,7 @@ def observe_stream(repo, request_id, modules, chunks, meter):
         assert index == chunks and terminal
         assert counters['snapshot_events'] + counters['patch_events'] == chunks + 1
     with patch.object(modules.routes, 'PROGRESS_INTERVAL', 0), patch.object(modules.routes, 'PROGRESS_HEARTBEAT', 3600):
-        modules.runner.run(run())
+        modules.loop.run_until_complete(run())
     return {'instrumented_elapsed_ms': round(elapsed * 1000, 4), **meter.counts, **counters}, initial_counts
 
 
@@ -284,21 +286,30 @@ def sample_checkpoint(repo, request_id, modules, repeats, chunks, root):
 
 
 def fingerprint(root):
-    paths = ['backend/routers/agent.py', 'backend/services/agent_repository.py',
-             'backend/services/agent_progress.py', 'requirements.txt']
-    files = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in paths if (root / name).is_file()}
-    return {'head': subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip(),
+    paths = sorted((root / 'backend').rglob('*.py'))
+    paths.extend(sorted((root / 'backend' / 'migrations').glob('*.sql')))
+    paths.extend(root / name for name in ('scripts/diagnose_agent_context.py', 'pyproject.toml', 'uv.lock'))
+    files = {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+             for path in paths if path.is_file()}
+    head = (subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'],
+                                    env=os.environ.copy(), text=True).strip()
+            if (root / '.git').exists() else None)
+    return {'head': head,
             'files': files, 'benchmark_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
 
 
 def run(source_root, checkpoints, repeats, chunks):
+    identity = fingerprint(source_root)
     modules = load_source(source_root)
     rows = []
-    with asyncio.Runner() as runner, ExitStack() as stack:
+    with ExitStack() as stack:
         # Windows constructs a private socketpair for the event loop. Create it
         # before blocking all connects; provider sockets remain blocked below.
-        runner.get_loop()
-        modules.runner = runner
+        loop = asyncio.new_event_loop()
+        stack.callback(loop.close)
+        stack.callback(lambda: loop.run_until_complete(loop.shutdown_default_executor()))
+        stack.callback(lambda: loop.run_until_complete(loop.shutdown_asyncgens()))
+        modules.loop = loop
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='ipl-agent-progress-benchmark-')))
         stack.callback(gc.collect)
         with modules.diagnostic.isolated_repository(root / 'fixture') as repo:
@@ -312,8 +323,10 @@ def run(source_root, checkpoints, repeats, chunks):
                 assert created
                 request_id = f'request-{number}'
                 parent = snapshot['conversation']['activeRoundId']
+                request = repo.request(request_id)
+                refs = modules.execution.refs_for_request(repo, request)
                 job = modules.execution.create_image_job(repo, request_id, 1, 'synthetic-output', 'single',
-                                                        'Synthetic local result', {}, native=True)
+                                                        'Synthetic local result', refs, native=True)
                 repo.jobs.stage_result(job.id, image_bytes, 'synthetic.png')
                 repo.update(request_id, state='running', text='', outcome='known')
                 if number in checkpoints:
@@ -322,7 +335,9 @@ def run(source_root, checkpoints, repeats, chunks):
                 repo.update(request_id, state='completed', text=modules.diagnostic.ANSWER, outcome='known')
         gc.collect()
     progress_module = sys.modules.get('backend.services.agent_progress')
-    return {'schema': 1, 'source': fingerprint(source_root), 'environment': {'python': platform.python_version(),
+    if fingerprint(source_root) != identity:
+        raise RuntimeError('Source or benchmark changed while measuring progress')
+    return {'schema': 1, 'source': identity, 'environment': {'python': platform.python_version(),
             'os': platform.system(), 'sqlite': sqlite3.sqlite_version}, 'network': 'blocked; zero provider calls',
             'scenario': 'one synthetic input and one local output job per round; current answer streamed in durable chunks',
             'chunks_per_observation': chunks, 'repeats_per_temperature': repeats,
