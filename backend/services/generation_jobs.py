@@ -264,6 +264,14 @@ def require_oauth_prompt(job: GenerationJobCreate) -> None:
             raise GenerationJobConflict("Generation prompt is required")
 
 
+def _unclaimed_queue_row(metadata, started_at, result_path) -> bool:
+    """Do not dispatch or overwrite contradictory evidence on legacy queued rows."""
+    return (isinstance(metadata, dict) and not result_path
+            and not image_dispatch_possible(metadata, started_at)
+            and not metadata.get("restored_outcome_unknown")
+            and not metadata.get(lineage.CHILD))
+
+
 def oauth_input_specs(job) -> list:
     """Upgrade Library IDs only for an edit, never a text job's provenance."""
     inputs = (job.parameters or {}).get("input_images")
@@ -1583,10 +1591,13 @@ class GenerationJobRepository:
         timestamp = now()
         with connect(self.library_path) as conn:
             conn.execute('BEGIN IMMEDIATE')
-            row = conn.execute('SELECT metadata,status,provider,started_at,error FROM generation_jobs WHERE id=?', (job_id,)).fetchone()
+            row = conn.execute('SELECT metadata,status,provider,started_at,result_path,error FROM generation_jobs WHERE id=?', (job_id,)).fetchone()
             if row is None:
                 raise KeyError(job_id)
-            metadata = _from_json(row['metadata'], {})
+            metadata = _from_json(row['metadata'], None)
+            if not isinstance(metadata, dict) or (row["status"] == "queued" and not _unclaimed_queue_row(
+                    metadata, row["started_at"], row["result_path"])):
+                raise GenerationJobConflict("Unexpected start or result on queued job. Check the original receipt before dispatch.")
             if lineage.retry_dispatch_blocked(conn, self, job_id, row['provider'], metadata):
                 raise GenerationJobConflict('重试来源或原图片结果需要核对，不会重复提交。')
             if metadata.get("retried_by_generation_job_id"):
@@ -1660,9 +1671,10 @@ class GenerationJobRepository:
             row = conn.execute('SELECT status,started_at,result_path,metadata FROM generation_jobs WHERE id=?', (job_id,)).fetchone()
             if row is None:
                 raise KeyError(job_id)
-            if row['status'] != 'queued' or row['started_at'] is not None or row['result_path']:
+            metadata = _from_json(row['metadata'], None)
+            if row['status'] != 'queued' or not _unclaimed_queue_row(metadata, row['started_at'], row['result_path']):
                 raise GenerationJobConflict('Only a never-dispatched queued job can fail preflight')
-            metadata = sanitize_generation_parameters(_from_json(row['metadata'], {}), redact_image_data=True)
+            metadata = sanitize_generation_parameters(metadata, redact_image_data=True)
             metadata['_generation_preflight_failed'] = True
             metadata['error_kind'] = _classify_error(str(error or ''))
             conn.execute("""UPDATE generation_jobs SET status='failed',error=?,metadata=?,
@@ -3466,16 +3478,20 @@ class GenerationJobRepository:
             return []
         result = []
         with connect(self.library_path) as conn:
+            # A contradictory historical row cannot be claimed or declared
+            # never sent. Leave its evidence intact without consuming a slot.
             cursor = conn.execute(
                 """
                 SELECT * FROM generation_jobs
                 WHERE provider=? AND status='queued'
+                  AND started_at IS NULL AND (result_path IS NULL OR result_path='')
+                  AND CASE WHEN json_valid(metadata) THEN json_type(metadata)='object'
                   AND (json_extract(metadata, '$.agent.requestId') IS NULL OR EXISTS (
                     SELECT 1 FROM agent_requests
                     WHERE agent_requests.id=json_extract(generation_jobs.metadata, '$.agent.requestId')
                       AND agent_requests.state IN ('queued','running','waiting_for_jobs')
                       AND agent_requests.stop_requested=0
-                  ))
+                  )) ELSE 0 END
                 ORDER BY created_at ASC
                 """,
                 (provider,),
@@ -3487,7 +3503,8 @@ class GenerationJobRepository:
                         break
                     for row in rows:
                         job = self._record_from_row(row)
-                        if (not job.metadata.get('local_result_recovery')
+                        if (_unclaimed_queue_row(job.metadata, job.started_at, job.result_path)
+                                and not job.metadata.get('local_result_recovery')
                                 and not lineage.retry_dispatch_blocked(conn, self, job.id, provider, job.metadata)):
                             result.append(job)
                             if len(result) == wanted:

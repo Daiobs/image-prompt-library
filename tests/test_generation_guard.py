@@ -13,6 +13,7 @@ from backend.main import create_app
 from backend.schemas import GenerationJobCreate
 from backend.services import generation_queue as queue
 from backend.services import generation_result_recovery as recovery
+from backend.services.generation_jobs import GenerationJobConflict
 from backend.services.openai_codex_native import OpenAICodexNativeProvider
 from backend.services.xai_grok_oauth import XaiGrokOAuthProvider
 from test_generation_dispatch_boundaries import BASE, HEADERS, gallery
@@ -189,3 +190,54 @@ def test_legacy_empty_oauth_batch_cannot_starve_next_job_after_restart(gallery, 
     client = TestClient(create_app(repo.library_path))
     assert client.post(f"{BASE}/{rejected.jobs[0].id}/retry").status_code == 409
     assert not pending
+
+
+@pytest.mark.parametrize("provider", [queue.CODEX_PROVIDER_ID, queue.GROK_PROVIDER_ID, "openai_compatible"])
+def test_inconsistent_legacy_queue_keeps_evidence_and_leaves_slots_for_new_jobs(gallery, provider):
+    repo, pending, sent = gallery
+    payload = GenerationJobCreate(provider=provider, prompt_text="Synthetic image")
+    old = repo.create_job_set(payload, 10)
+    with connect(repo.library_path) as db:
+        for index, job in enumerate(old.jobs):
+            db.execute("""UPDATE generation_jobs SET
+                          started_at=CASE WHEN ?=0 THEN created_at END,
+                          result_path=CASE WHEN ?=1 THEN 'generation-results/retained.png' END,
+                          edited_prompt_text=CASE WHEN ?=0 THEN '  ' END
+                          WHERE id=?""", (index % 2, index % 2, index % 3, job.id))
+    healthy = repo.create_job(payload)
+    queue.recover_interrupted_generation_jobs(repo.library_path, provider=provider)
+    queue.enqueue_generation_jobs(repo.library_path, provider=provider)
+    assert [args[1] for _, args in pending] == [healthy.id]
+    for job in old.jobs:
+        with pytest.raises(GenerationJobConflict):
+            repo.mark_running(job.id, queued_only=True)
+        kept = repo.get_job(job.id)
+        assert kept.status == "queued" and (kept.started_at or kept.result_path)
+        assert not kept.metadata.get("_generation_preflight_failed")
+    assert not sent
+
+
+@pytest.mark.parametrize("evidence", [
+    "{damaged", "[]", '{"restored_outcome_unknown":true}', '{"retried_by_generation_job_id":"next"}',
+    '{"execution":{"timings":{"providerMs":0}}}', '{"recipeDispatch":{"step":1}}',
+])
+def test_scan_claim_and_preflight_leave_conflicting_queue_metadata_intact(gallery, evidence):
+    repo, _, sent = gallery
+    payload = GenerationJobCreate(provider=queue.CODEX_PROVIDER_ID, prompt_text="Synthetic image")
+    first, valid = repo.create_job(payload), repo.create_job(payload)
+    with connect(repo.library_path) as db:
+        if evidence == "{damaged":
+            # Only a legacy/damaged database can hold this fixture. The two
+            # expression indexes in 019/020 reject malformed JSON at INSERT.
+            db.execute("DROP INDEX idx_generation_agent_retry_conversation")
+            db.execute("DROP INDEX idx_generation_gallery_root")
+        db.execute("UPDATE generation_jobs SET metadata=? WHERE id=?", (evidence, first.id))
+    assert [job.id for job in repo.next_queued_provider_jobs(first.provider, limit=1)] == [valid.id]
+    with pytest.raises(GenerationJobConflict):
+        repo.mark_running(first.id, queued_only=True)
+    with pytest.raises(GenerationJobConflict):
+        repo.mark_preflight_failed(first.id, "Synthetic preflight failure")
+    with connect(repo.library_path) as db:
+        unchanged = db.execute("SELECT status,metadata FROM generation_jobs WHERE id=?", (first.id,)).fetchone()
+    assert tuple(unchanged) == ("queued", evidence)
+    assert not sent
