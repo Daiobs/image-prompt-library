@@ -201,6 +201,8 @@ def test_progress_benchmark_uses_real_bound_images_and_an_offline_stream(monkeyp
     assert report["network"] == "blocked; zero provider calls"
     assert "uv.lock" in report["source"]["files"]
     assert "backend/services/generation_presentation.py" in report["source"]["files"]
+    marker = "backend/migrations/021_agent_request_marker.sql"
+    assert report["source"]["files"][marker] == hashlib.sha256((root / marker).read_bytes()).hexdigest()
     for temperature in ("cold", "warm"):
         values = report["rows"][0][temperature]
         assert values["total"]["snapshot_events"]["median"] == 1

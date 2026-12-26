@@ -287,6 +287,7 @@ def sample_checkpoint(repo, request_id, modules, repeats, chunks, root):
 
 def fingerprint(root):
     paths = sorted((root / 'backend').rglob('*.py'))
+    paths.extend(sorted((root / 'backend' / 'migrations').glob('*.sql')))
     paths.extend(root / name for name in ('scripts/diagnose_agent_context.py', 'pyproject.toml', 'uv.lock'))
     files = {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
              for path in paths if path.is_file()}
