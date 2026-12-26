@@ -331,6 +331,27 @@ test('active search uses the Explore feed while unclustered items do not claim t
   assert.doesNotMatch(unclusteredHtml, /Your library is empty/);
 });
 
+test('Library total requests return no cards in both the live client and the demo', async () => {
+  const { clientCode } = await import('./frontend-generation-submission-fixture.mjs');
+  const count = { items: [], total: 2, offset: 0, limit: 0 };
+  for (const demo of [false, true]) {
+    const exported = {};
+    const fetch = async url => {
+      assert.equal(url, demo ? '/demo-data/items.json' : '/api/items?limit=0');
+      return Response.json(demo ? [item(1), item(2)] : count);
+    };
+    new Function('exports', 'require', 'fetch', 'testEnv', clientCode)(
+      exported, () => ({}), fetch, { VITE_DEMO_MODE: String(demo), BASE_URL: '/' });
+    assert.deepEqual(await exported.api.items({ limit: 0 }), count);
+    if (demo) {
+      assert.equal((await exported.api.items({})).items.length, 2);
+      assert.equal((await exported.api.items({ limit: '' })).limit, 100);
+      assert.deepEqual(await exported.api.items({ q: 'Prompt 2', limit: 0, offset: 1 }),
+        { items: [], total: 1, limit: 0, offset: 1 });
+    }
+  }
+});
+
 test('Library keeps one contextual scope, sort, and first-run count', () => {
   const activeItem = item(0);
   const html = renderCards({ items: [activeItem], total: 1 });
@@ -1087,6 +1108,7 @@ test('Explore wiring preserves Library management, semantic appearance, and rest
   assert.match(galleryWorkspace, /const closeDetail\s*=\s*useCallback\(\(\)\s*=>\s*\{if\(!ownsScope\(\)\)return;detailSequence\.current\+\+;setDetail\(undefined\);setLightbox\(undefined\)/);
   assert.match(app, /const clustersRequestRef = useRef\(0\)/);
   assert.match(app, /const libraryTotalRequestRef = useRef\(0\)/);
+  assert.match(app, /const refreshLibraryTotal = useCallback\([\s\S]*?await api\.items\(\{ limit: 0 \}\)/);
   assert.match(app, /if \(libraryTotalRequestRef\.current === requestId\) setLibraryTotal/);
   assert.match(app, /const \[generationQueueRefreshKey, setGenerationQueueRefreshKey\]/);
   assert.match(app, /const batchActionInFlightRef = useRef\(false\)/);

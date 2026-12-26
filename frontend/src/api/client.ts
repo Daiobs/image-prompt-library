@@ -107,7 +107,7 @@ async function demoItemList(params: Record<string, string | number | boolean | u
   const cluster = String(params.cluster || '').trim();
   const tag = String(params.tag || '').trim();
   const sort = (['updated_desc', 'created_desc', 'created_asc', 'title_asc', 'title_desc', 'source_asc', 'model_asc'].includes(String(params.sort))) ? params.sort as ItemSortMode : DEFAULT_ITEM_SORT;
-  const limit = Math.max(0, Number(params.limit || 100));
+  const limit = params.limit === 0 ? 0 : Math.max(0, Number(params.limit || 100));
   const offset = Math.max(0, Number(params.offset || 0));
   const filtered = allItems.filter(item => {
     if (cluster && item.cluster?.id !== cluster) return false;
@@ -116,7 +116,8 @@ async function demoItemList(params: Record<string, string | number | boolean | u
     if (q && !normalizeSearchText(item).includes(q)) return false;
     return true;
   });
-  return { items: filtered.sort(demoItemSort(sort)).slice(offset, offset + limit), total: filtered.length, limit, offset };
+  const items = limit === 0 ? [] : filtered.sort(demoItemSort(sort)).slice(offset, offset + limit);
+  return { items, total: filtered.length, limit, offset };
 }
 
 async function demoReferenceImages({source, q, limit, offset}: ReferenceQuery): Promise<ReferencePage> {

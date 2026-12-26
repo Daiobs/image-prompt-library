@@ -612,6 +612,7 @@ class ItemRepository:
 
     def get_item(self, item_id: str, *, include_trashed: bool = False) -> ItemDetail:
         with connect(self.library_path) as conn:
+            conn.execute("BEGIN")  # Keep the item, images, prompts and tags on one read snapshot.
             return self.get_item_in_transaction(conn, item_id, include_trashed=include_trashed)
 
     def get_item_in_transaction(self, conn, item_id: str, *, include_trashed: bool = False) -> ItemDetail:
@@ -724,6 +725,11 @@ class ItemRepository:
         }.get(sort, "i.updated_at DESC")
         matches = f"FROM items i LEFT JOIN clusters c ON c.id=i.cluster_id {where_sql}"
         with connect(self.library_path) as conn:
+            if limit == 0:
+                # Only free-text and structured search can reference the joined cluster name.
+                source = matches if q else f"FROM items i {where_sql}"
+                total = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
+                return ItemList(items=[], total=total, limit=limit, offset=offset)
             conn.execute("BEGIN")  # The page and its related rows must share one snapshot.
             # Each item has at most one cluster. Count matches once, sort only keys,
             # then load summary fields for the requested page.
@@ -741,7 +747,7 @@ class ItemRepository:
                 ORDER BY {order}, i.id ASC
             """, (*params, limit, offset)).fetchall()
             total = rows[0]["total"] if rows else 0
-            if not rows and (offset > 0 or limit == 0):
+            if not rows and offset > 0:
                 # An empty page past the end carries no window count.
                 total = conn.execute(f"SELECT COUNT(*) {matches}", params).fetchone()[0]
             return ItemList(items=self._list_summaries(conn, rows), total=total, limit=limit, offset=offset)
