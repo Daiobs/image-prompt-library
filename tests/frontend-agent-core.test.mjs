@@ -239,7 +239,7 @@ function harness(t, options = {}) {
     react: hooks, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' }, 'lucide-react': new Proxy({}, { get: (_, key) => key }),
     'react-dom': { createPortal: node => node },
     '../../hooks/useModalFocus': { useModalFocus: close => ({ containerRef: { current: { querySelector: selector => { assert.equal(selector, '[data-agent-panel-close]'); return { focus: options => panelFocusCalls.push(options) }; } } }, handleModalKeyDown: event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); } } }) },
-    '../../api/client': { api: { generationJob(id) { jobReads.push(id); return jobReplies.length ? jobReplies.shift().promise : Promise.resolve(options.jobs?.[id] || snapshot.jobs.find(job => job.id === id)); } }, mediaUrl: p => p }, '../../api/agentClient': client,
+    '../../api/client': { api: { acceptGenerationJobAsNewItem: options.acceptGenerationJobAsNewItem, generationJob(id) { jobReads.push(id); return jobReplies.length ? jobReplies.shift().promise : Promise.resolve(options.jobs?.[id] || snapshot.jobs.find(job => job.id === id)); } }, mediaUrl: p => p }, '../../api/agentClient': client,
     './AgentResponseDetails': { AgentResponseDetails: 'response-details' }, './useAgentConversations': list, './useAgentScroll': scroll, './useAgentRunState': runState, './AgentMarkdown': { AgentMarkdown: 'markdown' }, './AgentWorkspace.css': {},
     '../../utils/playground/agentConversationState': conversationState,
     '../../utils/playground/agentAssistantBlocks': assistantBlocks,
@@ -1872,6 +1872,63 @@ function imageSnapshot(job) {
   value.conversation.rounds[0].outputTaskIds = [job.id];
   return { ...value, jobs: [job], images: [] };
 }
+
+test('Agent keeps result cards across text edits and streamed replies but applies new settings and actions', async t => {
+  const job = completedJob('result'), data = imageSnapshot(job);
+  data.request.state = 'running';
+  const settings = { provider: 'openai_compatible', profileId: 'image', model: 'first', params, count: 1 };
+  const actions = [];
+  let card;
+  const h = harness(t, {
+    snapshot: data, props: { galleryImageSettings: settings, onJobsChanged() {}, onOpenJob() {}, onLibraryChanged() {} },
+    onRender: tree => { card = nodes(tree).find(node => node.type?.name === 'ResultCard'); },
+    acceptGenerationJobAsNewItem: async id => actions.push(['save', id]),
+  });
+  await h.flush();
+  const first = card;
+  assert.equal(first.props.referenceDisabled, true);
+  h.find('textarea')[0].onChange({ target: { value: 'Keep new draft', selectionStart: 14 } }); await h.flush();
+  assert.equal(card, first);
+  const update = { ...h.snapshot, revision: 2, conversation: { ...data.conversation,
+    messages: [{ ...data.conversation.messages[0], content: 'Next words' }] } };
+  h.watchers.at(-1).next(update); await h.flush();
+  assert.equal(card, first);
+  assert.equal(h.find('markdown')[0].text, 'Next words');
+  h.watchers.at(-1).next({ ...update, revision: 3, request: { ...data.request, state: 'completed' } }); await h.flush();
+  assert.equal(card.props.referenceDisabled, false);
+  h.setConfig({ revision: 8, profiles: [imageProfile('gallery')], imageReady: true });
+  h.dispatch('ipl:agent-config-changed'); await h.flush();
+  const nextSettings = { ...settings, profileId: 'gallery', model: 'second', params: { ...params, quality: 'medium' }, sizeMode: 'auto4k' };
+  h.updateProps({ galleryImageSettings: nextSettings }); await h.flush();
+  const retry = card.props.retry.props;
+  assert.equal(retry.config.revision, 8);
+  assert.deepEqual(retry.selection, { profileId: 'gallery', model: 'second' });
+  assert.deepEqual(retry.params, nextSettings.params);
+  assert.equal(retry.sizeMode, 'auto4k');
+  assert.equal(retry.disabled, false);
+  h.updateProps({ onOpenJob: id => actions.push(['open', id]), onLibraryChanged: () => actions.push('library'), onJobsChanged: () => actions.push('jobs') });
+  card.props.onOpen();
+  h.resultCard().find(node => node.props['aria-label'] === '保存到 Library').props.onClick(); await h.flush();
+  assert.deepEqual(actions, [['open', job.id], ['save', job.id], 'library', 'jobs']);
+  card.props.onReference(); await h.flush();
+  assert.equal(savedDraft(h).text, 'Keep new draft');
+  assert.deepEqual(savedDraft(h).refs.map(choice => choice.reference.jobId || choice.reference.uploadId), ['u1', job.id]);
+  assert.equal(h.submissions.length, 0);
+});
+
+test('switching branches replaces the result and its reference target even when jobs are shared', async t => {
+  const data = imageSnapshot(completedJob('original'));
+  data.jobs.push(completedJob('alternative'));
+  data.conversation.rounds.push({ ...data.conversation.rounds[0], id: 'other', index: 2,
+    requestId: 'other-request', assistantMessageId: 'other-message', outputTaskIds: ['alternative'] });
+  const h = harness(t, { snapshot: data }); await h.flush();
+  assert.equal(h.resultCard().find(node => node.type === 'img').props.src, data.jobs[0].result_path);
+  h.find('button', p => p['aria-label'] === '下一分支')[0].onClick(); await h.flush();
+  assert.equal(h.resultCard().find(node => node.type === 'img').props.src, data.jobs[1].result_path);
+  h.resultCard().find(node => node.props['aria-label'] === '加入本轮参考图').props.onClick(); await h.flush();
+  assert.equal(savedDraft(h).refs.at(-1).reference.jobId, 'alternative');
+  assert.equal(h.submissions.length, 0);
+});
 
 test('actual Agent result-card reference button appends once without replacing draft text, parameters or existing references', async t => {
   const job = { ...completedJob('result'), result_width: 1200, result_height: 1800 };

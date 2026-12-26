@@ -235,15 +235,19 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
   const unconfirmedSubmission = pending.find(entry => entry.conversationId === activeId && !submittingRequestIds.has(entry.payload.requestId));
   const unconfirmedPromptExecution = promptExecutions.find(entry => entry.conversationId === activeId && !postingPromptExecutionIds.has(entry.payload.requestId));
   const workspaceSnapshot = useRef(current); workspaceSnapshot.current = current;
-  const storedDraft = drafts[draftKey] || emptyDraft();
+  const storedDraft = useMemo(() => drafts[draftKey] || emptyDraft(), [drafts, draftKey]);
+  const sharedSelection = useMemo(() => galleryImageSettings && ({
+    profileId: galleryImageSettings.profileId, model: galleryImageSettings.model,
+  }), [galleryImageSettings]);
   const sharedImages = config?.config.apiConfigMode === 'hybrid';
   const sharedUnavailable = sharedImages && galleryImageSettings ? galleryImageSettings.unavailable || (galleryImageSettings.provider !== 'openai_compatible' ? '画廊当前供应商不支持 Agent 的 Images API 调用，请选择 API 供应商。' : '') : undefined;
   // Shared pending choices never replace a submitted request or composer text/images.
-  const draft = sharedImages && galleryImageSettings && (!uncertain || uncertain.preserveDraft) ? { ...storedDraft, params: galleryImageSettings.params, sizeMode: galleryImageSettings.sizeMode, imageConfig: { profileId: galleryImageSettings.profileId, model: galleryImageSettings.model } } : storedDraft;
+  const draft = sharedImages && galleryImageSettings && (!uncertain || uncertain.preserveDraft) ? { ...storedDraft, params: galleryImageSettings.params, sizeMode: galleryImageSettings.sizeMode, imageConfig: sharedSelection } : storedDraft;
   const imageCount = sharedImages ? sharedImageCount(galleryImageSettings?.count) : nativeImageCount;
   const scrollToLatest = useAgentScroll({ containerRef: scroll, contentRef: scrollContent, active, conversationId: activeId, ready: Boolean(current) && !conversationLoading && !conversationLoadError, revision: current?.revision, focusRoundId, onFocusResolved: () => setFocusRoundId(undefined) });
   const conversationUnavailable = Boolean(activeId && !current);
-  const rounds = useMemo(() => current ? getActiveAgentRounds(current.conversation) : [], [current]);
+  const rounds = useMemo(() => current ? getActiveAgentRounds(current.conversation) : [],
+    [current?.conversation.activeRoundId, current?.conversation.rounds]);
   const actionIcons = useMemo(() => ({
     copy: <Copy size={15} />, pencil: <Pencil size={15} />, retry: <RotateCcw size={15} />, info: <Info size={15} />,
   }), []);
@@ -563,19 +567,21 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
     }
   }
 
-  function addResultReference(job: GenerationJobRecord) {
-    if (draftLocked || uploading || handoffBusy || !job.result_path || !['succeeded','accepted'].includes(job.status)) return;
-    if (draft.refs.some(choice => choice.reference.kind === 'job' && choice.reference.jobId === job.id)) {setNotice('这张图片已在本轮参考图中。');return;}
-    if (draft.refs.length >= inputLimit) {setError(`最多使用 ${inputLimit} 张参考图，请先移除一张。`);return;}
-    updateDraft({refs:[...draft.refs,{reference:{kind:'job',jobId:job.id},url:mediaUrl(job.result_path),label:'生成结果'}]});
-    setNotice('已加入本轮参考图；填写修改要求后发送。'); textarea.current?.focus();
-  }
-
-  function updateDraft(change: Partial<Draft>) {
+  const updateDraft = useCallback((change: Partial<Draft>) => {
     if (busy || uncertain) return;
     draftRevisions.current[draftKey] = (draftRevisions.current[draftKey] || 0) + 1;
     setDrafts(old => ({ ...old, [draftKey]: { ...(old[draftKey] || emptyDraft()), ...change } }));
-  }
+  }, [busy, uncertain, draftKey]);
+
+  const refs = draft.refs;
+  const addResultReference = useCallback((job: GenerationJobRecord) => {
+    if (draftLocked || uploading || handoffBusy || !job.result_path || !['succeeded','accepted'].includes(job.status)) return;
+    if (refs.some(choice => choice.reference.kind === 'job' && choice.reference.jobId === job.id)) {setNotice('这张图片已在本轮参考图中。');return;}
+    if (refs.length >= inputLimit) {setError(`最多使用 ${inputLimit} 张参考图，请先移除一张。`);return;}
+    updateDraft({refs:[...refs,{reference:{kind:'job',jobId:job.id},url:mediaUrl(job.result_path),label:'生成结果'}]});
+    setNotice('已加入本轮参考图；填写修改要求后发送。'); textarea.current?.focus();
+  }, [draftLocked, uploading, handoffBusy, refs, inputLimit, updateDraft, setNotice, setError]);
+
   function acknowledgeDraft(key: string, revision: number) {
     const clearInput = readAgentInputPreferences().clearInputAfterSubmit;
     setDrafts(old => (draftRevisions.current[key] || 0) !== revision || !old[key] ? old : {
@@ -598,11 +604,11 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
     acknowledgeAuthorization(entry.conversationId, boundary.authorization);
     if (!entry.preserveDraft) setDrafts(old => { const saved = old[entry.conversationId]; return !saved || saved.contextScope !== entry.payload.contextScope || JSON.stringify(saved.historyRoundIds || []) !== JSON.stringify(entry.payload.historyRoundIds || []) ? old : { ...old, [entry.conversationId]: { ...saved, contextScope: 'task', historyRoundIds: [] } }; });
   }
-  async function retryAccepted(_receipt: AgentImageRetryReceipt, conversationId: string) {
+  const retryAccepted = useCallback(async (_receipt: AgentImageRetryReceipt, conversationId: string) => {
     onJobsChanged?.();
     try { const value = await agentApi.conversation(conversationId); if (activeIdRef.current === conversationId) applySnapshot(value); }
     catch { if (activeIdRef.current === conversationId) setNotice('重试任务已创建，可以在画廊查看。'); }
-  }
+  }, [onJobsChanged, activeIdRef, applySnapshot, setNotice]);
   useEffect(() => {
     if (!active) return;
     let revision = 0;
@@ -1113,7 +1119,44 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
       {!draft.refs.length && !priorRounds.some(round => round.outputTaskIds.length || round.taskImageIds?.length) && <span>先添加图片，或等待生成结果。</span>}
     </>;
   }
-  const renderResult = (job: GenerationJobRecord) => <ResultCard key={job.id} job={job} onRecovered={() => { onJobsChanged?.(); const id = current?.conversation.id; if (id) void agentApi.conversation(id).then(value => { if (activeIdRef.current === id) applySnapshot(value); }).catch(reason => { if (activeIdRef.current === id) setError(errorText(reason)); }); }} copyEnabled={active} onReference={() => addResultReference(job)} referenceDisabled={draftLocked || uploading || handoffBusy || inFlight} preview={current?.images.find(image => image.id === (job.metadata?.agent as Record<string, unknown> | undefined)?.partialImageId)} onOpen={() => onOpenJob(job.id)} onSaved={() => { onLibraryChanged(); onJobsChanged?.(); if (current) void agentApi.conversation(current.conversation.id).then(applySnapshot).catch(() => {}); }} onError={setError} retry={config && current && ['succeeded', 'accepted', 'failed'].includes(job.status) ? <AgentImageRetryButton key={job.id} job={job} conversationId={current.conversation.id} config={config} selection={draft.imageConfig} params={draft.params} sizeMode={draft.sizeMode} disabled={draftLocked || uploading || handoffBusy || inFlight || !imageReady || incompatibleImageSelection} onReceipt={value => void retryAccepted(value, current.conversation.id)} /> : undefined} />;
+  const conversationId = current?.conversation.id;
+  const resultJobs = current?.jobs, resultImages = current?.images;
+  const { imageConfig, params, sizeMode } = draft;
+  const referenceDisabled = draftLocked || uploading || handoffBusy || inFlight;
+  const retryDisabled = referenceDisabled || !imageReady || incompatibleImageSelection;
+  // Text patches and typing leave result cards intact. Rebuild them on branch,
+  // media, action or recipe changes so every click sees the current inputs.
+  const resultCards = useMemo(() => {
+    const cards = new Map<string, ReactNode>();
+    if (!conversationId || !resultJobs?.length) return cards;
+    const ids = new Set(rounds.flatMap(round => [...round.outputTaskIds, ...(round.retryTaskIds || [])]));
+    const images = new Map(resultImages?.map(image => [image.id, image]));
+    const onRecovered = () => {
+      onJobsChanged?.();
+      void agentApi.conversation(conversationId).then(value => {
+        if (activeIdRef.current === conversationId) applySnapshot(value);
+      }).catch(reason => { if (activeIdRef.current === conversationId) setError(errorText(reason)); });
+    };
+    const onSaved = () => {
+      onLibraryChanged(); onJobsChanged?.();
+      void agentApi.conversation(conversationId).then(applySnapshot).catch(() => {});
+    };
+    for (const job of resultJobs) {
+      if (!ids.has(job.id)) continue;
+      const previewId = (job.metadata?.agent as Record<string, unknown> | undefined)?.partialImageId;
+      cards.set(job.id, <ResultCard key={job.id} job={job} copyEnabled={active} onRecovered={onRecovered}
+        onReference={() => addResultReference(job)} referenceDisabled={referenceDisabled}
+        preview={typeof previewId === 'string' ? images.get(previewId) : undefined}
+        onOpen={() => onOpenJob(job.id)} onSaved={onSaved} onError={setError}
+        retry={config && ['succeeded', 'accepted', 'failed'].includes(job.status)
+          ? <AgentImageRetryButton key={job.id} job={job} conversationId={conversationId} config={config}
+            selection={imageConfig} params={params} sizeMode={sizeMode} disabled={retryDisabled}
+            onReceipt={value => void retryAccepted(value, conversationId)} /> : undefined} />);
+    }
+    return cards;
+  }, [active, conversationId, rounds, resultJobs, resultImages, config, imageConfig, params, sizeMode,
+    referenceDisabled, retryDisabled, addResultReference, retryAccepted, activeIdRef, applySnapshot,
+    onOpenJob, onLibraryChanged, onJobsChanged, setError]);
   return <section className={`agent-workspace ${collapsed ? 'sidebar-collapsed' : ''}`} aria-label="Agent 创作工作区" hidden={!active}>
     <aside className="agent-conversations">
       <div className="agent-sidebar-head"><strong>创作会话</strong><button onClick={() => setCollapsed(true)} title="收起会话列表" aria-label="收起会话列表"><PanelLeftClose size={18} /></button></div>
@@ -1172,7 +1215,7 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
                   const sourceId = `${round.id}:${assistant?.id || 'answer'}:${block.key === 'text:fallback' && assistant?.id ? `text:${assistant.id}` : block.key}`;
                   return <AgentMarkdown key={block.key} text={block.content} sourceId={sourceId} getGenerationSummary={promptGenerationSummary} referenceSummary={taskImages.length ? taskImages.map((image, index) => `${index + 1}. ${referenceRoleText['role' in image && typeof image.role === 'string' ? image.role : 'target']}`).join('；') : '无参考图'} promptSelectionDisabled={draftLocked || inFlight || uploading || handoffBusy} onOptimizePrompt={text => void continuePromptOptimization({ text, source: choiceSource, sourceId })} onGeneratePrompt={text => void beginPromptGeneration({ text, source: choiceSource, sourceId })} />;
                 }
-                if (block.type === 'image-task') return <div key={block.key}>{takeImageProgress(`${block.key}:progress`)}{renderResult(block.task)}</div>;
+                if (block.type === 'image-task') return <div key={block.key}>{takeImageProgress(`${block.key}:progress`)}{resultCards.get(block.task.id)}</div>;
                 if (block.type === 'deleted-image-task') return <div key={block.key}>{takeImageProgress(`${block.key}:progress`)}<p className="agent-missing-image">原图片任务已不可用，保留引用位置。</p></div>;
                 if (isAgentImageTool(block.name)) return takeImageProgress(block.key);
                 if (isAgentInternalTool(block.name)) {
@@ -1191,7 +1234,9 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
               {!localRequestRecovery && requestFailure && <RequestFailureCard key={round.requestId} requestId={round.requestId} failure={requestFailure} copyEnabled={active} onError={setError} onDetails={button => openPanel('details', button, round.id)} retry={<button type="button" aria-label="重试回答" title="重新请求文字回答，保留当前草稿" disabled={inFlight || busy || Boolean(uncertain) || uploading || handoffBusy} onClick={() => void retryText(round)}>{actionIcons.retry}重试回答</button>} />}
               {!imageProgressShown && takeImageProgress(`${round.id}:progress`)}
               {!localRequestRecovery && !requestFailure && showOutcome && <p className="agent-round-outcome" role="status">{summary.imageJobsSucceeded > 0 && requestAttention ? '已保留成功图片；后续请求未正常完成，请查看回答详情。' : outcome}</p>}
-              {Boolean(round.retryTaskIds?.length) && <section className="agent-retry-results" aria-label="本轮图片的重试结果"><h4>重试结果</h4>{retryProgress && <ImageResultProgress round={{ ...round, outputTaskIds: round.retryTaskIds!, responseOutput: [], resultSummary: undefined, failure: null }} jobs={current!.jobs} progress={retryProgress} />}{round.retryTaskIds!.map(id => { const job = current!.jobs.find(row => row.id === id); return job ? renderResult(job) : <p key={id} className="agent-missing-image">重试任务记录不可用。</p>; })}</section>}
+              {Boolean(round.retryTaskIds?.length) && <section className="agent-retry-results" aria-label="本轮图片的重试结果"><h4>重试结果</h4>{retryProgress && <ImageResultProgress round={{ ...round, outputTaskIds: round.retryTaskIds!, responseOutput: [], resultSummary: undefined, failure: null }} jobs={current!.jobs} progress={retryProgress} />}
+                {round.retryTaskIds!.map(id => resultCards.get(id) ?? <p key={id} className="agent-missing-image">重试任务记录不可用。</p>)}
+              </section>}
               <div className="agent-answer-actions">
                 {copyAnswer && <button className="agent-text-button" aria-label="复制回答" title="复制回答" onClick={() => void copyTextToClipboard(copyAnswer).then(ok => setNotice(ok ? '已复制回答' : '复制失败'))}>{actionIcons.copy}</button>}
                 {!localRequestRecovery && !requestFailure && !round.outputTaskIds.length && !round.retryTaskIds?.length
