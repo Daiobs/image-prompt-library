@@ -2127,9 +2127,11 @@ class AgentRepository:
                 WHERE r.id=? AND c.deleted=0''', (request_id,)).fetchone()
             if row is None:
                 raise AgentError('not_found', '请求不存在。', 404)
+            # Include the owner in the join. The covering index provides the
+            # marker without walking SQLite overflow pages for frozen history.
             structure = [tuple(row), [tuple(value) for value in conn.execute('''SELECT a.id,a.parent_round_id,a.deleted,
                 CASE WHEN r.id!=? THEN r.updated_at ELSE NULL END
-                FROM agent_rounds a JOIN agent_requests r ON r.id=a.request_id
+                FROM agent_rounds a JOIN agent_requests r ON r.conversation_id=a.conversation_id AND r.id=a.request_id
                 WHERE a.conversation_id=? ORDER BY a.rowid''', (request_id, row['id']))]]
             structure.append(lineage.progress_jobs(conn, row['id'], exclude_round=row['round_id']))
         return fingerprint(structure)

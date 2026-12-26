@@ -150,6 +150,25 @@ def test_conversation_page_uses_bounded_reads_without_loading_drafts(repo, monke
     assert ("agent_rounds", "data") not in columns
 
 
+def test_history_marker_reads_only_the_conversation_index_and_detects_late_edits(repo, monkeypatch):
+    parent = add_round(repo, "old", "Earlier attachment")
+    add_round(repo, "live", "Continue", parent=parent)
+    with connect(repo.library) as conn:
+        # The timestamp is physically after this large field in the table.
+        conn.execute("UPDATE agent_requests SET history=? WHERE id='old'", (encoded(["x" * 524288]),))
+    _, queries, columns = trace_reads(monkeypatch)
+    before = repo.progress_structure("live")
+    statement, = [sql for sql in queries if "agent_rounds" in sql and "updated_at" in sql]
+    assert ("agent_requests", "history") not in columns
+    with connect(repo.library) as conn:
+        plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + statement)]
+    assert any("COVERING INDEX idx_agent_request_marker" in detail for detail in plan), plan
+    repo.update("live", text="New token")
+    assert repo.progress_structure("live") == before
+    repo.update("old", text="Late receipt")
+    assert repo.progress_structure("live") != before
+
+
 def test_progress_uses_the_same_recovery_marker_as_a_complete_snapshot(repo):
     repo.create_round("conversation", body(repo))
     repo.update("request", state="failed", outcome="known",

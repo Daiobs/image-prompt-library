@@ -56,6 +56,28 @@ The 4 MiB limit is not a Python heap bound: temporary projections, serialized ou
 
 Implementation entry points: `backend/services/agent_progress.py`, `AgentRepository.progress_view/progress_structure/progress_token`, `backend/routers/agent.py`, `frontend/src/api/agentProgress.ts`, and `frontend/src/components/agent/useAgentRunState.ts`.
 
+## Reading long conversations
+
+Full snapshots batch visible jobs and assets in a single database read
+transaction. A reference to an older output can supply its image without
+inserting the older job into the current conversation. Result recovery still
+rechecks evidence on disk and can consult a fresh connection when a worker is
+committing a result.
+
+Migration `021_agent_request_marker.sql` indexes conversation ID, request ID
+and update time. The observer uses this covering index to detect edits to
+other rounds without following long chains of pages containing frozen request
+history. It still checks the branch and history before and after projecting
+an update. The count of historical markers grows with the conversation.
+The first snapshot still includes the full visible conversation.
+
+Before upgrading an existing installation, stop the application and create
+and verify a complete backup with the previous version. Keep that backup and
+the old application together. Building this index reads existing requests
+once and needs additional disk space. The migration leaves request contents,
+media and task identities intact. The older archive reader rejects an unknown
+migration ledger. Use the matching version when restoring a backup.
+
 ## Reproduce the offline benchmark
 
 Use the same locked Python environment and this version of the script for both source trees. Each invocation imports exactly one source checkout in a separate process. Run sequentially when comparing elapsed time:
