@@ -59,6 +59,45 @@ def test_receiving_a_response_never_reloads_request_history(repo, monkeypatch, s
     assert "state" in selected and "stop_requested" in selected and "history" not in selected
 
 
+def test_stream_status_reader_releases_each_snapshot_and_closes_after_interrupt(repo, monkeypatch):
+    start(repo)
+    parts = [delta(str(n), n) for n in range(1, 6)]
+    calls = transport(monkeypatch, events=parts + [terminal()])
+    original = ScriptedStream.__iter__
+    readers = []
+    active = False
+
+    def tracked_connect(library):
+        conn = connect(library)
+        def traced(statement):
+            if active and statement.lstrip().startswith('SELECT state,stop_requested FROM agent_requests'):
+                readers.append(conn)
+        conn.set_trace_callback(traced)
+        return conn
+
+    def stream(data):
+        nonlocal active
+        active = True
+        for index, chunk in enumerate(original(data)):
+            if index:
+                with connect(repo.library) as writer:
+                    # No active read snapshot may survive a wait for the next event.
+                    assert writer.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0
+            if index == 4:
+                repo.stop("request")
+            yield chunk
+
+    monkeypatch.setattr(execution, 'connect', tracked_connect)
+    monkeypatch.setattr(ScriptedStream, '__iter__', stream)
+    with pytest.raises(AgentError) as error:
+        execution.call_responses(repo, "request", 1, {})
+    assert error.value.code == "stopped"
+    assert len(calls) == 1 and repo.request("request")["round"]["assistantContent"] == "1234"
+    assert len(readers) == 5 and all(conn is readers[0] for conn in readers)
+    with pytest.raises(sqlite3.ProgrammingError):
+        readers[0].execute("SELECT 1")
+
+
 def test_stop_between_stream_chunks_prevents_late_output_and_terminal_overwrite(repo, monkeypatch):
     start(repo)
     calls = transport(monkeypatch, events=[delta("First", 1), delta(" late", 2), terminal()])

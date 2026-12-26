@@ -2,7 +2,10 @@
 import asyncio
 import copy
 import json
+import sqlite3
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,6 +27,43 @@ class Observer:
 
 def parsed(frame):
     return frame.splitlines()[0][7:], json.loads(frame.split('data: ', 1)[1])
+
+
+@pytest.mark.parametrize("path", ["requests/request", "conversations/conversation"])
+@pytest.mark.parametrize("private", [False, True])
+def test_snapshot_get_keeps_wire_bytes_and_serializes_off_the_event_loop(repo, path, private, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+    import httpx
+    from backend.routers import agent as routes
+
+    repo.create_round("conversation", body(repo))
+    snapshot = repo.snapshot(request_id="request")
+    snapshot["conversation"]["messages"][0]["content"] = '  _sample "原文"\r\n🌿'
+    if private:
+        snapshot["conversation"]["rounds"][0]["metadata"] = [{"_sa_private": "secret", "nested": [1]}]
+    expected = JSONResponse(jsonable_encoder(snapshot)).body
+    monkeypatch.setattr(routes, "repo", lambda _: SimpleNamespace(snapshot=lambda *a, **kw: snapshot))
+    loop_thread = threading.get_ident()
+    render = JSONResponse.render
+    threads = []
+
+    def observed(response, value):
+        threads.append(threading.get_ident())
+        return render(response, value)
+
+    async def read():
+        app = FastAPI()
+        app.include_router(routes.router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            return await client.get("/agent/" + path)
+
+    monkeypatch.setattr(JSONResponse, "render", observed)
+    result = asyncio.run(read())
+    assert result.status_code == 200 and result.content == expected
+    assert b"secret" not in result.content
+    assert threads and loop_thread not in threads
 
 
 def apply_operations(value, operations):
@@ -87,6 +127,90 @@ def test_structure_stays_stable_for_current_text_but_changes_for_branches_and_ol
     with pytest.raises(AgentError) as failure:
         repo.progress_view(request_id)
     assert failure.value.code == 'progress_branch_changed'
+
+
+def test_markers_share_one_short_snapshot_across_a_concurrent_history_edit(repo, monkeypatch):
+    from backend.services import generation_retry_lineage as lineage
+    request_id = running(repo, 2)
+    before = repo.progress_token(request_id), repo.progress_structure(request_id)
+    original = lineage.progress_jobs
+    reads = []
+
+    def change_after_current(conn, cid, **options):
+        rows = original(conn, cid, **options)
+        reads.append(conn)
+        if len(reads) == 1:
+            repo.update('req-0', text='New historical answer')
+        return rows
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lineage, 'progress_jobs', change_after_current)
+        assert repo.progress_markers(request_id) == before
+    assert len(reads) == 2 and reads[0] is reads[1]
+    with pytest.raises(sqlite3.ProgrammingError):
+        reads[0].execute('SELECT 1')
+    after = repo.progress_markers(request_id)
+    assert after == (repo.progress_token(request_id), repo.progress_structure(request_id))
+    assert after[0] != before[0] and after[1] != before[1]
+
+
+def test_terminal_snapshot_serialization_yields_to_other_requests_and_rechecks_resume(repo, monkeypatch):
+    import backend.routers.agent as routes
+
+    request_id = running(repo)
+    repo.update(request_id, state='interrupted', outcome='known')
+    encode, caller = routes.encoded, threading.get_ident()
+    writers = []
+
+    def encode_then_resume(value):
+        result = encode(value)
+        if 'stream' in value:
+            writers.append(threading.get_ident())
+            assert repo.resume(request_id, 'resumed-while-encoding')
+        return result
+
+    monkeypatch.setattr(routes, 'encoded', encode_then_resume)
+    async def observe():
+        request = Observer()
+        request.app = SimpleNamespace(state=SimpleNamespace(library_path=repo.library))
+        response = await routes.get_request_events(request_id, request)
+        return [parsed(frame)[0] async for frame in response.body_iterator]
+    assert asyncio.run(observe()) == ['resync']
+    assert len(writers) == 1 and writers[0] != caller
+    assert repo.request(request_id)['state'] == 'queued'
+
+
+def test_resume_while_encoding_terminal_patch_does_not_advance_the_browser_cursor(repo, monkeypatch):
+    import backend.routers.agent as routes
+
+    request_id = running(repo)
+    token, structure = repo.progress_markers(request_id)
+    snapshot = repo.snapshot(request_id=request_id)
+    repo.update(request_id, state='interrupted', outcome='known')
+    encode = routes.encoded
+    frames = []
+
+    def resume_during_patch(value):
+        data = encode(value)
+        if 'operations' in value:
+            frames.append(value['sequence'])
+            if len(frames) == 1:
+                assert repo.resume(request_id, 'resume-while-encoding-patch')
+                repo.update(request_id, text='Final after resume', state='completed', outcome='known')
+        return data
+
+    monkeypatch.setattr(routes, 'encoded', resume_during_patch)
+    monkeypatch.setattr(routes, 'PROGRESS_INTERVAL', 0.001)
+    async def observe():
+        return [parsed(event) async for event in routes.progress_events(Observer(), repo, request_id, token, snapshot, structure)]
+    events = asyncio.run(observe())
+    assert [kind for kind, _ in events] == ['snapshot', 'patch']
+    assert frames == [1, 1]
+    first, update = [item for _, item in events]
+    assert update['sequence'] == 1 and update['baseSequence'] == 0
+    final = apply_operations(first['stream']['view'], update['operations'])
+    assert final['request']['state'] == 'completed'
+    assert final['messages'][-1]['content'] == 'Final after resume'
 
 
 def test_same_millisecond_round_writes_have_monotonic_markers_and_old_current_race_resyncs(repo, monkeypatch):

@@ -12,7 +12,7 @@ import re
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from threading import RLock
 from uuid import uuid4
 
@@ -93,11 +93,22 @@ def check_active(repo, request_id):
     return request
 
 
+def _read_active_status(conn, repo, request_id, conversation_id=None):
+    # A lookup by the owner/id pair lets SQLite use the covering receipt
+    # index instead of going through the primary key and large transcript.
+    query = "SELECT state,stop_requested FROM agent_requests"
+    if conversation_id is None:
+        row = conn.execute(query + " WHERE id=?", (request_id,)).fetchone()
+    else:
+        row = conn.execute(query + " WHERE (conversation_id,id) IN (VALUES (?,?))",
+                           (conversation_id, request_id)).fetchone()
+    _require_active(repo, row)
+
+
 def _check_active_status(repo, request_id):
-    """Check every wait and response chunk without loading the frozen transcript."""
+    """Check one wait or dispatch without loading the frozen transcript."""
     with connect(repo.library) as conn:
-        row = conn.execute("SELECT state,stop_requested FROM agent_requests WHERE id=?", (request_id,)).fetchone()
-        _require_active(repo, row)
+        _read_active_status(conn, repo, request_id)
 
 
 def _require_active(repo, request):
@@ -514,17 +525,28 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
             raise AgentError('local_validation', '请求准备失败，尚未提交。', diagnostics={'category': 'local_validation'}) from None
         with response_stream(client, "POST", profile["base_url"].rstrip("/") + "/responses", is_complete=lambda: completed is not None, text_provider=text_provider_for_profile(profile),
                            headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"}, json=body,
-                           extensions={"trace": measured.transport.trace}) as response:
+                           extensions={"trace": measured.transport.trace}) as response, ExitStack() as readers:
             measured.headers()
             if not response.is_success:
                 # Never interpolate arbitrary upstream bodies/headers into errors.
                 diagnostics = safe_http_failure(response, secrets=error_secrets)
                 repo.update(request_id, outcome='unknown' if classify_failure(diagnostics)['outcomeUnknown'] else 'known')
                 raise AgentError("upstream_error", f"Responses 返回 HTTP {response.status_code}；请求不会自动重试。", diagnostics=diagnostics)
+            # Open lazily, so an already returned Native terminal is preserved
+            # before any additional database work. Reuse only the connection,
+            # with no transaction or cursor held across waits for more bytes.
+            status_reader = None
+
+            def check_receiving():
+                nonlocal status_reader
+                if status_reader is None:
+                    status_reader = readers.enter_context(connect(repo.library))
+                _read_active_status(status_reader, repo, request_id, request['conversation_id'])
+
             if "text/event-stream" not in response.headers.get("content-type", ""):
                 chunks = []
                 for chunk in response.iter_bytes():
-                    _check_active_status(repo, request_id)
+                    check_receiving()
                     byte_count += len(chunk)
                     if byte_count > MAX_RESPONSE_BYTES:
                         raise AgentError("upstream_error", "Responses 数据过大。")
@@ -548,7 +570,7 @@ def call_responses(repo, request_id, step, refs, *, body_override=None, native_c
                         with suppress(sqlite3.Error):
                             measured.event(receiving=kind.startswith(('response.output_', 'response.image_generation_call.')))
                     if kind != "response.completed":
-                        _check_active_status(repo, request_id)
+                        check_receiving()
                         with suppress(sqlite3.Error):
                             record_model(event.get("response"))
                     if kind in {"error", "response.failed", "response.incomplete"}:

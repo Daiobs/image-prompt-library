@@ -33,8 +33,12 @@ from backend.services.agent_diagnostics import MISSING_FINAL_ANSWER, classify_fa
 from backend.services.api_network import NETWORK_DEFAULTS, network_identity
 
 ACTIVE_STATES = {"queued", "running", "waiting_for_jobs", "stop_requested"}
-_SNAPSHOT_COLUMNS = """id, conversation_id, round_id, state, stop_requested, updated_at,
-                       upstream_outcome, body, error, frozen, usage"""
+# Agent reads use p for the columns before history and r for its small
+# indexed receipt. Drive a single request by its known id, then read r
+# by its owner/id pair without traversing the frozen transcript.
+_RECEIPT_JOIN = "CROSS JOIN agent_requests r ON r.conversation_id=p.conversation_id AND r.id=p.id"
+_SNAPSHOT_COLUMNS = """r.id,r.conversation_id,p.round_id,r.state,r.stop_requested,r.updated_at,
+                       r.upstream_outcome,p.body,r.error,p.frozen,r.usage"""
 MAX_REFERENCE_BYTES = 30 * 1024 * 1024
 # stage_result derives these extensions from verified bytes. Pillow's MIME
 # registry may still be empty when the first request opens a saved chat.
@@ -1765,8 +1769,9 @@ class AgentRepository:
 
     @staticmethod
     def _request_for_update(conn, request_id):
-        row = conn.execute("""SELECT id,conversation_id,round_id,state,stop_requested,upstream_outcome,
-                                     error,frozen,usage FROM agent_requests WHERE id=?""", (request_id,)).fetchone()
+        row = conn.execute(f"""SELECT r.id,r.conversation_id,p.round_id,r.state,r.stop_requested,
+                                      r.upstream_outcome,r.error,p.frozen,r.usage
+                                 FROM agent_requests p {_RECEIPT_JOIN} WHERE p.id=?""", (request_id,)).fetchone()
         if row is None:
             raise AgentError("not_found", "请求不存在。", 404)
         return row
@@ -1933,7 +1938,8 @@ class AgentRepository:
     def _snapshot_request(self, conn, request_id):
         # Execution needs the frozen input history and all step outputs. A view
         # uses the round's public receipts and only the request fields below.
-        row = conn.execute(f"SELECT {_SNAPSHOT_COLUMNS} FROM agent_requests WHERE id=?", (request_id,)).fetchone()
+        row = conn.execute(f"SELECT {_SNAPSHOT_COLUMNS} FROM agent_requests p {_RECEIPT_JOIN} WHERE p.id=?",
+                           (request_id,)).fetchone()
         if row is None:
             raise AgentError("not_found", "请求不存在。", 404)
         return self._snapshot_fields(row)
@@ -1960,8 +1966,7 @@ class AgentRepository:
                 # join order avoids SQLite walking long overflow chains to find
                 # status/error fields after the frozen transcript.
                 historical_requests.update((row["id"], self._snapshot_fields(row)) for row in conn.execute(
-                    """SELECT r.id,r.conversation_id,p.round_id,r.state,r.stop_requested,r.updated_at,
-                              r.upstream_outcome,p.body,r.error,p.frozen,r.usage
+                    f"""SELECT {_SNAPSHOT_COLUMNS}
                          FROM agent_requests r CROSS JOIN agent_requests p ON p.rowid=r.rowid
                         WHERE r.id IN (SELECT value FROM json_each(?)) AND r.conversation_id=?""",
                     (encoded(remaining), cid)))
@@ -2164,39 +2169,56 @@ class AgentRepository:
             return limited_view(self._public_snapshot(conn, conversation, [round_data], request, {request_id: request},
                                                       completed_text, task, missing))
 
+    def progress_markers(self, request_id):
+        """Sample the current request and the rest of the chat at one commit."""
+        with connect(self.library) as conn:
+            conn.execute("BEGIN")
+            return self._progress_token(conn, request_id), self._progress_structure(conn, request_id)
+
     def progress_structure(self, request_id):
+        with connect(self.library) as conn:
+            conn.execute("BEGIN")
+            return self._progress_structure(conn, request_id)
+
+    @staticmethod
+    def _progress_structure(conn, request_id):
         """Small structural marker, excluding text and current-round progress.
 
         Old-round request/job changes require a complete resync. SQL reads only
         identities/status markers, never historical prompts, frozen inputs or
         image files. Ordinary current-request tokens keep this marker stable.
         """
-        with connect(self.library) as conn:
-            row = conn.execute('''SELECT c.id,c.title,c.active_round_id,c.editing_tasks,r.round_id
-                FROM agent_requests r JOIN agent_conversations c ON c.id=r.conversation_id
-                WHERE r.id=? AND c.deleted=0''', (request_id,)).fetchone()
-            if row is None:
-                raise AgentError('not_found', '请求不存在。', 404)
-            # Include the owner in the join. The covering index provides the
-            # marker without walking SQLite overflow pages for frozen history.
-            structure = [tuple(row), [tuple(value) for value in conn.execute('''SELECT a.id,a.parent_round_id,a.deleted,
-                CASE WHEN r.id!=? THEN r.updated_at ELSE NULL END
-                FROM agent_rounds a CROSS JOIN agent_requests r ON r.conversation_id=a.conversation_id AND r.id=a.request_id
-                WHERE a.conversation_id=? ORDER BY a.rowid''', (request_id, row['id']))]]
-            structure.append(lineage.progress_jobs(conn, row['id'], exclude_round=row['round_id']))
+        row = conn.execute('''SELECT c.id,c.title,c.active_round_id,c.editing_tasks,r.round_id
+            FROM agent_requests r JOIN agent_conversations c ON c.id=r.conversation_id
+            WHERE r.id=? AND c.deleted=0''', (request_id,)).fetchone()
+        if row is None:
+            raise AgentError('not_found', '请求不存在。', 404)
+        # Include the owner in the join. The covering index provides the
+        # marker without walking SQLite overflow pages for frozen history.
+        structure = [tuple(row), [tuple(value) for value in conn.execute('''SELECT a.id,a.parent_round_id,a.deleted,
+            CASE WHEN r.id!=? THEN r.updated_at ELSE NULL END
+            FROM agent_rounds a CROSS JOIN agent_requests r ON r.conversation_id=a.conversation_id AND r.id=a.request_id
+            WHERE a.conversation_id=? ORDER BY a.rowid''', (request_id, row['id']))]]
+        structure.append(lineage.progress_jobs(conn, row['id'], exclude_round=row['round_id']))
         return fingerprint(structure)
 
     def progress_token(self, request_id):
-        """Read a small change marker without assembling images or full history."""
         with connect(self.library) as conn:
-            row = conn.execute("""SELECT c.revision,r.state,r.updated_at,a.deleted,c.id AS cid,r.round_id
-                FROM agent_requests r JOIN agent_conversations c ON c.id=r.conversation_id
-                JOIN agent_rounds a ON a.id=r.round_id
-                WHERE r.id=? AND c.deleted=0""", (request_id,)).fetchone()
-            if row is None or row["deleted"]:
-                raise AgentError("not_found", "请求不存在。", 404)
-            jobs = lineage.progress_jobs(conn, row['cid'], round_id=row['round_id'])
-            return tuple(row)[:4], tuple(jobs)
+            conn.execute("BEGIN")
+            return self._progress_token(conn, request_id)
+
+    @staticmethod
+    def _progress_token(conn, request_id):
+        """Read a small change marker without assembling images or full history."""
+        row = conn.execute(f"""SELECT c.revision,r.state,r.updated_at,a.deleted,c.id AS cid,p.round_id
+            FROM agent_requests p JOIN agent_conversations c ON c.id=p.conversation_id
+            JOIN agent_rounds a ON a.id=p.round_id
+            {_RECEIPT_JOIN}
+            WHERE p.id=? AND c.deleted=0""", (request_id,)).fetchone()
+        if row is None or row["deleted"]:
+            raise AgentError("not_found", "请求不存在。", 404)
+        jobs = lineage.progress_jobs(conn, row['cid'], round_id=row['round_id'])
+        return tuple(row)[:4], tuple(jobs)
 
     def stop(self, request_id):
         request = self.request(request_id)
