@@ -39,16 +39,18 @@ complete at the provider after a stop.
 
 When a stop or a failed local status check coincides with a complete Native
 image, the worker can keep the original bytes and a recovery receipt. It
-inspects only bytes already delivered. For a streamed response this requires
-a complete, validated terminal event. For interrupted JSON it requires a
+inspects only bytes already delivered. If a stop arrives during a progress
+update, the worker checks the rest of that same chunk for a complete,
+validated terminal event. For interrupted JSON it requires a
 fully buffered body or a matching, uncompressed byte count. A partial HTTP
 response (206 or a successful response with `Content-Range`) cannot confirm
 generation. Uploading a preview or finding an image-shaped prefix cannot
 establish success either.
 
 Stopping or deleting the owner still blocks registration. A local failure
-with a valid, active owner can be repaired after the request ends. Recovering
-an image does not complete unfinished text or authorize further model calls.
+with a valid, active owner can be repaired after the request ends. A later
+connection close error preserves the local recovery prompt. Recovering an
+image does not complete unfinished text or authorize further model calls.
 
 ## Checking an older request with no final receipt
 

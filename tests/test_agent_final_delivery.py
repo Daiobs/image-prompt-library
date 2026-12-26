@@ -23,7 +23,7 @@ from test_agent_recipe_execution import prepare
 
 
 def raced_delivery(monkeypatch, event, interrupt, *, wire="json", split=False, first=False,
-                   headers=None, status=200, teardown_error=None, frames=None):
+                   headers=None, status=200, teardown_error=None, close_error=None, frames=None):
     data = (json.dumps(event["response"]) if wire == "json" else "data: " + json.dumps(event) + "\n\n").encode()
     chunks = frames or ([data[:len(data) // 2], data[len(data) // 2:]] if split else [data])
     length = sum(map(len, chunks))
@@ -34,7 +34,7 @@ def raced_delivery(monkeypatch, event, interrupt, *, wire="json", split=False, f
     def reply(request):
         assert request.method == "POST" and request.url.path.endswith("/responses")
         calls.append(request.url.path)
-        return httpx.Response(status, stream=ScriptedStream(chunks, error=teardown_error),
+        return httpx.Response(status, stream=ScriptedStream(chunks, error=teardown_error, close_error=close_error),
                               headers={"content-type": mime, **framing})
 
     original = httpx.Response.iter_bytes
@@ -129,7 +129,8 @@ def test_interruption_never_promotes_a_prefix_or_untrusted_terminal(repo, monkey
 
 
 @pytest.mark.parametrize("failure", ["receipt-read", "registration-check", "stream-registration", "transport-end"])
-def test_complete_body_survives_interruption_without_a_second_post(repo, monkeypatch, failure):
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_complete_body_survives_interruption_without_a_second_post(repo, monkeypatch, failure, close_fails):
     start(repo, native=True)
     status = execution._read_active_status
     received = []
@@ -142,12 +143,14 @@ def test_complete_body_survives_interruption_without_a_second_post(repo, monkeyp
 
     calls, _ = raced_delivery(monkeypatch, terminal([image_result()]), lambda: received.append(True),
                               wire="sse" if failure == "stream-registration" else "json",
+                              close_error=httpx.ReadError("close failure") if close_fails else None,
                               teardown_error=httpx.ReadError("lost EOF") if failure == "transport-end" else None)
     with monkeypatch.context() as fault:
         fault.setattr(execution, "_read_active_status", fail_read)
         run_once(repo)
     jid = native_job_id("request", 1, "image-call")
     assert job_count(repo) == 0 and repo.request("request")["error"]["code"] == "local_result_pending"
+    assert repo.snapshot(request_id="request")["conversation"]["rounds"][0]["localRecovery"]["state"] == "check_required"
     assert repo.local_result_recovery_status("request")["canRecover"]
     snapshot = repo.recover_request_results("request")
     # Only a confirmed direct recipe can settle the whole request. Restoring
@@ -160,6 +163,43 @@ def test_complete_body_survives_interruption_without_a_second_post(repo, monkeyp
     saved = repo.jobs.get_job(jid)
     assert saved.status == "succeeded" and (repo.library / saved.result_path).read_bytes() == image_bytes()
     assert len(calls) == job_count(repo) == 1
+
+
+@pytest.mark.parametrize("first", ["item", "preview"])
+@pytest.mark.parametrize("end", ["completed", "sparse", "incomplete", "next-chunk"])
+def test_stop_during_native_progress_keeps_only_the_terminal_in_hand(repo, monkeypatch, first, end):
+    start(repo, native=True)
+    item = image_result()
+    initial = ({"type": "response.output_item.done", "item": item} if first == "item" else
+               {"type": "response.image_generation_call.partial_image", "item_id": item["id"],
+                "partial_image_b64": item["result"]})
+    last = terminal(None if end == "sparse" else [item], status="incomplete" if end == "incomplete" else "completed")
+    frames = [("data: " + json.dumps(e) + "\n\n").encode() for e in (initial, last)]
+    calls, reads = raced_delivery(monkeypatch, None, lambda: None, wire="sse",
+                                  frames=frames if end == "next-chunk" else [b"".join(frames)])
+    original = execution.timing.ModelTiming.event
+    stopped = []
+
+    def stop_during_update(*args, **kwargs):
+        value = original(*args, **kwargs)
+        if not stopped:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(execution.stop_request, repo.library, "request").result(timeout=10)
+            stopped.append(True)
+        return value
+
+    monkeypatch.setattr(execution.timing.ModelTiming, "event", stop_during_update)
+    run_once(repo)
+    assert stopped and repo.request("request")["state"] == "stopped"
+    assert len(reads) == len(calls) == 1 and job_count(repo) == 0
+    files = list((repo.library / "generation-results").glob("*/*"))
+    if end == "completed" or (end == "sparse" and first == "item"):
+        assert len(files) == 2
+        assert next(p for p in files if p.name.startswith("result-")).read_bytes() == image_bytes()
+        assert next(p for p in files if p.name == "native-final.json").is_file()
+        assert repo.local_result_recovery_status("request")["state"] == "stopped"
+    else:
+        assert not files
 
 
 @pytest.mark.parametrize("child", [False, True])

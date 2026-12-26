@@ -21,6 +21,7 @@ _SSE_NEWLINE = re.compile(r"\r\n|\r|\n")
 @contextmanager
 def response_stream(client, *args, is_complete, text_provider=None, **kwargs):
     """A validated terminal receipt outranks subsequent transport teardown."""
+    pending = None
     try:
         if text_provider is not None:
             if len(args) != 2 or args[0] != 'POST':
@@ -29,8 +30,17 @@ def response_stream(client, *args, is_complete, text_provider=None, **kwargs):
         else:
             stream = client.stream(*args, **kwargs)
         with stream as response:
-            yield response
+            try:
+                yield response
+            except AgentError as exc:
+                # A second failure in stream.close() must not hide the
+                # recovery action for a result already retained on disk.
+                if exc.code == "local_result_pending":
+                    pending = exc
+                raise
     except httpx.TransportError:
+        if pending is not None:
+            raise pending from None
         if not is_complete():
             raise
 
@@ -190,7 +200,8 @@ def _buffered_final(event, rest, known_items, *, require_status):
         return None
 
 
-def response_events(response, check_running, *, too_large, known_items, on_interrupted, require_status):
+def read_sse_terminal(response, check_running, on_progress, *, too_large, known_items, on_interrupted, require_status):
+    """Handle progress and its stop checks before leaving the delivered batch."""
     _reject_partial_response(response)
     for batch in _sse_batches(response, too_large):
         checked = False
@@ -201,22 +212,29 @@ def response_events(response, check_running, *, too_large, known_items, on_inter
             if not isinstance(event, dict):
                 raise AgentError("upstream_outcome_unknown", "Responses 事件格式无效，无法确认最终结果。")
             if event.get("type") == "response.completed":
-                event["response"] = _completed_event(event, require_status=require_status)
-            else:
-                try:
-                    check_running()
-                    checked = True
-                except (AgentError, sqlite3.Error, OSError):
-                    if on_interrupted is not None:
-                        final = _buffered_final(event, batch, known_items, require_status=require_status)
-                        if final is not None:
-                            on_interrupted(final)
+                return _completed_event(event, require_status=require_status)
+            try:
+                check_running()
+                checked = True
+                on_progress(event, event_id)
+            except (AgentError, sqlite3.Error, OSError) as exc:
+                # A stop can land after the first check but before a
+                # progress job is created. Never read the next chunk or
+                # reinterpret a refusal, invalid input or budget failure.
+                if isinstance(exc, AgentError) and exc.code not in {"stopped", "interrupted", "not_found"}:
                     raise
-            yield event, event_id
+                if on_interrupted is not None:
+                    final = _buffered_final(event, batch, known_items, require_status=require_status)
+                    if final is not None:
+                        on_interrupted(final)
+                raise
         if not checked:
             # A partial line or a heartbeat may be all the transport delivered.
             # Check before asking it to block again, without draining a prefix.
             check_running()
+    message = ("原生图片流已断开，未收到最终结果；不会自动重试。" if require_status else
+               "Responses 流已断开，未收到最终结果；不会自动重试。")
+    raise AgentError("upstream_outcome_unknown", message)
 
 
 def read_native_response(response, check_running, *, secrets=(), on_interrupted=None):
@@ -227,20 +245,9 @@ def read_native_response(response, check_running, *, secrets=(), on_interrupted=
         return validate_response_payload(payload, require_completed=True, secrets=secrets)
 
     output = {}
-    for event, _ in response_events(response, check_running, too_large="原生图片数据过大。",
-                                    known_items=output, on_interrupted=on_interrupted, require_status=True):
+
+    def record_progress(event, _):
         kind = event.get("type")
-        if kind == "response.completed":
-            payload = validate_response_payload(event.get("response"), require_completed=True, secrets=secrets)
-            if "output" not in payload:
-                payload = {**payload, "output": list(output.values())}
-            try:
-                check_running()
-            except (AgentError, sqlite3.Error, OSError):
-                if on_interrupted is not None:
-                    on_interrupted(payload)
-                raise
-            return payload
         if kind in {"error", "response.failed", "response.incomplete", "response.cancelled"}:
             source = event.get('response') if isinstance(event.get('response'), dict) else event
             raise response_failure(source, event_type=kind, secrets=secrets)
@@ -248,7 +255,19 @@ def read_native_response(response, check_running, *, secrets=(), on_interrupted=
             item = event.get("item")
             if isinstance(item, dict) and item.get("id"):
                 output[item["id"]] = item
-    raise AgentError("upstream_outcome_unknown", "原生图片流已断开，未收到最终结果；不会自动重试。")
+
+    final = read_sse_terminal(response, check_running, record_progress, too_large="原生图片数据过大。",
+                              known_items=output, on_interrupted=on_interrupted, require_status=True)
+    payload = validate_response_payload(final, require_completed=True, secrets=secrets)
+    if "output" not in payload:
+        payload = {**payload, "output": list(output.values())}
+    try:
+        check_running()
+    except (AgentError, sqlite3.Error, OSError):
+        if on_interrupted is not None:
+            on_interrupted(payload)
+        raise
+    return payload
 
 
 def redact(value, secrets=()):
