@@ -10,6 +10,7 @@ from backend.db import connect
 from backend.main import create_app
 from backend.services import agent_execution as execution
 from backend.services.agent_repository import encoded
+from backend.services.generation_queue import drain_generation_jobs, open_generation_queue
 from test_agent_branch_submission import chain
 from test_agent_context_correctness import capture_request, pixels
 from test_agent_image_selection import body, repo, set_mode
@@ -58,7 +59,8 @@ def submit(repo, payload):
         client.close()
 
 
-def test_late_native_usage_updates_observers_without_invalidating_next_edit(repo, monkeypatch):
+@pytest.mark.parametrize('usage_after_edit', [False, True])
+def test_late_native_usage_updates_observers_without_invalidating_next_edit(repo, monkeypatch, usage_after_edit):
     from backend.services.agent_repository import AgentRepository
     delayed = []
     received = Event()
@@ -74,13 +76,28 @@ def test_late_native_usage_updates_observers_without_invalidating_next_edit(repo
     monkeypatch.setattr(AgentRepository, 'record_response_details', hold_last)
     _, payload, calls, scheduled = recipe_with_parents(repo, monkeypatch, native=True)
     assert received.wait(5) and len(delayed) == 1
+    direct = repo.request('direct')
+    if usage_after_edit:
+        accepted = submit(repo, payload)
+        assert accepted.status_code == 202, accepted.text
+        assert repo.request('direct') == direct
+        edited = repo.request('edit')
     before = repo.progress_token('direct')
     step, response, kwargs = delayed[0]
     original(repo, 'direct', step, response, **kwargs)
     assert repo.progress_token('direct') != before
-    assert repo.request('direct')['round']['responseDetails']['steps'][0]['responseId'] == 'native-response'
-    accepted = submit(repo, payload)
-    assert accepted.status_code == 202, accepted.text
+    observed = repo.request('direct')
+    assert observed['round']['responseDetails']['steps'][0]['responseId'] == 'native-response'
+    assert observed['updated_at'] > direct['updated_at']
+    assert observed == {**direct, 'updated_at': observed['updated_at'], 'round': {
+        **direct['round'], 'responseDetails': observed['round']['responseDetails']}}
+    if usage_after_edit:
+        assert repo.request('edit') == edited
+    else:
+        accepted = submit(repo, payload)
+        assert accepted.status_code == 202, accepted.text
+    assert submit(repo, payload).status_code == 200
+    assert repo.request('direct') == observed
     assert len(calls) == 1 and scheduled == ['edit']
 
 
@@ -95,9 +112,15 @@ def remove_compact_binding(repo):
 @pytest.mark.parametrize('native', [True, False])
 def test_edit_confirmed_recipe_forks_chat_with_original_ancestors_and_no_inherited_permission(repo, monkeypatch, legacy, native):
     rows, payload, calls, scheduled = recipe_with_parents(repo, monkeypatch, native=native)
+    # The image is published before the worker's final usage receipt. Take
+    # the immutable comparison baseline after that writer has finished.
+    drain_generation_jobs(repo.library)
+    open_generation_queue(repo.library)
     if legacy:
         remove_compact_binding(repo)
     direct = repo.request('direct')
+    if native:
+        assert direct['round']['responseDetails']['steps'][0]['responseId'] == 'native-response'
     response = submit(repo, payload)
     assert response.status_code == 202, response.text
     assert submit(repo, payload).status_code == 200

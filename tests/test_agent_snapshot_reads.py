@@ -36,6 +36,34 @@ def trace_reads(monkeypatch):
     return connections, queries, columns
 
 
+def test_request_state_and_answer_use_one_snapshot_when_another_connection_finishes(repo, monkeypatch):
+    from backend.services import agent_repository
+
+    repo.create_round("conversation", body(repo))
+    before = repo.request("request")
+    writes = []
+
+    def finish_after_state_read(statement):
+        if not writes and "FROM agent_rounds" in statement:
+            writes.append("started")
+            repo.update("request", state="completed", outcome="known", text="Final answer")
+            writes.append("committed")
+
+    def traced_connect(library):
+        reader = connect(library)
+        reader.set_trace_callback(finish_after_state_read)
+        return reader
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_repository, "connect", traced_connect)
+        during = repo.request("request")
+    assert writes == ["started", "committed"]
+    assert during == before
+    after = repo.request("request")
+    assert after["state"] == "completed" and after["round"]["assistantContent"] == "Final answer"
+    assert after["updated_at"] > before["updated_at"]
+
+
 def test_snapshot_batches_images_and_jobs_without_loading_frozen_history(repo, monkeypatch):
     source = repo.store_asset(image_bytes("red"), None)["id"]
     mask = repo.store_asset(image_bytes("black"), None, kind="mask")["id"]

@@ -1296,14 +1296,19 @@ class AgentRepository:
 
     def request(self, request_id):
         with connect(self.library) as conn:
+            # The worker commits the state, answer and step together. Do
+            # not combine a pre-commit state with the post-commit answer.
+            conn.execute("BEGIN")
             row = conn.execute("SELECT * FROM agent_requests WHERE id=?", (request_id,)).fetchone()
             if not row:
                 raise AgentError("not_found", "请求不存在。", 404)
-            value = dict(row)
-            for key in ("body", "frozen", "history", "usage", "error"):
-                value[key] = json.loads(value[key]) if value[key] else None
-            value["round"] = json.loads(conn.execute("SELECT data FROM agent_rounds WHERE id=?", (row["round_id"],)).fetchone()[0])
-            value["steps"] = [dict(r) for r in conn.execute("SELECT * FROM agent_steps WHERE request_id=? ORDER BY step", (request_id,))]
+            current = conn.execute("SELECT data FROM agent_rounds WHERE id=?", (row["round_id"],)).fetchone()
+            steps = conn.execute("SELECT * FROM agent_steps WHERE request_id=? ORDER BY step", (request_id,)).fetchall()
+        value = dict(row)
+        for key in ("body", "frozen", "history", "usage", "error"):
+            value[key] = json.loads(value[key]) if value[key] else None
+        value["round"] = json.loads(current[0])
+        value["steps"] = [dict(r) for r in steps]
         return value
 
     def create_prompt_execution(self, cid, body, *, on_commit=None):
