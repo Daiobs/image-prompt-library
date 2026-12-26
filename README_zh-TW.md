@@ -85,6 +85,7 @@ Responses 的進度會串流至瀏覽器，無法串流時改用唯讀輪詢。�
 | 目標 | 指南 |
 | --- | --- |
 | 本機完整圖庫、畫廊與 Agent | [詳細快速開始（簡中）](docs/QUICK_START.md) |
+| 關閉應用程式後，將 Library 原圖集中複製到新資料夾 | [匯出原圖（簡中）](docs/QUICK_START.md#把-library-原图集中导出到一个文件夹) |
 | 隔離開發、除錯與測試 | [Development Guide](docs/DEVELOPMENT.md) |
 | Cloudflare Pages / Vercel 公開展示 | [靜態 demo 部署（簡中）](docs/DEPLOYMENT.md#static-demo) |
 | 伺服器完整應用 | [持久化伺服器（簡中）](docs/DEPLOYMENT.md#persistent-server)，可選 Tunnel + Access |

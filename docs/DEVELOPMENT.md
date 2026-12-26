@@ -197,13 +197,14 @@ semantics; they do not create savepoints. Direct callers still own `close()`;
 `contextlib.closing()` alone does not commit pending work. Helpers borrowing a
 caller's connection must not close it or start another ownership scope.
 
-An Agent stop is claimed against the current durable request state under a write
-transaction. A completion, known failure or local-result-recovery receipt that
-commits first is retained; a stop that commits first retains its stopped state
-and existing dispatch guards. Child cancellation remains conditional and cannot cancel an already successful
-image. This does not promise that a request already sent to a supplier is cancelled
-or unbilled. Local-result repair continues to use the original task without a new
-supplier request.
+The Agent checks the request state inside the write transaction. A completion,
+known failure or local recovery receipt that commits first takes precedence.
+If a stop commits first, a late stream event or worker update cannot change
+the saved answer or its finish time. Model labels, usage and evidence of an
+uncertain outcome may still arrive. Stopping cannot cancel an already successful
+image or guarantee a refund for a request already sent. Local repair registers
+the original result on its existing job without contacting the supplier.
+See [Agent progress and offline measurements](AGENT_RUN_STATE.md#reading-long-conversations).
 
 ## Tests and contribution workflow
 

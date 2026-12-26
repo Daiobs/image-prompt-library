@@ -89,6 +89,7 @@ Choose a path before installing:
 | Goal | Guide |
 | --- | --- |
 | Full local app, first capture, data paths and health checks | [Step-by-step quick start (简体中文)](docs/QUICK_START.md) |
+| Copy Library originals into one new folder after closing the app | [Export originals](docs/BACKUP_AND_RESTORE.md#export-original-images-into-a-single-folder) |
 | Isolated development and tests | [Development Guide](docs/DEVELOPMENT.md) |
 | Read-only showcase on Cloudflare Pages or Vercel | [Static deployment settings (简体中文)](docs/DEPLOYMENT.md#static-demo) |
 | Full app on a persistent server, optionally behind Cloudflare Access | [Server deployment (简体中文)](docs/DEPLOYMENT.md#persistent-server) |
