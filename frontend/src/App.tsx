@@ -145,7 +145,9 @@ export default function App() {
   const [focusedGenerationJobId, setFocusedGenerationJobId] = useState<string>();
   const editItemRequestRef = useRef<{ id: string } | undefined>(undefined);
   const [editingItemId, setEditingItemId] = useState<string>();
-  const [appConfig, setAppConfig] = useState<AppConfig>();
+  // undefined while waiting for the library identity, null when startup
+  // must proceed without it. A late config can still supply the real scope.
+  const [appConfig, setAppConfig] = useState<AppConfig | null>();
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(() => new Set());
   const [batchActionDialog, setBatchActionDialog] = useState<'tags' | 'move'>();
@@ -242,7 +244,6 @@ export default function App() {
       // A failed refresh must not erase the last known tag suggestions.
     }
   }, []);
-  const refreshAppConfig = () => api.config().then(setAppConfig).catch(() => setAppConfig(undefined));
   const refreshUpdateStatus = useCallback((refresh = false) => api.updateStatus(refresh).then(status => {
     setUpdateStatus(status);
     if (!status.update_available) setRestartRequiredVersion(undefined);
@@ -271,7 +272,20 @@ export default function App() {
       setUpdateStatus(current => current ? { ...current, update_available: false } : current);
     }
   }, []);
-  useEffect(() => { refreshAppConfig(); refreshUpdateStatus(); }, [refreshUpdateStatus]);
+  useEffect(() => {
+    // Avoid fetching and immediately discarding an unscoped Gallery page.
+    // Never make history depend on a slow or unavailable config endpoint.
+    let live = true;
+    const fallback = window.setTimeout(() => setAppConfig(null), 50);
+    const finish = (value: AppConfig | null) => {
+      if (!live) return;
+      window.clearTimeout(fallback);
+      setAppConfig(value);
+    };
+    api.config().then(finish, () => finish(null));
+    return () => { live = false; window.clearTimeout(fallback); };
+  }, []);
+  useEffect(() => { refreshUpdateStatus(); }, [refreshUpdateStatus]);
   useEffect(() => {
     if (!needsLibraryMetadata) return;
     refreshClusters(); refreshLibraryTotal(); refreshTags();
@@ -561,7 +575,7 @@ export default function App() {
         : <CardsView t={t} items={localizedData.items} loading={contentLoading || refreshing} emptyMode={emptyMode} total={localizedData.total} sort={activeSort} onSort={updateSort} clusterName={localizedClusterName(selectedCluster, uiLanguage)} hasActiveSearch={Boolean(parsedSearchQuery.q.trim())} onClearCluster={clearCluster} onOpen={openItemDetail} onFavorite={isDemoMode ? undefined : favorite} onEdit={isDemoMode ? undefined : editSummary} editingItemId={editingItemId} onToggleSelection={selectionMode ? toggleSelectedItem : undefined} selectedIds={selectedItemIds} onCopyPrompt={copyPrompt} onAdd={isDemoMode ? undefined : openNewItemEditor} onOpenConfig={openConfig} hasMore={dataScopeMatches && hasMore} loadingMore={loadingMore} loadMoreError={loadMoreError} onLoadMore={loadMore} />)}
     </main>
     {!isDemoMode && <>
-      <GalleryWorkspace active={view === 'gallery'} imageSettingsCommand={galleryImageSettingsCommand} onImageSettingsChange={setGalleryImageSettings} onSendToAgent={(job,intent) => {setAgentGalleryCommand({id:Date.now(),job,intent}); updateView('agent');}} queueOpen={galleryQueueOpen} onQueueOpenChange={setGalleryQueueOpen} t={t} preferences={localPreferences} libraryScope={appConfig?.library_path} command={galleryCommand} focusJobId={focusedGenerationJobId} onCloseDetail={() => setFocusedGenerationJobId(undefined)} refreshKey={generationQueueRefreshKey} configurationRevision={configurationRevision} promptVariablesEnabled={Boolean(appConfig?.features?.camelot?.percival)} promptLanguage={preferredLanguage === 'origin' ? uiLanguage : preferredLanguage} preferredProvider={defaultAiProvider} onOpenAgent={id => {setAgentFocus({id,token:Date.now()}); updateView('agent');}} onOpenSettings={openProviders} onAccepted={(id, autoTitle) => { saved(); openItemDetail(id); if (autoTitle) trackGalleryTitle(id); }} onQueueChanged={() => setGenerationQueueRefreshKey(value => value + 1)} />
+      <GalleryWorkspace active={view === 'gallery'} imageSettingsCommand={galleryImageSettingsCommand} onImageSettingsChange={setGalleryImageSettings} onSendToAgent={(job,intent) => {setAgentGalleryCommand({id:Date.now(),job,intent}); updateView('agent');}} queueOpen={galleryQueueOpen} onQueueOpenChange={setGalleryQueueOpen} t={t} preferences={localPreferences} libraryScope={appConfig?.library_path} awaitingLibrary={appConfig === undefined} command={galleryCommand} focusJobId={focusedGenerationJobId} onCloseDetail={() => setFocusedGenerationJobId(undefined)} refreshKey={generationQueueRefreshKey} configurationRevision={configurationRevision} promptVariablesEnabled={Boolean(appConfig?.features?.camelot?.percival)} promptLanguage={preferredLanguage === 'origin' ? uiLanguage : preferredLanguage} preferredProvider={defaultAiProvider} onOpenAgent={id => {setAgentFocus({id,token:Date.now()}); updateView('agent');}} onOpenSettings={openProviders} onAccepted={(id, autoTitle) => { saved(); openItemDetail(id); if (autoTitle) trackGalleryTitle(id); }} onQueueChanged={() => setGenerationQueueRefreshKey(value => value + 1)} />
       <AgentWorkspace galleryCommand={agentGalleryCommand} galleryImageSettings={galleryImageSettings} onGalleryImageSettingsChange={updateSharedImageSettings} onProfileChange={setAgentProfileId} focusConversationId={agentFocus?.id} focusToken={agentFocus?.token} active={view === 'agent'} onOpenSettings={openAgentSettings} onOpenJob={openAgentJob} onLibraryChanged={saved} onJobsChanged={refreshJobs} />
     </>}
     </div>

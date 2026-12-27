@@ -1705,6 +1705,43 @@ function workspaceHarness(t, api, overrides = {}, environment = {}) {
   return { flush, update(value) { Object.assign(props, value); render(); }, get tree() { return tree; }, node: (type, predicate = () => true) => children(tree).find(node => node.type === type && predicate(node.props))?.props };
 }
 
+for (const known of [true, false]) test('automatic Gallery history waits for the initial library decision, known=' + known, async t => {
+  const calls = [];
+  const h = workspaceHarness(t, { generationJobs: async params => {
+    calls.push(params);
+    return {jobs:[historicalJob({ id: 'job-' + calls.length })], total:1};
+  } }, { awaitingLibrary: true });
+  await h.flush();
+  assert.equal(h.node('InputBar').active, true);
+  assert.equal(h.node('GenerationQueueDrawer').awaitingLibrary, true);
+  assert.equal(calls.length, 0);
+  h.update({ awaitingLibrary: false, libraryScope: known ? 'A' : undefined }); await h.flush();
+  assert.equal(h.node('GenerationQueueDrawer').awaitingLibrary, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].limit, 48);
+  assert.equal(h.node('TaskGrid').jobs[0].id,'job-1');
+  h.update({ libraryScope: 'B' });
+  assert.equal(h.node('TaskGrid'),undefined, 'an old page must not flash under the new library');
+  await h.flush();
+  assert.equal(calls.length, 2);
+  assert.equal(h.node('TaskGrid').jobs[0].id,'job-2');
+});
+
+test('manual Gallery refresh bypasses startup deferral without adopting a late unscoped page', async t => {
+  const pending = deferred();
+  let count = 0;
+  const h = workspaceHarness(t, { generationJobs: async () => ++count === 1
+    ? pending.promise : { jobs:[historicalJob({ id:'current' })], total:1 } }, { awaitingLibrary:true });
+  await h.flush();
+  assert.equal(count,0);
+  h.node('button', props => props['aria-label']==='刷新生成历史').onClick(); await h.flush();
+  assert.equal(count,1);
+  h.update({awaitingLibrary:false,libraryScope:'A'}); await h.flush();
+  assert.equal(count,2);
+  pending.resolve({ jobs:[historicalJob({ id:'stale' })],total:1 }); await h.flush();
+  assert.equal(h.node('TaskGrid').jobs[0].id,'current');
+});
+
 test('box selection retains equal ordered sets and honors the last queued edge crossing', async t => {
   const jobs = ['first', 'second'].map(id => historicalJob({ id }));
   const h = workspaceHarness(t, { generationJobs: async () => ({ jobs, total: jobs.length }) });

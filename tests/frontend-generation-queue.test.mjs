@@ -124,6 +124,38 @@ function harness(t, apiOverrides = {}, propOverrides = {}, environment = {}) {
   };
 }
 
+test('closed startup summary waits once for the scope, then polls while work is active', async t => {
+  const h = harness(t, {}, { awaitingLibrary: true });
+  await h.flush();
+  assert.equal(h.calls.length, 0);
+  h.update({ awaitingLibrary: false, libraryScope: 'A' }); await h.flush();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].params.limit, 1);
+  h.calls[0].resolve(result([job('active')])); await h.flush();
+  assert.ok(h.activeSignal());
+  assert.equal(h.timers.size, 1);
+  h.update({ libraryScope:'B' }); await h.flush();
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.timers.size, 0);
+  h.calls[1].resolve(result([], { status_counts: { queued:0, running:0 } })); await h.flush();
+  assert.equal(h.activeSignal(), false);
+});
+
+test('opening the queue during scope discovery reads a full page immediately and ignores obsolete responses', async t => {
+  const h = harness(t, {}, { awaitingLibrary: true });
+  await h.flush();
+  assert.equal(h.calls.length, 0);
+  h.open(); await h.flush();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].params.limit, 100);
+  h.update({awaitingLibrary:false,libraryScope:'A'}); await h.flush();
+  assert.equal(h.calls.length, 2);
+  h.calls[1].resolve(result([job('current')])); await h.flush();
+  h.calls[0].resolve(result([job('obsolete'),job('outdated')])); await h.flush();
+  assert.equal(h.rows().length, 1);
+  assert.equal(h.rows()[0].props.children[0].props.children[1].props.children, 'Synthetic current');
+});
+
 test('closed summary never becomes a one-row detail page; opening waits for the first complete page', async t => {
   const h = harness(t);
   assert.equal(h.calls[0].params.limit, 1);

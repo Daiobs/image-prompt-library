@@ -276,6 +276,7 @@ export default function GenerationQueueDrawer({
   onOpenBatch,
   onChanged,
   libraryScope,
+  awaitingLibrary,
 }: {
   t: Translator;
   open: boolean;
@@ -288,6 +289,7 @@ export default function GenerationQueueDrawer({
   onOpenBatch?: (jobs: GenerationJobRecord[], total: number, groupId: string) => void;
   onChanged?: (job?: GenerationJobRecord) => void;
   libraryScope?: string;
+  awaitingLibrary?: boolean;
 }) {
   const [initialHistory] = useState(() => readGenerationQueueHistory(libraryScope));
   const [jobs, setJobs] = useState<GenerationJobRecord[]>(initialHistory?.jobs || []);
@@ -406,7 +408,10 @@ export default function GenerationQueueDrawer({
     void refresh();
   }), [libraryScope, refresh]);
 
+  // Opening the drawer is explicit and must not wait for the summary.
+  const deferSummary = !open && awaitingLibrary;
   useEffect(() => {
+    if (deferSummary) return;
     let cancelled = false;
     let timer: number | undefined;
     const poll = async () => {
@@ -415,7 +420,7 @@ export default function GenerationQueueDrawer({
     };
     void poll();
     return () => { cancelled = true; window.clearTimeout(timer); refreshRequestRef.current += 1; };
-  }, [open, refresh, refreshKey]);
+  }, [deferSummary, open, refresh, refreshKey]);
 
   useEffect(() => {
     if (!open || !providerQueueStates.some(state => providerPauseSeconds(state) > 0)) return undefined;

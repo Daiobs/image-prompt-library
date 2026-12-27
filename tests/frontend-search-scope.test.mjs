@@ -48,6 +48,8 @@ const collection = {
 function harness(language = 'en', { view = 'cards', search = '', api = {} } = {}) {
   const slots = [], effects = [], queries = [];
   const metadataReads = [];
+  const timers = new Map();
+  let nextTimer = 0;
   let cursor = 0, dirty = false, tree;
   const storage = new Map([
     ['image-prompt-library.ui_language', language], ['image-prompt-library.view_mode.v2', view],
@@ -56,7 +58,9 @@ function harness(language = 'en', { view = 'cards', search = '', api = {} } = {}
   const window = {
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
     addEventListener() {}, removeEventListener() {}, scrollY: 0, scrollTo() {},
-    matchMedia: () => ({ matches: true }), setTimeout: () => 1, clearTimeout() {},
+    matchMedia: () => ({ matches: true }),
+    setTimeout(fn, delay) { timers.set(++nextTimer, { fn, delay }); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
   };
   const hooks = {
     useState(initial) {
@@ -88,8 +92,8 @@ function harness(language = 'en', { view = 'cards', search = '', api = {} } = {}
     './api/client': { isDemoMode: false, api: {
       clusters: async () => { metadataReads.push('collections'); return [collection]; },
       items: async params => { metadataReads.push(params.limit); return { items: [], total: 2 }; },
-      tags: async () => { metadataReads.push('tags'); return []; }, ...api,
-      config: async () => ({ version: 'synthetic' }), updateStatus: async () => ({ update_available: false }),
+      tags: async () => { metadataReads.push('tags'); return []; },
+      config: async () => ({ version: 'synthetic' }), updateStatus: async () => ({ update_available: false }), ...api,
     } },
     './utils/localPreferences': { readLocalPreferences: () => ({}), saveLocalPreferences() {} },
     './hooks/useDebouncedValue': { useDebouncedValue: value => value },
@@ -125,7 +129,7 @@ function harness(language = 'en', { view = 'cards', search = '', api = {} } = {}
   const clearButton = () => toolbarNodes().find(node => node.props?.className === 'collection-scope-clear');
   render();
   return {
-    flush, props, toolbarNodes, clearButton, metadataReads,
+    flush, props, toolbarNodes, clearButton, metadataReads, timers,
     query: () => queries.at(-1),
     chip: () => toolbarNodes().find(node => node.props?.className === 'collection-scope-label'),
     structuredChips: () => toolbarNodes().filter(node => node.props?.className === 'chip query-filter-chip').map(content),
@@ -135,6 +139,31 @@ function harness(language = 'en', { view = 'cards', search = '', api = {} } = {}
     async clearCollection() { clearButton().props.onClick(); await flush(); },
   };
 }
+
+for (const situation of ['known', 'failed', 'slow']) test('Gallery startup keeps the composer active while resolving the library: ' + situation, async () => {
+  const config = Promise.withResolvers();
+  const h = harness('en', { view: 'gallery', api: { config: () => config.promise } });
+  const gallery = () => h.props('gallery/GalleryWorkspace');
+  await h.flush();
+  assert.equal(gallery().active, true);
+  assert.equal(gallery().awaitingLibrary, true);
+  assert.equal(gallery().libraryScope, undefined);
+  if (situation === 'slow') {
+    const [key, timer] = [...h.timers.entries()].find(([, item]) => item.delay === 50);
+    h.timers.delete(key);
+    timer.fn(); await h.flush();
+    assert.equal(gallery().awaitingLibrary, false);
+    assert.equal(gallery().libraryScope, undefined);
+  }
+  if (situation === 'failed') config.reject(Error('configuration unavailable'));
+  else config.resolve({ library_path: 'synthetic-library', features: { camelot: { percival: true } } });
+  await h.flush();
+  assert.equal(gallery().awaitingLibrary, false);
+  assert.equal(gallery().libraryScope, situation === 'failed' ? undefined : 'synthetic-library');
+  assert.equal(gallery().promptVariablesEnabled, situation !== 'failed');
+  assert.ok(![...h.timers.values()].some(item => item.delay === 50));
+  assert.deepEqual(h.metadataReads, []);
+});
 
 test('typing in Library leaves Agent handlers stable and still opens the requested Gallery result', async () => {
   const h = harness('en', { view: 'agent' }); await h.flush();
