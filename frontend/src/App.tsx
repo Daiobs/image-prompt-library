@@ -89,7 +89,9 @@ export default function App() {
   const showingArchivedItems = /\barchived:true\b/i.test(q);
   const [clusterId, setClusterId] = useState<string>();
   const [view, setView] = useState<ViewMode>(loadPreferredView);
-  const libraryView = useRef<ViewMode>('cards');
+  // Mount the list on its first visit, then keep its pagination, layout and
+  // scroll position across workspace changes. A detail can open independently.
+  const libraryView = useRef<'cards' | 'explore' | undefined>(undefined);
   if (view === 'explore' || view === 'cards') libraryView.current = view;
   const viewScroll = useRef<Partial<Record<ViewMode, number>>>({});
   const [localPreferences, setLocalPreferences] = useState(readLocalPreferences);
@@ -119,6 +121,8 @@ export default function App() {
   const [libraryTotal, setLibraryTotal] = useState<number>();
   const libraryTotalRequestRef = useRef(0);
   const [tags, setTags] = useState<TagRecord[]>([]);
+  const tagsRequestRef = useRef(0);
+  const [libraryRevision, setLibraryRevision] = useState(0);
   const [detailId, setDetailId] = useState<string | undefined>(() => {
     const value = new URLSearchParams(location.search).get('capture_item');
     return value && /^[a-zA-Z0-9_-]{1,80}$/.test(value) ? value : undefined;
@@ -139,7 +143,7 @@ export default function App() {
   const [generationQueueRefreshKey, setGenerationQueueRefreshKey] = useState(0);
   const [galleryQueueOpen, setGalleryQueueOpen] = useState(false);
   const [focusedGenerationJobId, setFocusedGenerationJobId] = useState<string>();
-  const editItemRequestRef = useRef(0);
+  const editItemRequestRef = useRef<{ id: string } | undefined>(undefined);
   const [editingItemId, setEditingItemId] = useState<string>();
   const [appConfig, setAppConfig] = useState<AppConfig>();
   const [selectionMode, setSelectionMode] = useState(false);
@@ -152,7 +156,9 @@ export default function App() {
   const detailDeleteInFlightRef = useRef(false);
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus>();
   const [restartRequiredVersion, setRestartRequiredVersion] = useState<string>();
-  const { data, loading, initialLoading, refreshing, error, dataScope, hasMore, loadingMore, loadMoreError, loadMore } = useItemsQuery(parsedSearchQuery.q, clusterId, undefined, 100, itemsReloadKey, activeSort);
+  const libraryVisited = libraryView.current !== undefined;
+  const needsLibraryMetadata = libraryVisited || Boolean(detailId) || editorOpen || filtersOpen;
+  const { data, loading, initialLoading, refreshing, error, dataScope, hasMore, loadingMore, loadMoreError, loadMore } = useItemsQuery(parsedSearchQuery.q, clusterId, undefined, 100, itemsReloadKey, activeSort, libraryVisited);
   const dataScopeMatches = dataScope.q === parsedSearchQuery.q
     && dataScope.clusterId === clusterId
     && dataScope.viewLimit === 100
@@ -227,7 +233,15 @@ export default function App() {
       // Preserve the last known total when a background refresh fails.
     }
   }, []);
-  const refreshTags = useCallback(() => api.tags().then(setTags).catch(() => setTags([])), []);
+  const refreshTags = useCallback(async () => {
+    const requestId = ++tagsRequestRef.current;
+    try {
+      const nextTags = await api.tags();
+      if (tagsRequestRef.current === requestId) setTags(nextTags);
+    } catch {
+      // A failed refresh must not erase the last known tag suggestions.
+    }
+  }, []);
   const refreshAppConfig = () => api.config().then(setAppConfig).catch(() => setAppConfig(undefined));
   const refreshUpdateStatus = useCallback((refresh = false) => api.updateStatus(refresh).then(status => {
     setUpdateStatus(status);
@@ -257,7 +271,11 @@ export default function App() {
       setUpdateStatus(current => current ? { ...current, update_available: false } : current);
     }
   }, []);
-  useEffect(() => { refreshClusters(); refreshLibraryTotal(); refreshTags(); refreshAppConfig(); refreshUpdateStatus(); }, [refreshClusters, refreshLibraryTotal, refreshUpdateStatus]);
+  useEffect(() => { refreshAppConfig(); refreshUpdateStatus(); }, [refreshUpdateStatus]);
+  useEffect(() => {
+    if (!needsLibraryMetadata) return;
+    refreshClusters(); refreshLibraryTotal(); refreshTags();
+  }, [needsLibraryMetadata, libraryRevision, refreshClusters, refreshLibraryTotal, refreshTags]);
   useEffect(() => {
     if (isDemoMode || !FRONTEND_BUILD_VERSION || FRONTEND_BUILD_VERSION === 'demo') return;
     api.health().then(({ version: serverVersion }) => {
@@ -299,8 +317,9 @@ export default function App() {
   const handleFilterSelect = (c: ClusterRecord) => selectCluster(c);
   const clearCluster = () => setClusterId(undefined);
   const saved = useCallback(() => {
-    refreshClusters(); refreshLibraryTotal(); refreshTags(); setItemsReloadKey(k => k + 1);
-  }, [refreshClusters, refreshLibraryTotal, refreshTags]);
+    setLibraryRevision(k => k + 1);
+    setItemsReloadKey(k => k + 1);
+  }, []);
   const savedLibraryAssets = () => { saved(); setGenerationQueueRefreshKey(k => k + 1); };
   const trackGalleryTitle = useGalleryTitleUpdates(itemId => {
     setItemsReloadKey(k => k + 1);
@@ -308,8 +327,8 @@ export default function App() {
   });
   const clearSelection = () => setSelectedItemIds(new Set());
   const exitSelectionMode = () => { setBatchActionDialog(undefined); setSelectionActionsOpen(false); setSelectionMode(false); clearSelection(); };
-  const deleted = () => { setDetailId(undefined); setEditing(undefined); setFocusedGenerationJobId(undefined); exitSelectionMode(); refreshClusters(); refreshLibraryTotal(); refreshTags(); setItemsReloadKey(k => k + 1); setGenerationQueueRefreshKey(k => k + 1); };
-  const refreshAfterBatch = () => { refreshClusters(); refreshLibraryTotal(); refreshTags(); setItemsReloadKey(k => k + 1); setGenerationQueueRefreshKey(k => k + 1); };
+  const deleted = () => { setDetailId(undefined); setEditing(undefined); setFocusedGenerationJobId(undefined); exitSelectionMode(); saved(); setGenerationQueueRefreshKey(k => k + 1); };
+  const refreshAfterBatch = () => { saved(); setGenerationQueueRefreshKey(k => k + 1); };
   const updatePreferredLanguage = (language: PromptCopyLanguage) => {
     setPreferredLanguage(language);
     window.localStorage.setItem(PROMPT_LANGUAGE_STORAGE_KEY, language);
@@ -326,15 +345,22 @@ export default function App() {
     setDefaultAiProvider(provider);
     window.localStorage.setItem(DEFAULT_AI_PROVIDER_STORAGE_KEY, provider);
   };
+  // Only stable setters and refs: this helper is shared by the memoized
+  // navigation and detail handlers below.
   const cancelPendingEdit = () => {
-    editItemRequestRef.current += 1;
+    editItemRequestRef.current = undefined;
     setEditingItemId(undefined);
   };
+  const openItemDetail = useCallback((id: string) => {
+    // A late card edit must not open over this detail or replace its editor's draft.
+    cancelPendingEdit();
+    setDetailId(id);
+  }, []);
   const chooseFirstRunLanguage = (language: UiLanguage) => {
     updateUiLanguage(language);
     setHasChosenUiLanguage(true);
   };
-  const updateView = (nextView: ViewMode) => {
+  const updateView = useCallback((nextView: ViewMode) => {
     if (nextView === view) return;
     const run = ++viewNavigationRunRef.current;
     cancelPendingEdit();
@@ -350,7 +376,7 @@ export default function App() {
       if (viewNavigationRunRef.current === run) window.scrollTo({top:viewScroll.current[nextView] || 0,behavior:'instant'});
     });
     window.localStorage.setItem(VIEW_STORAGE_KEY, nextView);
-  };
+  }, [view]);
   const updateSort = (nextSort: ItemSortMode) => {
     setSort(nextSort);
     setQ(current => removeSearchSortOperator(current));
@@ -363,6 +389,18 @@ export default function App() {
     const copied = await copyTextToClipboard(text);
     showCopyToast(copied);
   }, [preferredLanguage, showCopyToast]);
+  // The live conversation stays mounted between views. Library searches
+  // shouldn't invalidate its history or the callbacks of every result card.
+  const openAgentSettings = useCallback(() => {
+    setFocusConfigProviders(false);
+    setConfigSection('agent');
+    setConfigOpen(true);
+  }, []);
+  const openAgentJob = useCallback((id: string) => {
+    setFocusedGenerationJobId(id);
+    updateView('gallery');
+  }, [updateView]);
+  const refreshJobs = useCallback(() => setGenerationQueueRefreshKey(value => value + 1), []);
   const queryPending = q !== debouncedQ;
   const currentScopeSettled = !initialLoading && !queryPending && !loading && dataScopeMatches;
   const contentLoading = initialLoading
@@ -457,21 +495,21 @@ export default function App() {
   const batchAddTagsSelected = () => { setSelectionActionsOpen(false); setBatchActionDialog('tags'); };
   const batchMoveSelected = () => { setSelectionActionsOpen(false); setBatchActionDialog('move'); };
   const editSummary = useCallback(async (item: { id: string }) => {
-    if (editingItemId === item.id) return;
-    const requestId = editItemRequestRef.current + 1;
-    editItemRequestRef.current = requestId;
+    if (editItemRequestRef.current?.id === item.id) return;
+    const request = { id: item.id };
+    editItemRequestRef.current = request;
     setEditingItemId(item.id);
     try {
       const full = await api.item(item.id);
-      if (editItemRequestRef.current !== requestId) return;
+      if (editItemRequestRef.current !== request) return;
       setEditing(full);
       setEditorOpen(true);
     } catch {
-      if (editItemRequestRef.current === requestId) setToast({ title: t('loadFailed'), tone: 'error' });
+      if (editItemRequestRef.current === request) setToast({ title: t('loadFailed'), tone: 'error' });
     } finally {
-      if (editItemRequestRef.current === requestId) setEditingItemId(undefined);
+      if (editItemRequestRef.current === request) cancelPendingEdit();
     }
-  }, [editingItemId, t]);
+  }, [t]);
   const showManagementActions = !isDemoMode && view === 'cards';
   const drawerModalOpen = filtersOpen || configOpen;
   const blockingModalOpen = !hasChosenUiLanguage || Boolean(detailId || editorOpen || quickCaptureOpen || batchActionDialog || galleryQueueOpen || trashOpen);
@@ -518,13 +556,13 @@ export default function App() {
           <button type="button" className="secondary" onClick={() => setItemsReloadKey(key => key + 1)}>{t('retry')}</button>
         </div>
       )}
-      {(!error || localizedData.items.length > 0) && (libraryView.current === 'explore'
-        ? <ExploreView t={t} clusters={localizedClusters} items={localizedData.items} total={localizedData.total} hasActiveSearch={Boolean(parsedSearchQuery.q.trim())} searchQuery={parsedSearchQuery.q} loading={contentLoading || refreshing} sort={activeSort} onSort={updateSort} onOpenCollection={selectCluster} onOpen={setDetailId} onCopyPrompt={copyPrompt} onAdd={isDemoMode ? undefined : openNewItemEditor} hasMore={dataScopeMatches && hasMore} loadingMore={loadingMore} loadMoreError={loadMoreError} onLoadMore={loadMore} />
-        : <CardsView t={t} items={localizedData.items} loading={contentLoading || refreshing} emptyMode={emptyMode} total={localizedData.total} sort={activeSort} onSort={updateSort} clusterName={localizedClusterName(selectedCluster, uiLanguage)} hasActiveSearch={Boolean(parsedSearchQuery.q.trim())} onClearCluster={clearCluster} onOpen={setDetailId} onFavorite={isDemoMode ? undefined : favorite} onEdit={isDemoMode ? undefined : editSummary} editingItemId={editingItemId} onToggleSelection={selectionMode ? toggleSelectedItem : undefined} selectedIds={selectedItemIds} onCopyPrompt={copyPrompt} onAdd={isDemoMode ? undefined : openNewItemEditor} onOpenConfig={openConfig} hasMore={dataScopeMatches && hasMore} loadingMore={loadingMore} loadMoreError={loadMoreError} onLoadMore={loadMore} />)}
+      {libraryVisited && (!error || localizedData.items.length > 0) && (libraryView.current === 'explore'
+        ? <ExploreView t={t} clusters={localizedClusters} items={localizedData.items} total={localizedData.total} hasActiveSearch={Boolean(parsedSearchQuery.q.trim())} searchQuery={parsedSearchQuery.q} loading={contentLoading || refreshing} sort={activeSort} onSort={updateSort} onOpenCollection={selectCluster} onOpen={openItemDetail} onCopyPrompt={copyPrompt} onAdd={isDemoMode ? undefined : openNewItemEditor} hasMore={dataScopeMatches && hasMore} loadingMore={loadingMore} loadMoreError={loadMoreError} onLoadMore={loadMore} />
+        : <CardsView t={t} items={localizedData.items} loading={contentLoading || refreshing} emptyMode={emptyMode} total={localizedData.total} sort={activeSort} onSort={updateSort} clusterName={localizedClusterName(selectedCluster, uiLanguage)} hasActiveSearch={Boolean(parsedSearchQuery.q.trim())} onClearCluster={clearCluster} onOpen={openItemDetail} onFavorite={isDemoMode ? undefined : favorite} onEdit={isDemoMode ? undefined : editSummary} editingItemId={editingItemId} onToggleSelection={selectionMode ? toggleSelectedItem : undefined} selectedIds={selectedItemIds} onCopyPrompt={copyPrompt} onAdd={isDemoMode ? undefined : openNewItemEditor} onOpenConfig={openConfig} hasMore={dataScopeMatches && hasMore} loadingMore={loadingMore} loadMoreError={loadMoreError} onLoadMore={loadMore} />)}
     </main>
     {!isDemoMode && <>
-      <GalleryWorkspace active={view === 'gallery'} imageSettingsCommand={galleryImageSettingsCommand} onImageSettingsChange={setGalleryImageSettings} onSendToAgent={(job,intent) => {setAgentGalleryCommand({id:Date.now(),job,intent}); updateView('agent');}} queueOpen={galleryQueueOpen} onQueueOpenChange={setGalleryQueueOpen} t={t} preferences={localPreferences} libraryScope={appConfig?.library_path} command={galleryCommand} focusJobId={focusedGenerationJobId} onCloseDetail={() => setFocusedGenerationJobId(undefined)} refreshKey={generationQueueRefreshKey} configurationRevision={configurationRevision} promptVariablesEnabled={Boolean(appConfig?.features?.camelot?.percival)} promptLanguage={preferredLanguage === 'origin' ? uiLanguage : preferredLanguage} preferredProvider={defaultAiProvider} onOpenAgent={id => {setAgentFocus({id,token:Date.now()}); updateView('agent');}} onOpenSettings={openProviders} onAccepted={(id, autoTitle) => { saved(); setDetailId(id); if (autoTitle) trackGalleryTitle(id); }} onQueueChanged={() => setGenerationQueueRefreshKey(value => value + 1)} />
-      <AgentWorkspace galleryCommand={agentGalleryCommand} galleryImageSettings={galleryImageSettings} onGalleryImageSettingsChange={updateSharedImageSettings} onProfileChange={setAgentProfileId} focusConversationId={agentFocus?.id} focusToken={agentFocus?.token} active={view === 'agent'} onOpenSettings={() => { setFocusConfigProviders(false); setConfigSection('agent'); setConfigOpen(true); }} onOpenJob={id => {setFocusedGenerationJobId(id); updateView('gallery');}} onLibraryChanged={saved} onJobsChanged={() => setGenerationQueueRefreshKey(value => value + 1)} />
+      <GalleryWorkspace active={view === 'gallery'} imageSettingsCommand={galleryImageSettingsCommand} onImageSettingsChange={setGalleryImageSettings} onSendToAgent={(job,intent) => {setAgentGalleryCommand({id:Date.now(),job,intent}); updateView('agent');}} queueOpen={galleryQueueOpen} onQueueOpenChange={setGalleryQueueOpen} t={t} preferences={localPreferences} libraryScope={appConfig?.library_path} command={galleryCommand} focusJobId={focusedGenerationJobId} onCloseDetail={() => setFocusedGenerationJobId(undefined)} refreshKey={generationQueueRefreshKey} configurationRevision={configurationRevision} promptVariablesEnabled={Boolean(appConfig?.features?.camelot?.percival)} promptLanguage={preferredLanguage === 'origin' ? uiLanguage : preferredLanguage} preferredProvider={defaultAiProvider} onOpenAgent={id => {setAgentFocus({id,token:Date.now()}); updateView('agent');}} onOpenSettings={openProviders} onAccepted={(id, autoTitle) => { saved(); openItemDetail(id); if (autoTitle) trackGalleryTitle(id); }} onQueueChanged={() => setGenerationQueueRefreshKey(value => value + 1)} />
+      <AgentWorkspace galleryCommand={agentGalleryCommand} galleryImageSettings={galleryImageSettings} onGalleryImageSettingsChange={updateSharedImageSettings} onProfileChange={setAgentProfileId} focusConversationId={agentFocus?.id} focusToken={agentFocus?.token} active={view === 'agent'} onOpenSettings={openAgentSettings} onOpenJob={openAgentJob} onLibraryChanged={saved} onJobsChanged={refreshJobs} />
     </>}
     </div>
     {view === 'cards' && selectionMode && !isDemoMode && (
@@ -593,7 +631,7 @@ export default function App() {
       </div>
     )}
     {trashOpen && !isDemoMode && <TrashModal uiLanguage={uiLanguage} onClose={() => setTrashOpen(false)} onChanged={savedLibraryAssets} />}
-    {detailId && <ItemDetailModal key={detailId} t={t} id={detailId} titleRefreshKey={titleUpdates[detailId] || 0} uiLanguage={uiLanguage} preferredLanguage={preferredLanguage} clusters={localizedClusters} tags={tags} onClose={closeItemDetail} onCopyPrompt={showCopyToast} onChanged={saved} onDelete={isDemoMode ? undefined : deleteDetail} onOpenItem={setDetailId} onGenerate={openGenerationFromDetail} onEdit={(item) => { closeItemDetail(); setEditing(item); setEditorOpen(true); }} showMutations={!isDemoMode} showManagementActions={showManagementActions} canGenerate={!isDemoMode} />}
+    {detailId && <ItemDetailModal key={detailId} t={t} id={detailId} titleRefreshKey={titleUpdates[detailId] || 0} uiLanguage={uiLanguage} preferredLanguage={preferredLanguage} clusters={localizedClusters} tags={tags} onClose={closeItemDetail} onCopyPrompt={showCopyToast} onChanged={saved} onDelete={isDemoMode ? undefined : deleteDetail} onOpenItem={openItemDetail} onGenerate={openGenerationFromDetail} onEdit={(item) => { closeItemDetail(); setEditing(item); setEditorOpen(true); }} showMutations={!isDemoMode} showManagementActions={showManagementActions} canGenerate={!isDemoMode} />}
     {toast && <div className={`toast copy-toast elegant-toast ${toast.tone}${toastClosing ? ' is-closing' : ''}`} role="status"><span className="toast-icon">{toast.tone === 'success' ? <Check size={16} /> : <XCircle size={16} />}</span><span className="toast-title">{toast.title}</span></div>}
     {!isDemoMode && <QuickCaptureModal open={quickCaptureOpen} uiLanguage={uiLanguage} onClose={() => setQuickCaptureOpen(false)} onSaved={saved} onFullEditor={item => { setQuickCaptureOpen(false); setEditing(item); setEditorOpen(true); }} />}
     {editorOpen && <ItemEditorModal t={t} item={editing} clusters={localizedClusters} tags={tags} defaultAiProvider={defaultAiProvider} onClose={() => setEditorOpen(false)} onSaved={savedLibraryAssets} onDeleted={deleted} allowDelete={showManagementActions} />}

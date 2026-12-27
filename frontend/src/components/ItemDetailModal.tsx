@@ -88,14 +88,14 @@ function InlineEditableField({
   value: string;
   placeholder?: string;
   inputList?: string;
-  onCommit: (value: string) => void;
+  onCommit: (value: string) => Promise<boolean | undefined>;
   editable?: boolean;
   children?: ReactNode;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(value);
   useEffect(() => { if (!editing) setDraft(value); }, [value, editing]);
-  const confirm = () => { onCommit(draft); setEditing(false); };
+  const confirm = async () => { if (await onCommit(draft)) setEditing(false); };
   const cancel = () => { setDraft(value); setEditing(false); };
   if (editing && editable) {
     return (
@@ -141,13 +141,13 @@ function InlineEditableTextArea({
   className: string;
   value: string;
   placeholder?: string;
-  onCommit: (value: string) => void;
+  onCommit: (value: string) => Promise<boolean | undefined>;
   editable?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(value);
   useEffect(() => { if (!editing) setDraft(value); }, [value, editing]);
-  const confirm = () => { onCommit(draft); setEditing(false); };
+  const confirm = async () => { if (await onCommit(draft)) setEditing(false); };
   const cancel = () => { setDraft(value); setEditing(false); };
   if (editing && editable) {
     return (
@@ -222,14 +222,16 @@ export default function ItemDetailModal({
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [lang, setLang] = useState<string>(preferredLanguage);
   const [addingTag, setAddingTag] = useState(false);
-  const [inlineMutationBusy, setInlineMutationBusy] = useState(false);
+  const [mutation, setMutation] = useState<'save' | 'delete'>();
   const inlineMutationBusyRef = useRef(false);
-  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [saveError, setSaveError] = useState('');
   const [tagQuery, setTagQuery] = useState('');
   const [editingPromptLanguage, setEditingPromptLanguage] = useState<string>();
   const [promptDraft, setPromptDraft] = useState('');
   const [selectedImageId, setSelectedImageId] = useState<string>();
   const [isClosing, setIsClosing] = useState(false);
+  const inlineMutationBusy = Boolean(mutation) || isClosing;
+  const deleteBusy = inlineMutationBusy || !onDelete;
   const [isHeroFullscreen, setIsHeroFullscreen] = useState(false);
   const lastDefaultPromptKeyRef = useRef('');
   const heroImageRef = useRef<HTMLImageElement | null>(null);
@@ -242,7 +244,7 @@ export default function ItemDetailModal({
   const openerRef = useRef<HTMLElement | null>(null);
 
   const handleClose = () => {
-    if (isClosing) return;
+    if (isClosing || mutation === 'delete') return;
     setIsClosing(true);
     const opener = openerRef.current;
     const delay = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 180;
@@ -340,7 +342,6 @@ export default function ItemDetailModal({
   }, [isHeroFullscreen]);
 
   const displayLanguages = [...new Set([...promptDisplayOrder, ...(item?.prompts.map(prompt => prompt.language) || [])])];
-  const [promptSaveError, setPromptSaveError] = useState('');
   const availablePromptRecords = useMemo(() => {
     if (!item) return [];
     return [...new Set([...promptDisplayOrder, ...item.prompts.map(prompt => prompt.language)])]
@@ -393,43 +394,47 @@ export default function ItemDetailModal({
   const fallbackLanguage = preferredLanguage === 'origin' ? resolveInitialPromptLanguage(item?.prompts || [], preferredLanguage) : preferredLanguage;
   const resolvedPrompt = resolvePromptRecord(availablePromptRecords, lang, fallbackLanguage);
   const copyText = prompt?.text || resolvedPrompt?.text || resolvePromptText(item?.prompts, preferredLanguage, displayTitle || item?.title || '');
-  const toggleFavorite = () => {
-    if (!item) return;
-    api.favorite(item.id).then(updated => { setItem(updated); onChanged(); });
-  };
-  const commitInlineUpdate = async (payload: Record<string, unknown>) => {
+  // Both endpoints return a complete item. Serialize writes so a late snapshot
+  // cannot erase a newer tag or prompt before the next edit.
+  const runMutation = async (write: (current: ItemDetail) => Promise<ItemDetail | void>, kind: 'save' | 'title' | 'delete' = 'save') => {
     if (!item || inlineMutationBusyRef.current) return;
+    if (isClosing) return;
     inlineMutationBusyRef.current = true;
-    setInlineMutationBusy(true);
+    setMutation(kind === 'delete' ? 'delete' : 'save');
+    setSaveError('');
     try {
-      const updated = await api.updateItem(item.id, payload);
-      setItem(updated);
-      onChanged();
+      const updated = await write(item);
+      if (updated) {
+        // A background naming job may have finished during this unrelated write.
+        setItem(current => {
+          if (current?.id !== updated.id) return current;
+          return kind !== 'title' && current.title !== item.title && updated.title === item.title
+            ? { ...updated, title: current.title } : updated;
+        });
+        onChanged();
+      }
+      return true;
+    } catch {
+      setSaveError(t(kind === 'delete' ? 'deleteFailed' : 'saveFailed'));
     } finally {
       inlineMutationBusyRef.current = false;
-      setInlineMutationBusy(false);
+      setMutation(undefined);
     }
   };
-  const handleDelete = async () => {
-    if (!item || deleteBusy) return;
-    setDeleteBusy(true);
-    try {
-      await onDelete?.(item);
-    } finally {
-      setDeleteBusy(false);
-    }
+  const toggleFavorite = () => runMutation(current => api.favorite(current.id));
+  const commitInlineUpdate = (payload: Record<string, unknown>) =>
+    runMutation(current => api.updateItem(current.id, payload), 'title' in payload ? 'title' : 'save');
+  const handleDelete = () => runMutation(async current => { await onDelete?.(current); }, 'delete');
+  const openEditor = () => {
+    if (item && !inlineMutationBusyRef.current && !isClosing) onEdit(item);
   };
   const handleCopyPrompt = async (text = copyText) => {
     const copied = await copyTextToClipboard(text);
     onCopyPrompt(copied);
   };
-  const commitPrompt = async (language: string, text: string) => {
-    if (!item) return;
-    const prompts = mergeEditorPrompts(item.prompts, { [language]: text }, {}, resolveOriginalPrompt(item.prompts)?.language || language);
-    await commitInlineUpdate({ prompts });
-  };
   const startPromptEdit = (language: string, text: string) => {
-    setPromptSaveError('');
+    if (inlineMutationBusyRef.current) return;
+    setSaveError('');
     setEditingPromptLanguage(language);
     setPromptDraft(text);
   };
@@ -438,24 +443,20 @@ export default function ItemDetailModal({
     setPromptDraft('');
   };
   const confirmPromptEdit = async () => {
-    if (!editingPromptLanguage || inlineMutationBusyRef.current) return;
-    try {
-      await commitPrompt(editingPromptLanguage, promptDraft);
-      cancelPromptEdit();
-    } catch (error) {
-      setPromptSaveError(error instanceof Error ? error.message : t('saveFailed'));
-    }
+    if (!item || !editingPromptLanguage || inlineMutationBusyRef.current) return;
+    const prompts = mergeEditorPrompts(item.prompts, { [editingPromptLanguage]: promptDraft }, {}, resolveOriginalPrompt(item.prompts)?.language || editingPromptLanguage);
+    if (await commitInlineUpdate({ prompts })) cancelPromptEdit();
   };
   const unlinkTag = (tagName: string) => {
     if (!item) return;
     commitInlineUpdate({ tags: item.tags.filter(tag => tag.name !== tagName).map(tag => tag.name) });
   };
-  const addTag = (tagName: string) => {
+  const addTag = async (tagName: string) => {
     if (!item) return;
     const nextTag = tagName.trim();
     if (!nextTag) return;
     const nextTags = Array.from(new Set([...item.tags.map(tag => tag.name), nextTag]));
-    commitInlineUpdate({ tags: nextTags });
+    if (!(await commitInlineUpdate({ tags: nextTags }))) return;
     setAddingTag(false);
     setTagQuery('');
   };
@@ -550,20 +551,20 @@ export default function ItemDetailModal({
                   <div className="placeholder hero-image">{t('noImage')}</div>
                 )}
                 <div className="mobile-hero-actions" aria-label={t('itemActions')}>
-                  <button className="modal-icon-button mobile-hero-close" onClick={handleClose} aria-label={t('close')}>
+                  <button className="modal-icon-button mobile-hero-close" onClick={handleClose} disabled={mutation === 'delete'} aria-label={t('close')}>
                     <X size={20} strokeWidth={2.25} />
                   </button>
                   {(selectedImage || showMutations) && (
                     <span className="mobile-hero-primary-actions">
                        {selectedImage && <a className="modal-icon-button download-button" href={mediaUrl(selectedImage.original_path || imageHeroPath(selectedImage))} download={downloadFileName(displayTitle || item.title, selectedImage?.original_path || imageHeroPath(selectedImage))} aria-label={t('download')} title={t('download')}><Download size={18} /></a>}
-                      {allowManagementActions && <button className="modal-icon-button favorite-button" onClick={toggleFavorite} aria-label={item.favorite ? t('saved') : t('favorite')}>
+                      {allowManagementActions && <button className="modal-icon-button favorite-button" onClick={toggleFavorite} disabled={inlineMutationBusy} aria-label={item.favorite ? t('saved') : t('favorite')}>
                         <Heart size={18} fill={item.favorite ? 'currentColor' : 'none'} />
                       </button>}
-                      {showMutations && <button className="modal-icon-button edit-button" onClick={() => onEdit(item)} aria-label={t('edit')}>
+                      {showMutations && <button className="modal-icon-button edit-button" onClick={openEditor} disabled={inlineMutationBusy} aria-label={t('edit')}>
                         <Pencil size={18} />
                       </button>}
                       {allowManagementActions && <details className="detail-more-actions"><summary className="modal-icon-button" tabIndex={0} aria-label={t('moreActions')} title={t('moreActions')}><Ellipsis size={18} /></summary><button type="button" className="detail-delete-button" onClick={handleDelete} disabled={deleteBusy}><Trash2 size={18} />{t('deleteReference')}</button></details>}
-                       {showMutations && canGenerate && <button className="modal-icon-button mobile-generate-variant-button" onClick={() => onGenerate(item, selectedImage?.id)} aria-label={t('generateVariant')} title={t('generateVariant')}>
+                       {showMutations && canGenerate && <button className="modal-icon-button mobile-generate-variant-button" onClick={() => onGenerate(item, selectedImage?.id)} disabled={inlineMutationBusy} aria-label={t('generateVariant')} title={t('generateVariant')}>
                          <Plus size={18} />
                          <span className="mobile-generate-variant-label">{t('generate')}</span>
                       </button>}
@@ -592,20 +593,21 @@ export default function ItemDetailModal({
               <aside className="detail-side">
                 <div className="detail-side-actions">
                   <span className="detail-side-primary-actions">
-                     {showMutations && canGenerate && <button className="secondary generate-variant-button" onClick={() => onGenerate(item, selectedImage?.id)} aria-label={t('generateVariant')} title={t('generateVariant')}>{t('generate')}</button>}
+                     {showMutations && canGenerate && <button className="secondary generate-variant-button" onClick={() => onGenerate(item, selectedImage?.id)} disabled={inlineMutationBusy} aria-label={t('generateVariant')} title={t('generateVariant')}>{t('generate')}</button>}
                      {selectedImage && <a className="modal-icon-button download-button" href={mediaUrl(selectedImage.original_path || imageHeroPath(selectedImage))} download={downloadFileName(displayTitle || item.title, selectedImage?.original_path || imageHeroPath(selectedImage))} aria-label={t('download')} title={t('download')}><Download size={18} /></a>}
-                    {allowManagementActions && <button className="modal-icon-button favorite-button" onClick={toggleFavorite} aria-label={item.favorite ? t('saved') : t('favorite')}>
+                    {allowManagementActions && <button className="modal-icon-button favorite-button" onClick={toggleFavorite} disabled={inlineMutationBusy} aria-label={item.favorite ? t('saved') : t('favorite')}>
                       <Heart size={18} fill={item.favorite ? 'currentColor' : 'none'} />
                     </button>}
-                    {showMutations && <button className="modal-icon-button edit-button" onClick={() => onEdit(item)} aria-label={t('edit')}>
+                    {showMutations && <button className="modal-icon-button edit-button" onClick={openEditor} disabled={inlineMutationBusy} aria-label={t('edit')}>
                       <Pencil size={18} />
                     </button>}
                     {allowManagementActions && <details className="detail-more-actions"><summary className="modal-icon-button" tabIndex={0} aria-label={t('moreActions')} title={t('moreActions')}><Ellipsis size={18} /></summary><button type="button" className="detail-delete-button" onClick={handleDelete} disabled={deleteBusy}><Trash2 size={18} />{t('deleteReference')}</button></details>}
                   </span>
-                  <button className="modal-icon-button close" onClick={handleClose} aria-label={t('close')}>
+                  <button className="modal-icon-button close" onClick={handleClose} disabled={mutation === 'delete'} aria-label={t('close')}>
                     <X size={20} strokeWidth={2.25} />
                   </button>
                 </div>
+                {saveError && <p className="form-error" role="alert">{saveError}</p>}
                 <InlineEditableField t={t} className="collection-inline-edit" value={item.cluster?.name || ''} placeholder={t('unclustered')} inputList="detail-collection-suggestions" onCommit={value => commitInlineUpdate({ cluster_name: value.trim() || null })} editable={allowManagementActions && !inlineMutationBusy}>
                   <datalist id="detail-collection-suggestions">
                     {clusters.map(collection => <option key={collection.id} value={collection.name} />)}
@@ -643,7 +645,7 @@ export default function ItemDetailModal({
                               return (
                                 <button
                                   type="button"
-                                  role="tab"
+                                  role="tab" disabled={inlineMutationBusy}
                                   aria-selected={lang === promptLanguage}
                                   className={`prompt-language-tab ${lang === promptLanguage ? 'active' : ''} ${isOriginalPrompt ? 'is-original' : ''}`}
                                   onClick={() => { setLang(promptLanguage); cancelPromptEdit(); }}
@@ -660,17 +662,16 @@ export default function ItemDetailModal({
                             <button type="button" className="prompt-copy-icon" onClick={() => handleCopyPrompt(prompt?.text || '')} aria-label={t('copyPrompt')} disabled={!prompt?.text}>
                               <Copy size={15} />
                             </button>
-                            {allowManagementActions && <button type="button" className="prompt-edit-icon" onClick={() => startPromptEdit(lang, prompt?.text || '')} aria-label={t('edit')}>
+                            {allowManagementActions && <button type="button" className="prompt-edit-icon" disabled={inlineMutationBusy} onClick={() => startPromptEdit(lang, prompt?.text || '')} aria-label={t('edit')}>
                               <Pencil size={15} />
                             </button>}
                           </span>
                         </header>
                         <div className="prompt-panel-body">
-                          {promptSaveError && <p role="alert">{promptSaveError}</p>}
                           {allowManagementActions && editingPromptLanguage === lang ? (
                             <>
                               <textarea
-                                className="prompt-edit-textarea"
+                                className="prompt-edit-textarea" disabled={inlineMutationBusy}
                                 value={promptDraft}
                                 placeholder={t('promptText')}
                                 autoFocus
@@ -681,8 +682,8 @@ export default function ItemDetailModal({
                                 }}
                               />
                               <span className="prompt-edit-controls">
-                                 <button type="button" className="inline-edit-confirm" onClick={confirmPromptEdit} aria-label={t('confirmEdit')}><Check size={14} /></button>
-                                 <button type="button" className="inline-edit-cancel" onClick={cancelPromptEdit} aria-label={t('cancelEdit')}><X size={14} /></button>
+                                 <button type="button" className="inline-edit-confirm" disabled={inlineMutationBusy} onClick={confirmPromptEdit} aria-label={t('confirmEdit')}><Check size={14} /></button>
+                                 <button type="button" className="inline-edit-cancel" disabled={inlineMutationBusy} onClick={cancelPromptEdit} aria-label={t('cancelEdit')}><X size={14} /></button>
                               </span>
                             </>
                           ) : (
@@ -700,17 +701,17 @@ export default function ItemDetailModal({
 
                 <div className="tags detail-tags">
                   {item.tags.map(tag => (
-                     <span className="detail-tag-chip" key={tag.id}>#{tag.name}{allowManagementActions && <button type="button" className="tag-unlink-button" onClick={() => unlinkTag(tag.name)} aria-label={t('removeTag').replace('${tag}', tag.name)}><X size={12} /></button>}</span>
+                     <span className="detail-tag-chip" key={tag.id}>#{tag.name}{allowManagementActions && <button type="button" className="tag-unlink-button" disabled={inlineMutationBusy} onClick={() => unlinkTag(tag.name)} aria-label={t('removeTag').replace('${tag}', tag.name)}><X size={12} /></button>}</span>
                   ))}
                   {allowManagementActions && (addingTag ? (
                     <span className="tag-add-popover">
-                      <input className="tag-add-input" autoFocus value={tagQuery} onChange={event => setTagQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') addTag(tagQuery); if (event.key === 'Escape') setAddingTag(false); }} placeholder={t('tags')} />
-                      <button type="button" className="inline-edit-confirm" onClick={() => addTag(tagQuery)}><Check size={12} /></button>
-                      <button type="button" className="inline-edit-cancel" onClick={() => setAddingTag(false)}><X size={12} /></button>
-                      {filteredTagSuggestions.length > 0 && <span className="tag-add-suggestions">{filteredTagSuggestions.map(tag => <button type="button" key={tag.id} onClick={() => addTag(tag.name)}>#{tag.name}</button>)}</span>}
+                      <input className="tag-add-input" disabled={inlineMutationBusy} autoFocus value={tagQuery} onChange={event => setTagQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') addTag(tagQuery); if (event.key === 'Escape') setAddingTag(false); }} placeholder={t('tags')} />
+                      <button type="button" className="inline-edit-confirm" disabled={inlineMutationBusy} onClick={() => addTag(tagQuery)}><Check size={12} /></button>
+                      <button type="button" className="inline-edit-cancel" disabled={inlineMutationBusy} onClick={() => setAddingTag(false)}><X size={12} /></button>
+                      {filteredTagSuggestions.length > 0 && <span className="tag-add-suggestions">{filteredTagSuggestions.map(tag => <button type="button" key={tag.id} disabled={inlineMutationBusy} onClick={() => addTag(tag.name)}>#{tag.name}</button>)}</span>}
                     </span>
                   ) : (
-                    <button type="button" className="add-tag-chip" onClick={() => setAddingTag(true)} aria-label={t('tags')}><Plus size={14} /></button>
+                    <button type="button" className="add-tag-chip" disabled={inlineMutationBusy} onClick={() => setAddingTag(true)} aria-label={t('tags')}><Plus size={14} /></button>
                   ))}
                 </div>
               </aside>

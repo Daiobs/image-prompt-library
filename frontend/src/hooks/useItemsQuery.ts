@@ -11,7 +11,7 @@ type QueryScope = {
   sort: ItemSortMode;
 };
 
-export function useItemsQuery(q: string, clusterId?: string, tag?: string, viewLimit = 100, reloadKey = 0, sort: ItemSortMode = DEFAULT_ITEM_SORT) {
+export function useItemsQuery(q: string, clusterId?: string, tag?: string, viewLimit = 100, reloadKey = 0, sort: ItemSortMode = DEFAULT_ITEM_SORT, enabled = true) {
   const [data, setData] = useState<ItemList>({ items: [], total: 0, limit: viewLimit, offset: 0 });
   const [dataScope, setDataScope] = useState<QueryScope>({ q: '', clusterId: undefined, tag: undefined, viewLimit, sort });
   const [loading, setLoading] = useState(false);
@@ -27,6 +27,7 @@ export function useItemsQuery(q: string, clusterId?: string, tag?: string, viewL
   const requestRef = useRef({ epoch: 0, scopeKey: '', ready: false, busy: false, nextOffset: 0, total: 0 });
 
   useEffect(() => {
+    if (!enabled) return;
     let cancelled = false;
     const request = { epoch: requestRef.current.epoch + 1, scopeKey, ready: false, busy: false, nextOffset: 0, total: 0 };
     requestRef.current = request;
@@ -84,7 +85,7 @@ export function useItemsQuery(q: string, clusterId?: string, tag?: string, viewL
       });
 
     return () => { cancelled = true; request.ready = false; request.epoch += 1; };
-  }, [q, clusterId, tag, viewLimit, reloadKey, sort, scopeKey, queryKey]);
+  }, [enabled, q, clusterId, tag, viewLimit, reloadKey, sort, scopeKey, queryKey]);
 
   const loadMore = useCallback(async () => {
     const request = requestRef.current;
