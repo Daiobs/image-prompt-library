@@ -1124,12 +1124,15 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
   const { imageConfig, params, sizeMode } = draft;
   const referenceDisabled = draftLocked || uploading || handoffBusy || inFlight;
   const retryDisabled = referenceDisabled || !imageReady || incompatibleImageSelection;
-  // Text patches and typing leave result cards intact. Rebuild them on branch,
-  // media, action or recipe changes so every click sees the current inputs.
+  // Text deltas replace the current round's responseOutput as well as its
+  // message. Only the visible output and retry IDs affect which cards we need.
+  const visibleResultIds = useMemo(() => resultJobs?.length && JSON.stringify(
+    rounds.flatMap(round => [...round.outputTaskIds, ...(round.retryTaskIds || [])]),
+  ), [rounds, resultJobs?.length]);
   const resultCards = useMemo(() => {
     const cards = new Map<string, ReactNode>();
-    if (!conversationId || !resultJobs?.length) return cards;
-    const ids = new Set(rounds.flatMap(round => [...round.outputTaskIds, ...(round.retryTaskIds || [])]));
+    if (!conversationId || !resultJobs || !visibleResultIds) return cards;
+    const ids = new Set<string>(JSON.parse(visibleResultIds));
     const images = new Map(resultImages?.map(image => [image.id, image]));
     const onRecovered = () => {
       onJobsChanged?.();
@@ -1154,7 +1157,7 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
             onReceipt={value => void retryAccepted(value, conversationId)} /> : undefined} />);
     }
     return cards;
-  }, [active, conversationId, rounds, resultJobs, resultImages, config, imageConfig, params, sizeMode,
+  }, [active, conversationId, visibleResultIds, resultJobs, resultImages, config, imageConfig, params, sizeMode,
     referenceDisabled, retryDisabled, addResultReference, retryAccepted, activeIdRef, applySnapshot,
     onOpenJob, onLibraryChanged, onJobsChanged, setError]);
   return <section className={`agent-workspace ${collapsed ? 'sidebar-collapsed' : ''}`} aria-label="Agent 创作工作区" hidden={!active}>

@@ -202,6 +202,45 @@ def test_stop_during_native_progress_keeps_only_the_terminal_in_hand(repo, monke
         assert not files
 
 
+@pytest.mark.parametrize("case", ["completed", "next-chunk", "active-conflict"])
+def test_native_progress_cancelled_between_creation_and_claim(repo, monkeypatch, case):
+    start(repo, native=True)
+    item = image_result()
+    events = [{"type": "response.output_item.done", "item": item}, terminal([item])]
+    frames = [("data: " + json.dumps(event) + "\n\n").encode() for event in events]
+    calls, reads = raced_delivery(monkeypatch, None, lambda: None, wire="sse",
+                                  frames=frames if case == "next-chunk" else [b"".join(frames)])
+    mark_running = type(repo.jobs).mark_running
+
+    def cancel_before_claim(jobs, job_id, **kwargs):
+        if case == "active-conflict":
+            jobs.cancel_job(job_id)
+        else:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(execution.stop_request, repo.library, "request").result(timeout=10)
+        return mark_running(jobs, job_id, **kwargs)
+
+    monkeypatch.setattr(type(repo.jobs), "mark_running", cancel_before_claim)
+    if case == "active-conflict":
+        with pytest.raises(GenerationJobConflict):
+            execution.call_responses(repo, "request", 1, {})
+        assert not repo.request("request")["stop_requested"]
+    else:
+        run_once(repo)
+        assert repo.request("request")["state"] == "stopped"
+    assert len(calls) == len(reads) == job_count(repo) == 1
+    jid, = repo.request("request")["round"]["outputTaskIds"]
+    job = repo.jobs.get_job(jid)
+    assert job.status == "cancelled" and not job.result_path
+    folder = repo.library / "generation-results" / jid
+    if case == "completed":
+        assert (folder / "native-final.json").is_file()
+        assert next(folder.glob("result-*")).read_bytes() == image_bytes()
+        assert jid in repo.jobs.recover_local_results()["blocked"]
+    else:
+        assert not list(folder.glob("*"))
+
+
 @pytest.mark.parametrize("child", [False, True])
 @pytest.mark.parametrize("case", ["joined", "sparse", "separate", "first", "failed", "unfinished", "prefix", "implicit"])
 def test_stop_only_inspects_complete_sse_frames_already_delivered(repo, monkeypatch, child, case):

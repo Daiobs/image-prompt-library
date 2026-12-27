@@ -191,6 +191,64 @@ def test_windows_real_reader_only_retries_publication(archive, tmp_path, monkeyp
 
 
 @windows
+@pytest.mark.parametrize("change", ["none", "original", "draft", "extra", "hardlink", "oversize"])
+def test_windows_retry_requires_the_verified_payload_after_migration(tmp_path, monkeypatch, change):
+    from backend.services.import_drafts import ImportDraftRepository
+    from test_import_atomicity import image_bytes, payload, stage
+
+    source = tmp_path / "source"
+    original = "originals/nested/item.png"
+    with monkeypatch.context() as legacy:
+        legacy.setattr(db, "MIGRATIONS", db.MIGRATIONS[:21])
+        drafts = ImportDraftRepository(source)
+        relative = stage(source, "pending/input.png", image_bytes())
+        drafts.create_draft(payload([relative]))
+        (source / original).parent.mkdir(parents=True)
+        (source / original).write_bytes(image_bytes())
+        archive = backup_library(source, tmp_path / "library.tar.gz")
+    active = _active(tmp_path)
+    replace = os.replace
+    attempts = []
+
+    def move(src, dst):
+        if dst != active or src.name != "library":
+            return replace(src, dst)
+        path = src / (relative if change == "draft" else original)
+        before = path.stat()
+        with path.open("r+b") as writer:
+            with pytest.raises(PermissionError) as denied:
+                replace(src, dst)
+            assert denied.value.winerror in {5, 32}
+            attempts.append("denied")
+            if change == "extra":
+                path.with_name("unverified").write_bytes(b"unexpected")
+            elif change == "hardlink":
+                os.link(path, source / "link")
+            elif change == "oversize":
+                writer.truncate(before.st_size + 1)
+            elif change in {"original", "draft"}:
+                writer.write(b"BAD!")
+        # An in-place edit can preserve both size and timestamp.
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        raise denied.value
+
+    monkeypatch.setattr(os, "replace", move)
+    if change == "none":
+        assert restore_library(archive, active, confirm=True) == active
+        assert (active / relative).read_bytes() == (active / original).read_bytes() == image_bytes()
+        with db.connect(active) as conn:
+            assert archives._migration_ledger(conn) == db.MIGRATIONS
+        assert (archives.LAST_PRESERVED_PATH / "original").read_bytes() == b"previous"
+    else:
+        monkeypatch.setattr(os, "rename", lambda *_: pytest.fail("attempted to publish changed files"))
+        with pytest.raises(LibraryArchiveError, match="rolled back"):
+            restore_library(archive, active, confirm=True)
+        assert (active / "original").read_bytes() == b"previous"
+    assert attempts == ["denied"]
+    assert not list(tmp_path.glob(".active.restore-*"))
+
+
+@windows
 @pytest.mark.parametrize("change", ["source", "parent", "target", "sidecar", "database"])
 def test_windows_changed_paths_prevent_another_rename(archive, tmp_path, monkeypatch, change):
     active = tmp_path / "active"

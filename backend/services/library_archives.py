@@ -348,7 +348,13 @@ def _file_hash(path: Path, *, limit: int = MAX_FILE_SIZE) -> tuple[int, str]:
             handle.close()
             raise _error(f"Library file exceeds the per-file size limit: {path}")
         with handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            # A growing file must not extend the read past its checked size.
+            remaining = opened.st_size
+            while remaining:
+                chunk = handle.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise _error(f"Library file changed while it was being read: {path}")
+                remaining -= len(chunk)
                 digest.update(chunk)
             final = os.fstat(handle.fileno())
     except OSError as exc:
@@ -1686,7 +1692,41 @@ def _windows_publication_state(stage: Path, library: Path) -> tuple | None:
         return None
 
 
-def _publish_restored_copy(stage: Path, library: Path) -> None:
+def _restore_payload_matches(stage: Path, manifest: dict) -> bool:
+    """Recheck the extracted files against the verified archive before a retry."""
+    files = {Path(item["path"].removeprefix(f"{LIBRARY_PREFIX}/")): (item["size"], item["sha256"])
+             for item in manifest["files"]}
+    directories = {Path(root) for root in REQUIRED_STORAGE_ROOTS}
+    for path in files:
+        directories.update(path.parents)
+    directories.discard(Path())
+    # Only descend into expected directories. Include import staging and
+    # receipts, and reject extra files even inside a nested media directory.
+    pending = [Path()]
+    try:
+        while pending:
+            parent = pending.pop()
+            _restore_directory(stage / parent)
+            with os.scandir(stage / parent) as entries:
+                for entry in entries:
+                    relative = parent / entry.name
+                    if relative in directories:
+                        directories.remove(relative)
+                        pending.append(relative)
+                        continue
+                    expected = files.pop(relative, None)
+                    if expected is None:
+                        return False
+                    # Migrations and work holds deliberately change the DB.
+                    # Its post-validation identity is checked separately.
+                    if relative != Path("db.sqlite") and _file_hash(stage / relative, limit=expected[0]) != expected:
+                        return False
+    except (OSError, LibraryArchiveError):
+        return False
+    return not files and not directories
+
+
+def _publish_restored_copy(stage: Path, library: Path, manifest: dict) -> None:
     if not _missing(library):
         raise FileExistsError(f"Active path is no longer available: {library}")
     state = _windows_publication_state(stage, library)
@@ -1700,6 +1740,10 @@ def _publish_restored_copy(stage: Path, library: Path) -> None:
         # refuses a destination that appears after the last identity check.
         for delay in (0.01, 0.04):
             time.sleep(delay)
+            if _windows_publication_state(stage, library) != state:
+                raise
+            if not _restore_payload_matches(stage, manifest):
+                raise OSError(f"Staged restore files changed or could not be verified after {exc}") from exc
             if _windows_publication_state(stage, library) != state:
                 raise
             try:
@@ -1772,7 +1816,7 @@ def restore_library(
                     moved = True
                     _sync_directory(library.parent)
                     _require_restore_directory(stage_library, stage_identity)
-                _publish_restored_copy(stage_library, library)
+                _publish_restored_copy(stage_library, library, manifest)
                 _sync_directory(library.parent)
                 LAST_PRESERVED_PATH = preserve
             except OSError as exc:

@@ -148,8 +148,12 @@ After successful validation, restore over an existing library:
 3. leaves the preserved pre-restore library in place for manual removal after review.
 
 On a local Windows drive, a reader can briefly prevent the second rename.
-Restore can retry that rename up to twice under the same lock when the checked
-paths and database are unchanged and the destination is still vacant.
+Restore can retry that rename up to twice under the same lock. Before each
+retry it checks the staged file list, sizes and SHA-256 hashes against the
+verified archive, including pending import images. This can take time for
+large libraries. The database may have been upgraded, so restore checks its
+identity and metadata separately. A retry requires stable paths and a vacant
+destination. A changed or unreadable file stops the retry.
 It never repeats extraction, migration, or the move of the original library.
 
 If publication fails, restore attempts to put the preserved original back

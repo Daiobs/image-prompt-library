@@ -292,6 +292,8 @@ def record_native_failed_terminal(repo, job_id):
 
 
 def native_image(repo, request_id, step, item, refs, secrets=(), *, native_context=None, terminal=False, request_snapshot=None):
+    from backend.services.generation_jobs import GenerationJobConflict
+
     request = request_snapshot or repo.request(request_id)
     if not secrets:
         secrets = [repo.verified_profile(request)["api_key"]]
@@ -311,7 +313,6 @@ def native_image(repo, request_id, step, item, refs, secrets=(), *, native_conte
     if terminal and item.get('status') == 'completed' and isinstance(encoded_result,str) and encoded_result:
         from backend.services.agent_native_result_recovery import preserve_native_final
         from backend.services.generation_result_recovery import RecoveryConflict
-        from backend.services.generation_jobs import GenerationJobConflict
         # This must precede the first job/mapping INSERT and all timing or task
         # bookkeeping. A failed SQLite write cannot strand paid bytes in RAM.
         job_id = preserve_native_final(repo.library, request, step, item, native_context)
@@ -359,7 +360,13 @@ def native_image(repo, request_id, step, item, refs, secrets=(), *, native_conte
     if item.get("status") != "completed":
         if job.status == 'queued':
             repo.record_execution(request_id, phase='generating_images')
-            repo.jobs.mark_running(job.id)
+            try:
+                repo.jobs.mark_running(job.id)
+            except GenerationJobConflict:
+                # Stop may have cancelled this job since creation. Let the SSE
+                # reader retain a buffered final only if the owner was interrupted.
+                _check_active_status(repo, request_id)
+                raise
             repo.jobs.record_execution(job.id, phase='generating')
             return repo.jobs.get_job(job.id)
         return job
