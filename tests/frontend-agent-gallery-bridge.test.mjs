@@ -67,6 +67,7 @@ function harness(t, name, props = {}, options = {}) {
     '../../utils/galleryRecipe': recipe, '../../utils/compatibleRecipe': compatible,
     '../../utils/recipeInputs': references, '../../utils/generationPreferences': preferences,
     '../../utils/profileSettings': profileSettings, '../../utils/promptTemplateVariables': templates,
+    '../../utils/localPreferences': { readLocalPreferences: () => currentProps.preferences },
     '../../utils/galleryDraft': { readGalleryDraft: async () => options.draft, saveGalleryDraft: async value => { options.onSavedDraft?.(structuredClone(value)); } },
     '../../utils/clipboard': { copyTextToClipboard: async () => true }, '../../utils/imageClipboard': { copyFinalImageToClipboard: async () => { throw Error('Unexpected image copy in this harness'); } },
     '../../utils/galleryCardMeta': { galleryImageDimensions: () => undefined, galleryTaskElapsed: () => undefined },

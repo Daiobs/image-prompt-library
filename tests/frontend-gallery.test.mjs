@@ -224,6 +224,7 @@ function inputHarness(t, overrides = {}, apiOverrides = {}, environment = {}) {
     '../../utils/generationPreferences': preferences, '../../utils/recipeInputs': references, '../../utils/galleryRecipe': recipe,
     '../../utils/agentGalleryBridge': agentGalleryBridge,
     '../../utils/profileSettings': profileSettings,
+    '../../utils/localPreferences': { readLocalPreferences: environment.readLocalPreferences || (() => props.preferences) },
     '../../utils/promptTemplateVariables': templates,
     '../../utils/galleryDraft': { readGalleryDraft: environment.readGalleryDraft || (async () => undefined), saveGalleryDraft: environment.saveGalleryDraft || (async value => state.persisted.push(value)) },
     './ReferencePicker': { __esModule: true, default: 'ReferencePicker' },
@@ -918,6 +919,61 @@ test('an aborted legacy draft ID write cannot publish a provisional ID or overwr
   assert.ok((await drafts.readGalleryDraft()).draftId);
 });
 
+test('out-of-bounds autosave retains the last usable draft and makes a later edit possible', async t => {
+  const { stored } = await seedLegacyDraft(t);
+  const saved = await drafts.readGalleryDraft(), previous = await stored();
+  const rejected = await drafts.saveGalleryDraft({ ...saved, prompt: 'x'.repeat(200001) }).then(() => false, () => true);
+  assert.deepEqual(await stored(), previous);
+  assert.equal(rejected, true);
+  await drafts.saveGalleryDraft({ ...saved, prompt: 'restored' });
+  assert.equal((await stored()).prompt, 'restored');
+  await drafts.saveGalleryDraft(undefined);
+  assert.equal(await stored(), undefined);
+});
+
+test('aborted autosave rejects on abort and releases the serialized writer for later edits', async t => {
+  const { stored } = await seedLegacyDraft(t);
+  const saved = await drafts.readGalleryDraft(), previous = await stored();
+  const put = IDBObjectStore.prototype.put, aborted = deferred();
+  const fault = t.mock.method(IDBObjectStore.prototype, 'put', function(...args) {
+    this.transaction.addEventListener('abort', () => setImmediate(aborted.resolve));
+    const request = put.apply(this, args);
+    request.onsuccess = () => this.transaction.abort();
+    return request;
+  });
+  const write = drafts.saveGalleryDraft({ ...saved, prompt: 'unfinished' }).then(() => 'success', () => 'failed');
+  await aborted.promise;
+  fault.mock.restore();
+  assert.deepEqual(await stored(), previous);
+  assert.equal(await Promise.race([write, Promise.resolve('still pending')]), 'failed');
+  await drafts.saveGalleryDraft({ ...saved, prompt: 'later' });
+  assert.equal((await stored()).prompt, 'later');
+});
+
+test('a later draft write clears its own failure without hiding an unresolved paid receipt', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const writes = [], posts = [];
+  const h = inputHarness(t, { preferences: { persistInputOnRestart: true } }, {
+    createGenerationJob: async body => { posts.push(body); throw Error('response lost'); },
+  }, {
+    saveGalleryDraft: async value => { writes.push(value); if (writes.length === 1) throw Error('storage full'); },
+  });
+  await h.flush();
+  const text = () => children(h.tree).filter(node => node.props?.role === 'status').map(node => node.props.children).join(' ');
+  const type = async value => { h.find('textarea', '画廊提示词').onChange({ target: { value } }); await h.flush(); };
+  await type('first');
+  h.find('button', '生成图片').onClick(); await h.flush();
+  t.mock.timers.tick(400); await h.flush();
+  assert.match(text(), /草稿未能写入/);
+  assert.match(text(), /未自动重试/);
+  await type('next');
+  t.mock.timers.tick(400); await h.flush();
+  assert.doesNotMatch(text(), /草稿未能写入/);
+  assert.match(text(), /未自动重试/);
+  assert.deepEqual(writes.map(d => d.prompt), ['first', 'next']);
+  assert.equal(posts.length, 1);
+});
+
 test('legacy draft storage failure blocks generation and automatic writes without discarding the original', async t => {
   t.mock.timers.enable({apis:['setTimeout']});
   let settings;
@@ -1019,6 +1075,108 @@ for (const [role,status,allowed] of [['reference_image',404,true],['result_image
     }
   });
 }
+
+test('an idle tab finishing draft verification cannot undo a newer saved prompt and reference removal', async t => {
+  const { stored } = await seedLegacyDraft(t);
+  const old = await drafts.readGalleryDraft(), gate = deferred(), writes = [];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = inputHarness(t, { preferences: { persistInputOnRestart: true } }, {}, {
+    readGalleryDraft: async () => old, decode: () => gate.promise,
+    saveGalleryDraft: value => { const write = drafts.saveGalleryDraft(value); writes.push(write); return write; },
+  });
+  await h.flush();
+  assert.equal(h.find('button', '生成图片').disabled, true);
+  await drafts.saveGalleryDraft({ ...old, prompt: 'newer draft', inputs: old.inputs.slice(0, 1) });
+  const newer = await stored();
+  gate.resolve(); await h.flush();
+  assert.equal(h.find('textarea', '画廊提示词').value, originalPrompt);
+  t.mock.timers.tick(400); await h.flush(); await Promise.all(writes);
+  assert.deepEqual(await stored(), newer);
+  assert.equal(writes.length, 0);
+});
+
+test('unreadable or changed preferences block stale Gallery writes and clears while keeping the live draft', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const enabled of [false, true]) {
+    for (const fails of [false, true]) {
+      const h = inputHarness(t, { preferences: { persistInputOnRestart: enabled } }, {}, {
+        readLocalPreferences: () => {
+          if (fails) throw Error('preferences unreadable');
+          return { persistInputOnRestart: !enabled };
+        },
+      });
+      await h.flush();
+      h.find('textarea', '画廊提示词').onChange({ target: { value: 'local only' } }); await h.flush();
+      t.mock.timers.tick(400); await h.flush();
+      assert.deepEqual(h.state.persisted, []);
+      assert.equal(h.find('textarea', '画廊提示词').value, 'local only');
+      assert.match(JSON.stringify(children(h.tree).filter(node => node.props?.role === 'status')), /未能写入|未能清除/);
+      assert.equal(h.state.posts.length, 0);
+    }
+  }
+});
+
+test('disabling draft persistence still clears storage and re-enabling it saves the current input', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const saved = persistedLibraryDraft([input('first')]);
+  const h = inputHarness(t, { preferences: { persistInputOnRestart: true } }, {}, { readGalleryDraft: async () => saved });
+  await h.flush();
+  for (const enabled of [false, true]) {
+    h.update({ preferences: { persistInputOnRestart: enabled } }); await h.flush();
+    t.mock.timers.tick(400); await h.flush();
+  }
+  assert.equal(h.state.persisted.length, 2);
+  assert.equal(h.state.persisted[0], undefined);
+  assert.equal(h.state.persisted[1].prompt, originalPrompt);
+  assert.equal(h.state.persisted[1].inputs[0].dataUrl, saved.inputs[0].dataUrl);
+  h.update({ preferences: { persistInputOnRestart: false } }); await h.flush();
+  t.mock.timers.tick(400); await h.flush();
+  h.find('textarea', '画廊提示词').onChange({ target: { value: 'input with persistence off' } }); await h.flush();
+  t.mock.timers.tick(400); await h.flush();
+  assert.equal(h.state.persisted.length, 3, 'clear once, not on later keystrokes');
+});
+
+test('a confirmed submit can clear a restored draft even without typing first', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = inputHarness(t, { preferences: { persistInputOnRestart: true, clearInputAfterSubmit: true } }, {}, {
+    readGalleryDraft: async () => persistedLibraryDraft([input('first')]),
+  });
+  await h.flush();
+  h.find('button', '生成图片').onClick(); await h.flush();
+  t.mock.timers.tick(400); await h.flush();
+  assert.equal(h.state.posts.length, 1);
+  assert.equal(h.state.persisted.length, 1);
+  assert.equal(h.state.persisted[0].prompt, '');
+  assert.deepEqual(h.state.persisted[0].inputs, []);
+});
+
+test('editing after temporary Library failure saves the original identity for rechecking, never a different image', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prior = persistedLibraryDraft();
+  prior.inputs[0].missing = true;
+  const lookedUp = [];
+  const h = inputHarness(t, { preferences: { persistInputOnRestart: true } }, {
+    item: async id => { lookedUp.push(id); throw Error('503'); },
+  }, { readGalleryDraft: async () => prior });
+  await h.flush();
+  h.find('textarea', '画廊提示词').onChange({ target: { value: 'edited while offline' } }); await h.flush();
+  t.mock.timers.tick(400); await h.flush();
+  assert.deepEqual(lookedUp, ['local-item-2']);
+  assert.equal(h.find('button', '生成图片').disabled, true);
+  assert.equal(h.state.posts.length, 0);
+  assert.equal(h.state.persisted.length, 1);
+  const saved = drafts.validateGalleryDraft(h.state.persisted[0]);
+  assert.equal(saved.prompt, 'edited while offline');
+  assert.deepEqual(saved.inputs, prior.inputs);
+  const retried = [];
+  const checked = await references.restoreRecipeInputs(saved.inputs, async ref => {
+    retried.push([ref.sourceItemId, ref.imageId]);
+    return 'data:image/png;base64,QUJD';
+  });
+  assert.deepEqual(retried, [['local-item-2', 'local-image-2']]);
+  assert.deepEqual(checked.map(ref => ref.missing), [true, false]);
+  assert.equal(checked[1].dataUrl, undefined);
+});
 
 test('persisted Library references hydrate verified original previews in order before submission', async t => {
   const first = deferred(), second = deferred(), requests = [], lookups = [];
@@ -1263,6 +1421,64 @@ test('missing restored references still block submission until the user explicit
   assert.equal(h.find('button', '生成图片').disabled, true); h.find('button', '生成图片').onClick(); await h.flush(); assert.equal(h.state.posts.length, 0);
   h.find('button', '移除参考图 1').onClick(); await h.flush(); h.find('button', '生成图片').onClick(); await h.flush();
   assert.equal(h.state.posts.length, 1); assert.equal(h.state.posts[0].mode, 'text_to_image');
+});
+
+async function selectGalleryReference(h, picked) {
+  h.find('button', '添加参考图').onClick(); await h.flush();
+  h.find('button', '从 Library 或画廊选择参考图').onClick(); await h.flush();
+  const picker = children(h.tree).find(node => node.type === 'ReferencePicker');
+  picker.props.onSelect(picked); picker.props.onClose(); await h.flush();
+}
+
+for (const count of [3, 4]) test(`a picker repair fills the original missing slot among ${count} references without inheriting recipe provenance`, async t => {
+  const inputs = Array.from({ length: count }, (_, i) => ({ id: 'slot-' + i, data_url: i === 1 ? undefined : 'data:image/png;base64,QUJD' }));
+  const job = historicalJob({ mode: 'image_edit', parameters: { ...historicalJob().parameters, input_images: inputs } });
+  const h = inputHarness(t, { command: { id: 54, job } }); await h.flush();
+  assert.equal(h.find('button', '生成图片').disabled, true);
+  const picked = count === 4
+    ? { id: 'new', source: 'library', imageId: 'chosen', sourceItemId: 'chosen-item', name: 'new', previewUrl: '/media/new.png' }
+    : { id: 'new', source: 'generated_result', resultPath: 'generation-results/new.png', name: 'new', previewUrl: '/media/new.png' };
+  await selectGalleryReference(h, picked);
+  assert.equal(h.find('button', '生成图片').disabled, false);
+  assert.ok(!children(h.tree).some(node => node.props?.className === 'pg-error'));
+  assert.equal(h.state.posts.length, 0);
+  h.find('button', '生成图片').onClick(); await h.flush();
+  const sent = h.state.posts[0].parameters.input_images;
+  assert.deepEqual(sent.map(ref => ref.id), inputs.map((ref, i) => i === 1 ? 'new' : ref.id));
+  assert.deepEqual(sent.map(ref => ref.recipe_input_index), inputs.map((_, i) => i === 1 ? undefined : i));
+  assert.equal(sent[1].recipe_job_id, undefined);
+  assert.equal(sent[1].source, picked.source);
+  assert.equal(sent[1].image_id, picked.imageId);
+  assert.equal(sent[1].result_path, picked.resultPath);
+});
+
+test('repairing an over-limit recipe keeps every later slot until the user explicitly removes one', async t => {
+  const inputs = [input('first'), input('missing1', { missing: true }), input('middle'), input('missing2', { missing: true }), input('last')];
+  const h = inputHarness(t, { preferences: { persistInputOnRestart: true } }, {}, {
+    readGalleryDraft: async () => persistedLibraryDraft(inputs),
+  });
+  await h.flush();
+  await selectGalleryReference(h, input('replacement'));
+  assert.equal(h.find('button', '生成图片').disabled, true);
+  assert.deepEqual(children(h.tree).filter(node => node.type === 'img').map(node => node.props.alt), ['first', 'replacement', 'middle', 'last']);
+  h.find('button', '移除参考图 4').onClick(); await h.flush();
+  h.find('button', '生成图片').onClick(); await h.flush();
+  assert.deepEqual(h.state.posts[0].parameters.input_images.map(ref => ref.id), ['first', 'replacement', 'middle', 'last']);
+});
+
+test('the reference picker cannot take a slot from files already being read', async t => {
+  const file = deferred();
+  const h = inputHarness(t, {}, { generationProviders: async () => [{ provider: 'openai_compatible', max_input_images: 1 }] }, { readFile: () => file.promise });
+  await h.flush();
+  h.find('textarea', '画廊提示词').onChange({ target: { value: 'keep first' } }); await h.flush();
+  h.find('textarea', '画廊提示词').onPaste({ preventDefault() {}, clipboardData: { files: [new File(['test'], 'first.png', { type: 'image/png' })] } }); await h.flush();
+  await selectGalleryReference(h, input('second'));
+  assert.equal(h.find('button', '生成图片').disabled, true);
+  file.resolve('data:image/png;base64,QUJD'); await h.flush();
+  assert.deepEqual(children(h.tree).filter(node => node.type === 'img').map(node => node.props.alt), ['first.png']);
+  await selectGalleryReference(h, input('third'));
+  h.find('button', '生成图片').onClick(); await h.flush();
+  assert.deepEqual(h.state.posts[0].parameters.input_images.map(ref => ref.name), ['first.png']);
 });
 
 test('typing while a selected file is read preserves both inputs and blocks premature submission', async t => {
@@ -2575,7 +2791,7 @@ for (const stage of ['providers', 'draft', 'no connection']) test(`first library
   bar.update(workspace.node('InputBar')); await bar.flush();
   gate.resolve(profiles); await bar.flush(); await bar.flush();
   t.mock.timers.tick(400); await bar.flush(); await Promise.all(writes);
-  assert.equal(writes.length, 1);
+  assert.equal(writes.length, 0, 'identifying the library is not a draft edit');
   const disk = await stored();
   assert.equal(disk.prompt, originalPrompt);
   assert.deepEqual(disk.inputs.map(i => i.dataUrl), saved.inputs.map(i => i.dataUrl));
@@ -2585,6 +2801,14 @@ for (const stage of ['providers', 'draft', 'no connection']) test(`first library
   assert.equal(settings.profileId, 'original-api');
   assert.equal(settings.model, saved.recipe.model);
   assert.equal(!!settings.unavailable, stage === 'no connection');
+  bar.update({ active: true }); await bar.flush();
+  bar.find('textarea', '画廊提示词').onChange({ target: { value: 'edited after opening' } }); await bar.flush();
+  t.mock.timers.tick(400); await bar.flush(); await Promise.all(writes);
+  assert.equal(writes.length, 1);
+  const edited = await stored();
+  assert.equal(edited.prompt, 'edited after opening');
+  assert.deepEqual(edited.inputs.map(i => i.dataUrl), saved.inputs.map(i => i.dataUrl));
+  assert.equal(edited.draftId, saved.draftId);
   assert.deepEqual(bar.state.posts, []);
 });
 

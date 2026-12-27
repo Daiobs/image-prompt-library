@@ -61,6 +61,21 @@ export async function readGalleryDraft(): Promise<GalleryDraft | undefined> {
   }
 }
 export async function saveGalleryDraft(value?: GalleryDraft): Promise<void> {
-  const db=await openDraft();
-  return new Promise((resolve,reject)=>{const tx=db.transaction('draft','readwrite');const store=tx.objectStore('draft');const safe=validateGalleryDraft(value);if(safe) store.put(safe,'current');else store.delete('current');tx.oncomplete=()=>{db.close();resolve();};tx.onerror=()=>{db.close();reject(tx.error);};});
+  const safe = validateGalleryDraft(value);
+  // Only an explicit clear may delete the last committed draft. In particular,
+  // an over-limit paste still needs the previous prompt and images on disk.
+  if (value !== undefined && !safe) throw Error('当前草稿无法保存，已保留上一次保存的内容。');
+  const db = await openDraft();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('draft', 'readwrite');
+      const store = tx.objectStore('draft');
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error ?? Error('草稿写入已中止。'));
+      if (safe) store.put(safe, 'current');
+      else store.delete('current');
+    });
+  } finally {
+    db.close();
+  }
 }
