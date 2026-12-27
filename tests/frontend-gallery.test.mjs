@@ -931,23 +931,28 @@ test('out-of-bounds autosave retains the last usable draft and makes a later edi
   assert.equal(await stored(), undefined);
 });
 
-test('aborted autosave rejects on abort and releases the serialized writer for later edits', async t => {
+for (const key of ['current','currentVersion']) test('aborted autosave of ' + key + ' releases the writer without advancing the version', async t => {
   const { stored } = await seedLegacyDraft(t);
-  const saved = await drafts.readGalleryDraft(), previous = await stored();
+  const version = {}, saved = await drafts.readGalleryDraft(version), previous = await stored();
+  const oldToken = version.token;
   const put = IDBObjectStore.prototype.put, aborted = deferred();
   const fault = t.mock.method(IDBObjectStore.prototype, 'put', function(...args) {
-    this.transaction.addEventListener('abort', () => setImmediate(aborted.resolve));
     const request = put.apply(this, args);
-    request.onsuccess = () => this.transaction.abort();
+    if (args[1] === key) {
+      this.transaction.addEventListener('abort', () => setImmediate(aborted.resolve));
+      request.onsuccess = () => this.transaction.abort();
+    }
     return request;
   });
-  const write = drafts.saveGalleryDraft({ ...saved, prompt: 'unfinished' }).then(() => 'success', () => 'failed');
+  const write = drafts.saveGalleryDraft({ ...saved, prompt: 'unfinished' }, version).then(() => 'success', () => 'failed');
   await aborted.promise;
   fault.mock.restore();
   assert.deepEqual(await stored(), previous);
   assert.equal(await Promise.race([write, Promise.resolve('still pending')]), 'failed');
-  await drafts.saveGalleryDraft({ ...saved, prompt: 'later' });
+  assert.equal(version.token, oldToken);
+  await drafts.saveGalleryDraft({ ...saved, prompt: 'later' }, version);
   assert.equal((await stored()).prompt, 'later');
+  assert.notEqual(version.token, oldToken);
 });
 
 test('a later draft write clears its own failure without hiding an unresolved paid receipt', async t => {
@@ -1093,6 +1098,114 @@ test('an idle tab finishing draft verification cannot undo a newer saved prompt 
   t.mock.timers.tick(400); await h.flush(); await Promise.all(writes);
   assert.deepEqual(await stored(), newer);
   assert.equal(writes.length, 0);
+});
+
+test('two Gallery writers use the same draft ID but only the first commit from a shared version wins', async t => {
+  const { stored } = await seedLegacyDraft(t);
+  const owners = [{}, {}];
+  const [first, second] = await Promise.all(owners.map(owner => drafts.readGalleryDraft(owner)));
+  assert.equal(first.draftId, second.draftId);
+  const updates = [first, second].map((draft, index) => ({
+    ...draft, prompt: 'tab ' + index, inputs: [draft.inputs[index]],
+  }));
+  const results = await Promise.allSettled(updates.map((value, i) => drafts.saveGalleryDraft(value, owners[i])));
+  const winner = results.findIndex(r => r.status === 'fulfilled'), loser = 1 - winner;
+  assert.notEqual(winner, -1);
+  assert.equal(results[loser].status, 'rejected');
+  assert.equal(results[loser].reason.code, 'draft_conflict');
+  const committed = await stored();
+  assert.equal(committed.prompt, updates[winner].prompt);
+  assert.equal(committed.draftId, first.draftId);
+  assert.deepEqual(committed.inputs, updates[winner].inputs);
+  await assert.rejects(drafts.saveGalleryDraft({ ...first, prompt: '', inputs: [] }, owners[loser]), { code: 'draft_conflict' });
+  assert.deepEqual(await stored(), committed);
+  await drafts.saveGalleryDraft({ ...updates[winner], prompt: 'next' }, owners[winner]);
+  const refreshed = {}, open = await drafts.readGalleryDraft(refreshed);
+  assert.equal(open.prompt, 'next');
+  await drafts.saveGalleryDraft({ ...open, prompt: 'after reload' }, refreshed);
+  assert.equal((await stored()).prompt, 'after reload');
+  await drafts.saveGalleryDraft(undefined, refreshed);
+  await assert.rejects(drafts.saveGalleryDraft(first, owners[winner]), { code: 'draft_conflict' });
+  assert.equal(await stored(), undefined);
+});
+
+for (const phase of ['providers', 'decode', 'enable']) test('an early edit keeps saving against its initial version during ' + phase, async t => {
+  const {stored} = await seedLegacyDraft(t);
+  const original = await drafts.readGalleryDraft();
+  const gate = deferred(), reads = [], writes = [], receipts = [];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const enabled = phase !== 'enable';
+  const h = inputHarness(t, { preferences: { persistInputOnRestart: enabled } }, {
+    ...(phase === 'providers' ? { openAICompatibleProfiles: () => gate.promise } : {}),
+    pendingGeneration: (_, id) => { if (id) receipts.push(id); },
+  }, {
+    readGalleryDraft: owner => { const read = drafts.readGalleryDraft(owner); reads.push(read); return read; },
+    decode: () => phase === 'decode' ? gate.promise : undefined,
+    saveGalleryDraft: (...args) => { const write = drafts.saveGalleryDraft(...args); writes.push(write); return write; },
+  });
+  await h.flush(); await Promise.all(reads); await h.flush();
+  if (!enabled) { h.update({ preferences: { persistInputOnRestart: true } }); await h.flush(); }
+  for (const value of ['typed while opening', 'keep editing']) {
+    h.find('textarea', '画廊提示词').onChange({ target: { value } }); await h.flush();
+    gate.resolve({profiles:[]}); await h.flush(); await Promise.all(reads); await h.flush();
+    t.mock.timers.tick(400); await h.flush(); await Promise.all(writes); await h.flush();
+    assert.equal(h.find('textarea','画廊提示词').value, value);
+    assert.equal((await stored()).prompt, value);
+    assert.ok(!children(h.tree).some(node => node.props?.className === 'pg-error'));
+  }
+  assert.equal(writes.length, 2);
+  assert.equal(h.state.posts.length, 0);
+  if (enabled) {
+    assert.equal((await stored()).draftId, original.draftId);
+    assert.deepEqual(receipts,[original.draftId]);
+  }
+});
+
+test('early input during a slow profile read cannot bypass the stored submission receipt', async t => {
+  const gate = deferred(), pending = {id: 'unconfirmed', setCount: 3}, found = [];
+  const saved = { ...persistedLibraryDraft([]), draftId: crypto.randomUUID() };
+  const h = inputHarness(t, { preferences: { persistInputOnRestart: true } }, {
+    openAICompatibleProfiles: () => gate.promise,
+    pendingGeneration: (_, id) => { if (id) { found.push(id); return pending; } },
+  }, { readGalleryDraft: async () => saved });
+  await h.flush();
+  h.find('textarea','画廊提示词').onChange({ target: {value: 'my next draft'} }); await h.flush();
+  gate.resolve({profiles:[]}); await h.flush();
+  assert.deepEqual(found,[saved.draftId]);
+  assert.equal(h.find('textarea','画廊提示词').value,'my next draft');
+  assert.match(JSON.stringify(children(h.tree).filter(node => node.props?.role === 'status')), /张图片尚未确认/);
+  assert.equal(h.find('button', '生成图片').disabled, true);
+  h.find('button','生成图片').onClick(); await h.flush();
+  assert.equal(h.state.posts.length,0);
+});
+
+test('a delayed automatic clear cannot replace a newer Gallery draft from a second tab', async t => {
+  const {stored} = await seedLegacyDraft(t);
+  const other = {}, newer = await drafts.readGalleryDraft(other);
+  const ack = deferred(), reads = [], writes = [], posts = [];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = inputHarness(t, { preferences: { persistInputOnRestart: true, clearInputAfterSubmit: true } }, {
+    createGenerationJob: (payload, origin, id) => { posts.push([origin, id]); return ack.promise; },
+  }, {
+    readGalleryDraft: owner => { const read = drafts.readGalleryDraft(owner); reads.push(read); return read; },
+    saveGalleryDraft: (...args) => {
+      const write = drafts.saveGalleryDraft(...args);
+      writes.push(write); return write;
+    },
+  });
+  await h.flush(); await Promise.all(reads); await h.flush();
+  h.find('button', '生成图片').onClick(); await h.flush();
+  assert.deepEqual(posts, [['gallery', newer.draftId]]);
+  await drafts.saveGalleryDraft({ ...newer, prompt: 'next', inputs: newer.inputs.slice(1) }, other);
+  const committed = await stored();
+  ack.resolve(historicalJob()); await h.flush(); t.mock.timers.tick(400); await h.flush();
+  await Promise.allSettled(writes); await h.flush();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(await stored(), committed);
+  assert.equal(h.find('textarea', '画廊提示词').value, '');
+  assert.equal(h.state.created, 1);
+  assert.match(JSON.stringify(children(h.tree).filter(node => node.props?.role === 'status')), /其他页面/);
+  assert.equal(posts.length, 1);
 });
 
 test('unreadable or changed preferences block stale Gallery writes and clears while keeping the live draft', async t => {

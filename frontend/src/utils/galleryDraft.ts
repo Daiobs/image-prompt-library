@@ -32,7 +32,12 @@ export function validateGalleryDraft(value: unknown): GalleryDraft | undefined {
 function openDraft(): Promise<IDBDatabase> {
   return new Promise((resolve,reject)=>{ const request=indexedDB.open(DATABASE,1); request.onupgradeneeded=()=>request.result.createObjectStore('draft'); request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error); });
 }
-export async function readGalleryDraft(): Promise<GalleryDraft | undefined> {
+// This token belongs only to the browser's single draft buffer. It never
+// replaces draftId, which can still own an unresolved paid submission.
+export interface GalleryDraftVersion { token?: string }
+const VERSION_KEY = 'currentVersion';
+
+export async function readGalleryDraft(version?: GalleryDraftVersion): Promise<GalleryDraft | undefined> {
   const db = await openDraft();
   try {
     return await new Promise<GalleryDraft | undefined>((resolve, reject) => {
@@ -41,8 +46,13 @@ export async function readGalleryDraft(): Promise<GalleryDraft | undefined> {
       const tx = db.transaction('draft', 'readwrite');
       const store = tx.objectStore('draft');
       let draft: GalleryDraft | undefined;
-      tx.oncomplete = () => resolve(draft);
+      let token: string | undefined;
+      tx.oncomplete = () => {
+        if (version) version.token = token;
+        resolve(draft);
+      };
       tx.onabort = () => reject(tx.error ?? new Error('无法确认草稿标识'));
+      const prior = store.get(VERSION_KEY);
       const request = store.get('current');
       request.onsuccess = () => {
         try {
@@ -50,6 +60,11 @@ export async function readGalleryDraft(): Promise<GalleryDraft | undefined> {
           if (draft && !draft.draftId) {
             draft.draftId = crypto.randomUUID();
             store.put({...request.result, draftId: draft.draftId}, 'current');
+          }
+          token = prior.result;
+          if (draft && !token) {
+            token = crypto.randomUUID();
+            store.put(token, VERSION_KEY);
           }
         } catch {
           tx.abort();
@@ -60,7 +75,7 @@ export async function readGalleryDraft(): Promise<GalleryDraft | undefined> {
     db.close();
   }
 }
-export async function saveGalleryDraft(value?: GalleryDraft): Promise<void> {
+export async function saveGalleryDraft(value?: GalleryDraft, version?: GalleryDraftVersion): Promise<void> {
   const safe = validateGalleryDraft(value);
   // Only an explicit clear may delete the last committed draft. In particular,
   // an over-limit paste still needs the previous prompt and images on disk.
@@ -70,10 +85,37 @@ export async function saveGalleryDraft(value?: GalleryDraft): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction('draft', 'readwrite');
       const store = tx.objectStore('draft');
-      tx.oncomplete = () => resolve();
-      tx.onabort = () => reject(tx.error ?? Error('草稿写入已中止。'));
-      if (safe) store.put(safe, 'current');
-      else store.delete('current');
+      const next = safe ? crypto.randomUUID() : undefined;
+      let conflict = false;
+      tx.oncomplete = () => {
+        if (version) version.token = next;
+        resolve();
+      };
+      tx.onabort = () => reject(conflict
+        ? Object.assign(Error('其他页面已修改画廊草稿。'), {code: 'draft_conflict'})
+        : tx.error ?? Error('草稿写入已中止。'));
+      if (!safe) {
+        // Explicit opt-out clears the buffer. A post-submit reset is still
+        // an ordinary versioned write of an empty prompt and image list.
+        store.delete('current');
+        store.delete(VERSION_KEY);
+        return;
+      }
+      // Compare and publish together. Do not load a previous large image
+      // payload just to check if this page still owns the latest version.
+      const prior = store.get(VERSION_KEY);
+      prior.onsuccess = () => {
+        // A fresh page with persistence off has neither restored nor saved
+        // a buffer. Its first explicit opt-in starts tracking on commit.
+        // A read of an empty store, in contrast, owns an explicit undefined.
+        if (version && Object.hasOwn(version, 'token') && prior.result !== version.token) {
+          conflict = true;
+          tx.abort();
+          return;
+        }
+        store.put(safe, 'current');
+        store.put(next, VERSION_KEY);
+      };
     });
   } finally {
     db.close();

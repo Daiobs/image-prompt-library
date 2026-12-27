@@ -12,7 +12,7 @@ import { readGenerationPreference, writeGenerationPreference, lastGenerationProf
 import { imageModelCapability, profileModelChoices, profileModelInfo } from '../../utils/profileSettings';
 import { fillRecipeInputs, recipeInputs, restoreRecipeInputs, type RecipeInput } from '../../utils/recipeInputs';
 import { draftFromJob, emptyGalleryDraft, galleryPayload, libraryRecipeImage, type GalleryDraft } from '../../utils/galleryRecipe';
-import { readGalleryDraft, saveGalleryDraft } from '../../utils/galleryDraft';
+import { readGalleryDraft, saveGalleryDraft, type GalleryDraftVersion } from '../../utils/galleryDraft';
 import NativeImageParameters from '../NativeImageParameters';
 import { nativeRecipeDefaults, museAspectRatio, MUSE_ASPECT_RATIOS } from '../../utils/compatibleRecipe';
 import ReferencePicker from './ReferencePicker';
@@ -33,7 +33,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
   const [pendingReceipt,setPendingReceipt]=useState<PendingSubmission | undefined>(()=>api.pendingGeneration('gallery'));
   const [draftId,setDraftId]=useState<string|undefined>(()=>globalThis.crypto?.randomUUID?.());
   const [draftReadFailed,setDraftReadFailed]=useState(false);
-  const [draftWriteFailed,setDraftWriteFailed]=useState(false);
+  const [draftWriteError,setDraftWriteError]=useState('');
   const [loading,setLoading]=useState(true),[refreshing,setRefreshing]=useState(false),[reading,setReading]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[uncertain,setUncertain]=useState(!!pendingReceipt),[count,setCount]=useState<GenerationSetCount>(pendingReceipt?.setCount??1);
   const [referenceSize,setReferenceSize]=useState<{width:number;height:number}>();
   const [referenceStatus,setReferenceStatus]=useState<'loading'|'ready'|'error'>('loading');
@@ -45,6 +45,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
   const fileRef=useRef<HTMLInputElement>(null),textRef=useRef<HTMLTextAreaElement>(null),submitLock=useRef(false),readSequence=useRef(0),initialized=useRef(false),persistSequence=useRef(Promise.resolve());
   const consumedCommand=useRef<number|undefined>(undefined);
   const initialDraft=useRef<GalleryDraft|undefined>(undefined);
+  const draftVersion=useRef<GalleryDraftVersion>({});
   const unverifiedInputs=useRef(new WeakMap<RecipeInput,RecipeInput>());
   // A card starts its recipe lookup before this component receives the command.
   const localRevision=useRef(0);
@@ -73,35 +74,44 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
   const ready=draft.provider==='openai_compatible'?Boolean(profile?.configured):Boolean(provider?.can_generate??provider?.available);
   // Only first initialization gates history restoration. Refreshing configuration
   // must not invalidate an accepted recipe command or an in-flight file read.
-  useEffect(()=>{let alive=true;catalogUpdates.current.clear();if(!initialized.current)setLoading(true);setRefreshing(true);Promise.all([api.generationProviders(),api.openAICompatibleProfiles()]).then(async([available,store])=>{
-    if(!alive)return;setProviders(available.filter(p=>p.provider!=='manual_upload'));setProfiles(store.profiles.map(profile=>catalogUpdates.current.has(profile.id)?{...profile,model_catalog:catalogUpdates.current.get(profile.id)}:profile));
-    if(!initialized.current){
-      let restored:GalleryDraft|undefined;
-      if(preferences.persistInputOnRestart&&editRevision.current===0){
+  useEffect(()=>{
+    let alive=true;
+    catalogUpdates.current.clear();
+    if(!initialized.current)setLoading(true);
+    setRefreshing(true);
+    // Capture the draft version before a slow provider read. Early typing
+    // owns the live input, but still needs this baseline and any paid receipt.
+    const version:GalleryDraftVersion={};
+    const openingDraft=!initialized.current&&preferences.persistInputOnRestart
+      ?readGalleryDraft(version).catch(()=>{if(alive)setDraftReadFailed(true);return undefined;})
+      :undefined;
+    Promise.all([api.generationProviders(),api.openAICompatibleProfiles(),openingDraft]).then(async([available,store,stored])=>{
+      if(!alive)return;
+      setProviders(available.filter(p=>p.provider!=='manual_upload'));
+      setProfiles(store.profiles.map(profile=>catalogUpdates.current.has(profile.id)?{...profile,model_catalog:catalogUpdates.current.get(profile.id)}:profile));
+      if(initialized.current)return;
+      draftVersion.current=version;
+      let restored=stored;
+      if(stored&&editRevision.current===0){
         try{
-          restored=await readGalleryDraft();
-          // IndexedDB keeps Library identities, never an arbitrary saved preview URL.
-          // Reuse recipe verification to resolve the local original and keep failed
-          // references as explicit slots instead of silently submitting without them.
-          if(restored&&alive&&editRevision.current===0){
-            const saved=restored.inputs;
-            const inputs=await restoreRecipeInputs(saved,verifiedInput);
-            // A failed preview blocks this session. If the user edits the prompt,
-            // keep the exact original for verification next time. Explicitly
-            // missing slots stay missing and a replacement never inherits a source.
-            inputs.forEach((input,i)=>{
-              if(input.missing&&!saved[i].missing)unverifiedInputs.current.set(input,saved[i]);
-            });
-            restored={...restored,inputs};
-          }
+          // Resolve local originals, never arbitrary saved preview URLs. A
+          // failed preview blocks submission, but keeps its original identity
+          // for the next visit. Explicitly missing inputs stay missing.
+          const inputs=await restoreRecipeInputs(stored.inputs,verifiedInput);
+          inputs.forEach((input,i)=>{
+            if(input.missing&&!stored.inputs[i].missing)unverifiedInputs.current.set(input,stored.inputs[i]);
+          });
+          restored={...stored,inputs};
         }catch{if(alive)setDraftReadFailed(true);}
       }
-      if(!alive)return;initialized.current=true;if(editRevision.current!==0)return;
+      if(!alive)return;
+      initialized.current=true;
       if(restored?.draftId){
         setDraftId(restored.draftId);
         const pending=api.pendingGeneration('gallery',restored.draftId);
         if(pending){setPendingReceipt(pending);setUncertain(true);setCount(pending.setCount??1);}
       }
+      if(editRevision.current!==0)return;
       if(restored?.inputs.some(input=>input.missing))setError('部分参考图无法恢复，请重新添加或明确移除缺失图片后再生成');
       const selected=store.profiles.find(p=>p.id===lastGenerationProfile(localStorage))||store.profiles.find(p=>p.id===store.default_profile_id);
       const preferred=available.find(p=>p.provider===preferredProvider&&p.can_generate);
@@ -111,8 +121,11 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
       // IndexedDB reads have already assigned and committed it atomically.
       initialDraft.current=restored&&!restored.draftId?undefined:initial;
       setDraft(initial);
-    }
-  }).catch(e=>alive&&setError(String(e))).finally(()=>{if(alive){setLoading(false);setRefreshing(false);}});return()=>{alive=false;};},[configurationRevision]);
+    }).catch(e=>alive&&setError(String(e))).finally(()=>{
+      if(alive){setLoading(false);setRefreshing(false);}
+    });
+    return()=>{alive=false;};
+  },[configurationRevision]);
   useEffect(()=>{
     let alive=true;
     const requests=new Map<string,number>();
@@ -145,10 +158,14 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
         if(enabled!==Boolean(draftToSave))throw Error('草稿保存设置已改变。');
         return saveGalleryDraft(draftToSave?{
           ...draftToSave,draftId,inputs:draftToSave.inputs.map(input=>unverifiedInputs.current.get(input)??input),
-        }:undefined);
+        }:undefined,draftVersion.current);
       })
-        .then(()=>{if(mounted.current)setDraftWriteFailed(false);},
-              ()=>{if(mounted.current)setDraftWriteFailed(true);});
+        .then(()=>{if(mounted.current)setDraftWriteError('');},reason=>{
+          if(!mounted.current)return;
+          setDraftWriteError(reason?.code==='draft_conflict'
+            ?'其他页面已修改画廊草稿，本页未覆盖它。请在刷新前保留本页需要的内容。'
+            :draftToSave?'草稿未能写入浏览器存储，请保持此页打开。':'未能清除浏览器中保存的草稿，请检查存储权限。');
+        });
     },300);
     return()=>clearTimeout(timer);
   },[draftToSave,draftId,loading,draftReadFailed]);
@@ -310,7 +327,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
     {sizePreview&&<p className="pg-note">{'error' in sizePreview?'比例无效或冲突，请先明确本轮比例。':sizePreview.source==='default'&&draft.inputs.length&&!referenceSize?'正在读取参考图比例…':`请求 ${sizePreview.size} · ${sizePreview.ratio} · ${sizePreview.source==='prompt'?'来自提示词':sizePreview.source==='reference'?'来自首张参考图':'默认方形'}，以实际文件尺寸为准。`}</p>}
     {draft.provider==='openai_compatible'&&draft.recipe.transportLegacyDerived&&<p className="pg-note">旧记录未保存传输选项，按旧版默认值恢复</p>}
     {draftBlocked&&<p className="pg-error" role="status">无法确认本地草稿，已暂停保存和生成。请检查浏览器存储后刷新，或关闭“重启后加载上次的输入框”再开始新任务。</p>}
-    {draftWriteFailed&&<p className="pg-error" role="status">{preferences.persistInputOnRestart?'草稿未能写入浏览器存储，请保持此页打开。':'未能清除浏览器中保存的草稿，请检查存储权限。'}</p>}
+    {draftWriteError&&<p className="pg-error" role="status">{draftWriteError}</p>}
     {(error||!ready||reading)&&<p className={error?'pg-error':'pg-note'} role="status">{error|| (reading?'正在读取原始参考图…':loading?'加载供应商…':'请选择已完成配置的接口；图库和收录功能不依赖接口。')}</p>}
     {pendingReceipt&&<><p className="pg-note" role="status">上次提交的 {pendingReceipt.setCount??1} 张图片尚未确认，请先检查原回执。</p><button type="button" disabled={busy} onClick={()=>void checkReceipt()}>检查原回执</button></>}
     {uncertain&&<button type="button" disabled={busy} onClick={()=>{
