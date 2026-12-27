@@ -40,6 +40,38 @@ const { AgentMarkdown } = instantiate(markdownJs, {
   '../../utils/playground/agentPromptBlocks': promptBlocks,
 });
 const html = text => renderToStaticMarkup(React.createElement(AgentMarkdown, { text }));
+test('the same Prompt fence keeps its component identity with fresh actions and separates changed content', () => {
+  let context;
+  const { AgentMarkdown: Answer } = instantiate(markdownJs, {
+    react: { ...React, memo: view => view, useContext: () => context, useMemo: get => get() },
+    'react/jsx-runtime': jsxRuntime, 'react-markdown': { __esModule: true, default: ReactMarkdown },
+    'remark-gfm': { __esModule: true, default: remarkGfm }, 'remark-math': { __esModule: true, default: remarkMath },
+    'rehype-katex': { __esModule: true, default: rehypeKatex }, 'katex/dist/katex.min.css': {},
+    './AgentCodeBlock': { AgentCodeBlock }, '../../utils/playground/agentPromptBlocks': promptBlocks,
+  });
+  const fence = (text, sourceId, actions) => {
+    const answer = Answer({ text, sourceId, ...actions });
+    context = answer.props.value;
+    const body = answer.props.children;
+    const pre = body.type(body.props).props.children.props.components.pre;
+    return pre({ node: { position: { start: { offset: 0 }, end: { offset: text.length } },
+      children: [{ type: 'element', tagName: 'code', properties: { className: ['language-prompt'] } }] } });
+  };
+  const text = '~~~prompt\n  Original.\n~~~', generate = () => {}, optimize = () => {};
+  const first = fence(text, 'a', {});
+  const next = fence(text, 'a', { onGeneratePrompt: generate, onOptimizePrompt: optimize,
+    promptSelectionDisabled: true, getGenerationSummary: () => 'new settings' });
+  assert.equal(first.type, next.type);
+  assert.equal(first.key, next.key);
+  assert.equal(next.props.copyText, '  Original.\n');
+  assert.equal(next.props.onGeneratePrompt, generate);
+  assert.equal(next.props.onOptimizePrompt, optimize);
+  assert.equal(next.props.generationSummary, 'new settings');
+  assert.equal(next.props.promptSelectionDisabled, true);
+  assert.notEqual(fence(text, 'b', {}).key, first.key);
+  assert.notEqual(fence(text.replace('Original', 'New text'), 'a', {}).key, first.key);
+});
+
 test('actual Agent markdown renders inline/display math and preserves code and ordinary Markdown', () => {
   const output = html('**Answer** $x^2$\n\n$$\n\\frac{a}{b}\n$$\n\n`$not_math$`');
   assert.match(output, /<strong>Answer<\/strong>/);
@@ -190,6 +222,7 @@ function harness(t, options = {}) {
   if (options.pending) storage.set('ipl.agent.pending-submissions.v1', JSON.stringify(options.pending));
   let cursor = 0, dirty = false, tree, timerId = 0, unmounted = false, late = 0;
   const hooks = {
+    memo: component => component,
     useState(initial) { const i = cursor++; if (!(i in slots)) slots[i] = typeof initial === 'function' ? initial() : initial; return [slots[i], value => { if (unmounted) late++; slots[i] = typeof value === 'function' ? value(slots[i]) : value; dirty = true; }]; },
     useRef(initial) { const i = cursor++; if (!(i in slots)) slots[i] = { current: initial }; return slots[i]; },
     useEffect(effect, deps) { const i = cursor++, old = slots[i]; if (!old || deps.some((v, n) => !Object.is(v, old.deps[n]))) { effects.push(() => { old?.cleanup?.(); slots[i].cleanup = effect(); }); slots[i] = { deps }; } },
@@ -201,7 +234,7 @@ function harness(t, options = {}) {
     performance: { now: () => options.now?.() ?? 100 },
     fetch: (url, init) => { referenceReads.push([url, init]); return options.fetch?.(url, init) ?? Promise.resolve(new Response(new Blob(['synthetic-image'], { type: 'image/png' }))); },
     setTimeout: cb => { timers.set(++timerId, cb); return timerId; }, clearTimeout: id => timers.delete(id),
-    window: { innerWidth: 1280, innerHeight: 900, addEventListener: (name, cb) => { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name).add(cb); }, removeEventListener: (name, cb) => listeners.get(name)?.delete(cb), dispatchEvent: event => { listeners.get(event.type)?.forEach(cb => cb(event)); return true; } },
+    window: { navigator: { locks: options.locks }, innerWidth: 1280, innerHeight: 900, addEventListener: (name, cb) => { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name).add(cb); }, removeEventListener: (name, cb) => listeners.get(name)?.delete(cb), dispatchEvent: event => { listeners.get(event.type)?.forEach(cb => cb(event)); return true; } },
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { if (options.imageModeWriteFails && key.startsWith(imageModeKey(''))) throw Error('storage unavailable'); storage.set(key, value); }, removeItem: key => { if (options.imageModeWriteFails && key.startsWith(imageModeKey(''))) throw Error('storage unavailable'); storage.delete(key); } },
     location: { origin: 'http://isolated.test' },
     document: { activeElement: null, body: {}, getElementById: id => id === 'root' ? root : null },
@@ -244,7 +277,7 @@ function harness(t, options = {}) {
     '../../utils/playground/agentConversationState': conversationState,
     '../../utils/playground/agentAssistantBlocks': assistantBlocks,
     '../../utils/playground/agentImageReferences': imageReferences,
-    '../../utils/playground/agentSubmission': {
+    '../../utils/playground/agentSubmission': options.readStoredDrafts ? submission : {
       ...submission,
       readAgentDrafts: () => ({ [options.activeId === null ? 'new' : 'current']: { text: 'Keep my draft', refs: [{ reference: { kind: 'upload', uploadId: 'u1' }, url: 'http://isolated.test/img.png', label: 'original.png' }], params: { size: 'auto', quality: 'auto', output_format: 'png', background: 'auto' }, editId: null, origin: 'send', ...options.draft }, ...options.drafts }),
     },
@@ -258,7 +291,10 @@ function harness(t, options = {}) {
     './AgentEditingTaskDialog': { __esModule: true, default: 'editing-task-dialog' },
     './AgentFailedImageEditDialog': { __esModule: true, default: 'failed-image-edit-dialog' },
     './AgentImageOptions': { __esModule: true, default: 'image-options' }, '../gallery/SizeDialog': { __esModule: true, default: 'size-dialog' },
-    '../../utils/localPreferences': { readLocalPreferences: () => ({ persistInputOnRestart: true }) },
+    '../../utils/localPreferences': {
+      LOCAL_PREFERENCES_KEY: 'image-prompt-library.local-preferences.v1',
+      readLocalPreferences: options.readLocalPreferences || (() => ({ persistInputOnRestart: options.persist ?? true })),
+    },
     '../../utils/agentInputPreferences': inputPreferences,
     '../../utils/clipboard': options.clipboard || {}, '../../utils/imageClipboard': { copyFinalImageToClipboard: async () => { throw Error('Unexpected image copy in this harness'); } }, './AgentReferencePicker': { AgentReferencePicker: 'reference-picker' },
   };
@@ -1579,6 +1615,221 @@ test('a failed request-level local recovery retains its error and permits only a
   assert.ok(h.find('button',p=>p['aria-label']==='恢复本轮本地结果')[0]);assert.deepEqual(h.submissions,[]);assert.deepEqual(h.resumes,[]);
 });
 const allDrafts = h => JSON.parse(h.storage.get('ipl.agent.drafts.v1'));
+
+test('alternating edits in two conversations keep both drafts, attachments and unrelated saved entries', async t => {
+  const key = 'ipl.agent.drafts.v1';
+  const other = { text: 'Other', refs: [], params, editId: null, origin: 'send' };
+  const a = harness(t, { drafts: { other } }); await a.flush();
+  const b = harness(t, { storage: a.storage, drafts: { other } }); await b.flush();
+  b.updateProps({ focusConversationId: 'other', focusToken: 1 }); await b.flush();
+  const type = async (h, value) => {
+    h.find('textarea')[0].onChange({ target: { value, selectionStart: value.length } }); await h.flush();
+  };
+  const unknown = { text: 'A future format', unknown: 1 };
+  a.storage.set(key, JSON.stringify({ ...allDrafts(a), unrelated: unknown }));
+  await type(a, '  A1\n ');
+  const first = allDrafts(a).current;
+  await type(b, ' B1\n\n');
+  assert.deepEqual(allDrafts(b).current, first);
+  assert.equal(first.refs[0].reference.uploadId, 'u1');
+  await type(a, 'A2 📷');
+  assert.equal(allDrafts(a).current.text, 'A2 📷');
+  assert.deepEqual(allDrafts(a).other, { ...other, text: ' B1\n\n' });
+  assert.deepEqual(allDrafts(a).unrelated, unknown);
+  assert.equal(a.submissions.length + b.submissions.length, 0);
+});
+
+test('the draft lock covers the read and write, including a queued edit followed by opt-out', async t => {
+  const key = 'ipl.agent.drafts.v1', queue = [];
+  const options = { locks: { request(name, save) {
+    assert.equal(name, key);
+    return new Promise(resolve => queue.push(() => resolve(save())));
+  } } };
+  const h = harness(t, options); await h.flush();
+  const release = async () => { while (queue.length) queue.shift()(); await h.flush(); };
+  await release();
+  const type = async value => {
+    h.find('textarea')[0].onChange({ target: { value, selectionStart: value.length } }); await h.flush();
+  };
+  await type('first');
+  assert.equal(savedDraft(h).text, 'Keep my draft');
+  const other = { ...savedDraft(h), text: 'other tab' };
+  h.storage.set(key, JSON.stringify({ ...allDrafts(h), other }));
+  await release();
+  assert.equal(savedDraft(h).text, 'first');
+  assert.deepEqual(allDrafts(h).other, other);
+  await type('unpersisted');
+  options.persist = false;
+  h.window.dispatchEvent({ type: 'storage', key: 'image-prompt-library.local-preferences.v1' });
+  await h.flush(); await release();
+  assert.equal(h.storage.has(key), false);
+  assert.equal(h.find('textarea')[0].value, 'unpersisted');
+  await type('Keep typing after opt-out');
+  assert.equal(queue.length, 0, 'an opt-out should clear storage once, not queue every keystroke');
+  options.persist = true;
+  h.window.dispatchEvent({ type: 'storage', key: 'image-prompt-library.local-preferences.v1' });
+  await h.flush(); await release();
+  assert.equal(savedDraft(h).text, 'Keep typing after opt-out');
+  assert.equal(h.submissions.length, 0);
+});
+
+test('a settings fallback cannot authorize deletion of a stored Agent draft', async t => {
+  const key = 'ipl.agent.drafts.v1', previous = JSON.stringify({ current: { text: 'prior draft' } });
+  const storage = new Map([[key, previous], ['ipl.agent.active-conversation', 'current']]);
+  const h = harness(t, { storage, readStoredDrafts: true, readLocalPreferences: options => {
+    if (options?.requireDraftPreference) throw Error('invalid stored preference');
+    return { persistInputOnRestart: false };
+  } });
+  await h.flush();
+  assert.equal(h.find('textarea')[0].value, '');
+  assert.equal(storage.get(key), previous);
+  assert.match(JSON.stringify(h.find('p', p => p.role === 'alert')), /未能清除/);
+  assert.equal(h.submissions.length, 0);
+});
+
+test('a malformed draft container is not overwritten and failed storage keeps the visible input', async t => {
+  const key = 'ipl.agent.drafts.v1';
+  for (const raw of ['{', 'null', '[]']) {
+    const storage = new Map([['ipl.agent.active-conversation', 'current'], [key, raw]]);
+    const h = harness(t, { storage }); await h.flush();
+    h.find('textarea')[0].onChange({ target: { value: 'Local only', selectionStart: 10 } }); await h.flush();
+    assert.equal(h.find('textarea')[0].value, 'Local only');
+    assert.equal(h.find('img').length, 1);
+    assert.equal(storage.get(key), raw);
+    assert.match(JSON.stringify(h.find('p', p => p.role === 'alert')), /草稿未能保存/);
+    assert.equal(h.submissions.length, 0);
+    h.unmount();
+  }
+});
+
+test('a receipt in one tab cannot erase an updated draft in the same conversation in a second tab', async t => {
+  const h = harness(t); await h.flush();
+  h.find('button', p => p['aria-label'] === '发送 Agent 消息')[0].onClick(); await h.flush();
+  const later = { ...savedDraft(h), text: ' New tab attachment\n', refs: [reference('new-source')] };
+  h.storage.set('ipl.agent.drafts.v1', JSON.stringify({ current: later }));
+  h.submissions[0].resolve(h.snapshot); await h.flush();
+  assert.deepEqual(savedDraft(h), later);
+  assert.match(JSON.stringify(h.find('p', p => p.role === 'alert')), /其他页面/);
+  h.find('textarea')[0].onChange({ target: { value: 'Local', selectionStart: 5 } }); await h.flush();
+  assert.equal(h.find('textarea')[0].value, 'Local');
+  assert.deepEqual(savedDraft(h), later);
+  assert.deepEqual(JSON.parse(h.storage.get('ipl.agent.pending-submissions.v1')), []);
+  assert.equal(h.submissions.length, 1);
+});
+
+test('checking a lost receipt after reload clears only the matching persisted draft, not another tab’s new input', async t => {
+  for (const edit of [false, true]) {
+    const first = harness(t); await first.flush();
+    first.find('textarea')[0].onKeyDown(keyEvent()); await first.flush();
+    first.submissions[0].reject(Error('lost receipt')); await first.flush(); first.unmount();
+    const draft = savedDraft(first);
+    if (edit) {
+      draft.text = '  Next draft\n'; draft.refs = [reference('next-upload')];
+      first.storage.set('ipl.agent.drafts.v1', JSON.stringify({ current: draft }));
+    }
+    const restored = harness(t, { storage: first.storage, readStoredDrafts: true }); await restored.flush();
+    assert.equal(restored.find('textarea')[0].value, 'Keep my draft');
+    assert.equal(restored.find('textarea')[0].disabled, true);
+    assert.deepEqual(savedDraft(restored), draft);
+    restored.find('button', p => p['aria-label'] === '检查原请求状态')[0].onClick(); await restored.flush();
+    restored.requestReads[0].resolve(restored.snapshot); await restored.flush();
+    assert.equal(savedDraft(restored).text, edit ? draft.text : '');
+    assert.equal(restored.find('textarea')[0].value, edit ? draft.text : '');
+    assert.deepEqual(savedDraft(restored).refs, edit ? draft.refs : []);
+    assert.doesNotMatch(JSON.stringify(restored.find('p', p => p.role === 'alert')), /其他页面|草稿未能保存/);
+    assert.equal(restored.submissions.length, 0);
+    restored.unmount();
+  }
+});
+
+test('an accepted typed history mention clears only when its frozen branch and image still match', async t => {
+  const text = 'Use @第1轮图1';
+  for (const changed of [false, true]) {
+    const first = harness(t, { snapshot: imageSnapshot(completedJob('original')), draft: { text, refs: [] } }); await first.flush();
+    first.find('textarea')[0].onKeyDown(keyEvent()); await first.flush();
+    assert.deepEqual(first.submissions[0].payload.refs, [{ kind: 'job', jobId: 'original' }]);
+    first.submissions[0].reject(Error('lost receipt')); await first.flush(); first.unmount();
+    const snapshot = imageSnapshot(completedJob(changed ? 'different' : 'original'));
+    const restored = harness(t, { snapshot, storage: first.storage, readStoredDrafts: true }); await restored.flush();
+    restored.find('button', p => p['aria-label'] === '检查原请求状态')[0].onClick(); await restored.flush();
+    restored.requestReads[0].resolve({ ...snapshot, request: null }); await restored.flush();
+    assert.equal(savedDraft(restored).text, changed ? text : '');
+    assert.deepEqual(savedDraft(restored).refs, []);
+    assert.equal(restored.submissions.length, 0);
+    restored.unmount();
+  }
+});
+
+test('a journal without a matching draft can be acknowledged and replaced beside another saved conversation', async t => {
+  const key = 'ipl.agent.drafts.v1';
+  const other = { text: 'Other', refs: [], params, editId: null, origin: 'send' };
+  const storage = new Map([['ipl.agent.active-conversation', 'current'], [key, JSON.stringify({ other })]]);
+  const entry = { conversationId: 'current', payload: { requestId: 'pending-only', prompt: 'Frozen', refs: [], params, origin: 'send' } };
+  const h = harness(t, { storage, pending: [entry], readStoredDrafts: true }); await h.flush();
+  assert.equal(h.find('textarea')[0].value, 'Frozen');
+  h.find('button', p => p['aria-label'] === '检查原请求状态')[0].onClick(); await h.flush();
+  h.requestReads[0].resolve(h.snapshot); await h.flush();
+  for (const text of ['first', 'second']) {
+    h.find('textarea')[0].onChange({ target: { value: text, selectionStart: text.length } }); await h.flush();
+    assert.equal(savedDraft(h)?.text, text);
+    assert.deepEqual(allDrafts(h).other, other);
+  }
+  assert.equal(h.submissions.length, 0);
+});
+
+test('receipt consumes a one-shot context override but never clears later typing', async t => {
+  const h = harness(t, { draft: { contextScope: 'branch', historyRoundIds: [] } }); await h.flush();
+  const edit = h.find('textarea')[0].onChange;
+  h.find('button', p => p['aria-label'] === '发送 Agent 消息')[0].onClick();
+  edit({ target: { value: 'Next draft', selectionStart: 10 } }); await h.flush();
+  assert.equal(h.submissions[0].payload.contextScope, 'branch');
+  h.submissions[0].resolve(h.snapshot); await h.flush();
+  assert.equal(savedDraft(h).text, 'Next draft');
+  assert.equal(savedDraft(h).contextScope, 'task');
+  assert.equal(h.submissions.length, 1);
+});
+
+test('unrelated storage changes do not render Agent, while preference changes still apply', async t => {
+  let renders = 0;
+  const options = { onRender: () => { renders++; } };
+  const h = harness(t, options); await h.flush();
+  const ready = renders;
+  const notify = async key => { h.window.dispatchEvent({ type: 'storage', key }); await h.flush(); };
+  await notify('ipl.agent.drafts.v1');
+  await notify('other-library-preference');
+  assert.equal(renders, ready);
+  h.storage.set('ipl.agent.input-preferences.v1', JSON.stringify({ enterSubmit: false }));
+  await notify('ipl.agent.input-preferences.v1');
+  h.find('textarea')[0].onKeyDown(keyEvent()); await h.flush();
+  assert.equal(h.submissions.length, 0);
+  options.persist = false;
+  await notify('image-prompt-library.local-preferences.v1');
+  assert.equal(h.storage.has('ipl.agent.drafts.v1'), false);
+  assert.equal(h.find('textarea')[0].value, 'Keep my draft');
+  options.persist = true;
+  await notify(null);
+  assert.equal(savedDraft(h).text, 'Keep my draft');
+});
+
+test('a failed draft write is visible, keeps the last good version, and the next edit can save', async t => {
+  const h = harness(t); await h.flush();
+  const before = savedDraft(h);
+  const set = h.storage.set;
+  h.storage.set = () => { throw Error('storage full'); };
+  const type = async value => {
+    h.find('textarea')[0].onChange({ target: { value, selectionStart: value.length } }); await h.flush();
+  };
+  await type('local');
+  assert.equal(h.find('textarea')[0].value, 'local');
+  assert.deepEqual(savedDraft(h), before);
+  assert.match(JSON.stringify(h.find('p', p => p.role === 'alert')), /草稿未能保存/);
+  h.storage.set = set;
+  await type('local + saved');
+  assert.equal(savedDraft(h).text, 'local + saved');
+  assert.deepEqual(savedDraft(h).refs, before.refs);
+  assert.doesNotMatch(JSON.stringify(h.find('p', p => p.role === 'alert')), /草稿未能保存/);
+  assert.equal(h.submissions.length, 0);
+});
 
 test('explicit image mode survives accepted and reconciled sends, while search stays single-request and off revokes images', async t => {
   const h = harness(t); await h.flush(); await configureImages(h);

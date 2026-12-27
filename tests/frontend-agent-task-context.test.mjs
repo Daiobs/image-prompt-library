@@ -43,6 +43,7 @@ function harness(t, options = {}) {
   const initial = options.snapshot || snapshot(), latest = new Map([['current', initial], ['next', snapshot('next', { taskContext: null, contextMode: 'legacy' })]]);
   let cursor = 0, dirty = false, tree, timerId = 0, unmounted = false, late = 0, scopeReads = 0, insideMemo = false, props = {};
   const hooks = {
+    memo: component => component,
     useState(value) { const i = cursor++; if (!(i in slots)) slots[i] = typeof value === 'function' ? value() : value; return [slots[i], next => { if (unmounted) late++; slots[i] = typeof next === 'function' ? next(slots[i]) : next; dirty = true; }]; },
     useRef(value) { const i = cursor++; return slots[i] ||= { current: value }; },
     useEffect(effect, deps) { const i = cursor++, old = slots[i]; if (!old || deps.some((value, index) => !Object.is(value, old.deps[index]))) { slots[i] = { deps }; effects.push(() => { old?.cleanup?.(); slots[i].cleanup = effect(); }); } },
@@ -250,6 +251,25 @@ test('persisted and uncertain drafts restore the explicit context choice while m
   assert.deepEqual(read({ contextScope: 'selected', historyRoundIds: ['r1', 5, null] }).historyRoundIds, ['r1']);
   const frozen = submission.draftFromPendingAgentSubmission({ payload: { prompt: 'frozen', refs: [], params: base.params, origin: 'send', contextScope: 'selected', historyRoundIds: ['r1'] } });
   assert.equal(frozen.contextScope, 'selected'); assert.deepEqual(frozen.historyRoundIds, ['r1']);
+});
+
+test('editing a normalized draft compares the original stored entry and still detects a later change', () => {
+  const submission = evaluate(submissionJs, {});
+  const raw = { text: 'original', refs: [], params: { size: 'auto', quality: 'auto' }, editId: null, origin: 'send',
+    contextScope: 'unexpected', historyRoundIds: ['r1', 5, null] };
+  let data = JSON.stringify({ current: raw });
+  const storage = { getItem: () => data, setItem: (_, value) => { data = value; } };
+  const drafts = submission.readAgentDrafts(storage, true);
+  const change = { current: { ...drafts.current, text: 'my edit' } };
+  const before = submission.saveAgentDraftChanges(storage, undefined, drafts);
+  assert.deepEqual(JSON.parse(data), { current: raw }, 'mount does not rewrite the legacy entry');
+  const result = submission.saveAgentDraftChanges(storage, before.saved, change);
+  assert.equal(result.conflict, false);
+  assert.deepEqual(JSON.parse(data).current, { ...raw, contextScope: 'task', historyRoundIds: ['r1'], text: 'my edit' });
+  const later = { ...raw, text: 'another tab' };
+  data = JSON.stringify({ current: later });
+  assert.equal(submission.saveAgentDraftChanges(storage, before.saved, change).conflict, true);
+  assert.deepEqual(JSON.parse(data), { current: later });
 });
 
 test('production task API sends one branch and task revision guarded PATCH with the exact original Prompt', async () => {

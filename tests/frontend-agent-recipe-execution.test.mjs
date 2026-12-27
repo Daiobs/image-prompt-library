@@ -39,6 +39,7 @@ function harness(t, options = {}) {
   const initial = options.snapshot || snapshot(), latest = new Map([['current', initial], ['next', snapshot('next', { taskContext: null, contextMode: 'legacy' })]]);
   let cursor = 0, dirty = false, tree, timer = 0, uuid = 0, unmounted = false, late = 0, props = { galleryImageSettings: { provider: 'openai_compatible', profileId: 'image-gallery', model: 'gallery-image', params: { ...params }, count: 3 }, ...options.props };
   const hooks = {
+    memo: component => component,
     useState(value) { const i = cursor++; if (!(i in slots)) slots[i] = typeof value === 'function' ? value() : value; return [slots[i], next => { if (unmounted) late++; slots[i] = typeof next === 'function' ? next(slots[i]) : next; dirty = true; }]; },
     useRef(value) { const i = cursor++; return slots[i] ||= { current: value }; },
     useEffect(effect, deps) { const i = cursor++, old = slots[i]; if (!old || deps.some((value, index) => !Object.is(value, old.deps[index]))) { slots[i] = { deps }; effects.push(() => { old?.cleanup?.(); slots[i].cleanup = effect(); }); } },

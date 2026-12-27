@@ -36,6 +36,10 @@ export function acknowledgeAgentDraft(draft: AgentDraft, clearInput: boolean): A
   return { ...draft, ...(clearInput ? { text: '', refs: [] } : {}), origin: 'send', editId: null, ...(draft.contextScope ? { contextScope: 'task', historyRoundIds: [], contextOverrideFor: null } : {}) };
 }
 
+// The first edit compares against the entry we actually read. Normalizing
+// old context fields for display must not look like another tab's edit.
+const originalDrafts = new WeakMap<AgentDraft, object>();
+
 export function readAgentDrafts(storage: Pick<Storage, 'getItem'>, enabled: boolean): Record<string, AgentDraft> {
   if (!enabled) return {};
   try {
@@ -53,9 +57,46 @@ export function readAgentDrafts(storage: Pick<Storage, 'getItem'>, enabled: bool
         ...('historyRoundIds' in draft ? { historyRoundIds: Array.isArray(draft.historyRoundIds) ? draft.historyRoundIds.filter((roundId: unknown) => typeof roundId === 'string') : [] } : {}),
         ...('contextOverrideFor' in draft ? { contextOverrideFor: draft.contextOverrideFor && typeof draft.contextOverrideFor === 'object' && (draft.contextOverrideFor.taskId === null || typeof draft.contextOverrideFor.taskId === 'string') && (draft.contextOverrideFor.branchRoundId === null || typeof draft.contextOverrideFor.branchRoundId === 'string') ? draft.contextOverrideFor : null } : {}),
       };
+      originalDrafts.set(output[id], draft);
     }
     return output;
   } catch { return {}; }
+}
+
+// Drafts are immutable per conversation. Merge only this tab's edits into
+// the latest v1 container, including entries this client cannot interpret.
+// This never writes the separate submission journal or resolves a request.
+export function saveAgentDraftChanges(
+  storage: Pick<Storage, 'getItem' | 'setItem'>,
+  previous: Record<string, AgentDraft> | undefined,
+  drafts: Record<string, AgentDraft>,
+) {
+  const raw = storage.getItem(AGENT_DRAFT_KEY);
+  const stored = raw === null ? {} : JSON.parse(raw);
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) throw Error('Invalid draft storage');
+  let saved = drafts;
+  let changed = false;
+  for (const id of new Set([...Object.keys(previous || {}), ...Object.keys(drafts)])) {
+    const before = previous?.[id], after = drafts[id];
+    // On mount only fill gaps restored from the submission journal. An
+    // existing entry may have changed in another page since initialization.
+    if (before === after || (!previous && Object.hasOwn(stored, id))) continue;
+    const value = JSON.stringify(stored[id]);
+    if (value === JSON.stringify(after)) continue;
+    if (value !== JSON.stringify(before && (originalDrafts.get(before) ?? before))) {
+      // Includes a delayed receipt trying to clear a newer draft. Keep the
+      // last agreed version as the basis for subsequent local edits.
+      if (saved === drafts) saved = { ...drafts };
+      if (before) saved[id] = before;
+      else delete saved[id];
+      continue;
+    }
+    if (after) stored[id] = after;
+    else delete stored[id];
+    changed = true;
+  }
+  if (changed) storage.setItem(AGENT_DRAFT_KEY, JSON.stringify(stored));
+  return { saved, conflict: saved !== drafts };
 }
 
 export interface PendingAgentSubmission { conversationId: string; payload: AgentRoundCreate; preserveDraft?: boolean }

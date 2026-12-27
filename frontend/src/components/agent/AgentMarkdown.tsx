@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, type ComponentProps, type ComponentType } from 'react';
+import { createContext, memo, useContext, useMemo, type ComponentProps } from 'react';
 import ReactMarkdown, { type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -8,28 +8,41 @@ import { AgentCodeBlock } from './AgentCodeBlock';
 import { agentPromptBlock } from '../../utils/playground/agentPromptBlocks';
 
 type FenceProps = ComponentProps<'pre'> & ExtraProps;
-// Parse only when this answer changes. Fences still use the current render's
-// handlers, source, reference summary and disabled state, including on SSE updates.
-const FenceRenderer = createContext<ComponentType<FenceProps> | null>(null);
+interface AnswerProps {
+  text: string;
+  sourceId?: string;
+  onSelectPrompt?: (text: string) => void;
+  onOptimizePrompt?: (text: string) => void;
+  onGeneratePrompt?: (text: string) => void;
+  getGenerationSummary?: (text: string) => string;
+  referenceSummary?: string;
+  promptSelectionDisabled?: boolean;
+}
 
-function LiveFence(props: FenceProps) {
-  const Render = useContext(FenceRenderer);
-  return Render && <Render {...props} />;
+// Live actions are data, not a new React component type on every keystroke.
+// Changing the actual source still resets a pending copy and its confirmation.
+const FenceContext = createContext<AnswerProps | null>(null);
+
+function LiveFence({ children, node }: FenceProps) {
+  const answer = useContext(FenceContext)!;
+  const { text, sourceId, onSelectPrompt, onOptimizePrompt, onGeneratePrompt, getGenerationSummary, referenceSummary, promptSelectionDisabled } = answer;
+  const start = node?.position?.start.offset;
+  const id = (sourceId || 'answer') + ':' + (start ?? 'unknown');
+  const { block, key } = useMemo(() => ({
+    block: agentPromptBlock(text, node),
+    key: JSON.stringify([id, text.slice(start, node?.position?.end.offset)]),
+  }), [text, node, id, start]);
+  return <AgentCodeBlock key={key} {...block} sourceId={id} onSelectPrompt={onSelectPrompt}
+    onOptimizePrompt={block.actionablePrompt ? onOptimizePrompt : undefined}
+    onGeneratePrompt={block.actionablePrompt ? onGeneratePrompt : undefined}
+    generationSummary={block.actionablePrompt && block.copyText ? getGenerationSummary?.(block.copyText) : undefined}
+    referenceSummary={referenceSummary} promptSelectionDisabled={promptSelectionDisabled}>{children}</AgentCodeBlock>;
 }
 
 // Rendering works for saved answers too. mathFormattingPrompt only controls
 // instructions sent to the model, not whether an existing formula is readable.
-export function AgentMarkdown({ text, onSelectPrompt, onOptimizePrompt, onGeneratePrompt, sourceId, getGenerationSummary, referenceSummary, promptSelectionDisabled = false }: { text: string; onSelectPrompt?: (text: string) => void; onOptimizePrompt?: (text: string) => void; onGeneratePrompt?: (text: string) => void; sourceId?: string; getGenerationSummary?: (text: string) => string; referenceSummary?: string; promptSelectionDisabled?: boolean }) {
-  const renderFence = ({ children, node }: FenceProps) => {
-    const block = agentPromptBlock(text, node);
-    return <AgentCodeBlock {...block} onSelectPrompt={onSelectPrompt}
-      onOptimizePrompt={block.actionablePrompt ? onOptimizePrompt : undefined}
-      onGeneratePrompt={block.actionablePrompt ? onGeneratePrompt : undefined}
-      sourceId={`${sourceId || "answer"}:${node?.position?.start.offset ?? "unknown"}`}
-      generationSummary={block.actionablePrompt && block.copyText ? getGenerationSummary?.(block.copyText) : undefined}
-      referenceSummary={referenceSummary} promptSelectionDisabled={promptSelectionDisabled}>{children}</AgentCodeBlock>;
-  };
-  return <FenceRenderer.Provider value={renderFence}><AnswerBody text={text} /></FenceRenderer.Provider>;
+export function AgentMarkdown(props: AnswerProps) {
+  return <FenceContext.Provider value={props}><AnswerBody text={props.text} /></FenceContext.Provider>;
 }
 
 const AnswerBody = memo(function AnswerBody({ text }: { text: string }) {

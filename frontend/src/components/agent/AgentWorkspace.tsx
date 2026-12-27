@@ -2,7 +2,7 @@
  * src/components/AgentWorkspace.tsx, commit 1e9d5af60aadd9117a835cc2da43908b8e3370dd.
  * MIT, Copyright (c) 2026 CookSleep. Server snapshots replace the source store.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, ImagePlus, Info, LoaderCircle, MessageSquare, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RotateCcw, Search, SlidersHorizontal, Square, Trash2, X } from 'lucide-react';
 import { useModalFocus } from '../../hooks/useModalFocus';
@@ -16,12 +16,12 @@ import type { GenerationJobRecord } from '../../types';
 import { getActiveAgentRounds, getAgentBranchLeafId, getAgentRoundPath, getAgentSiblingRounds } from '../../utils/playground/agentConversationState';
 import { agentPhaseLabels, getAgentAssistantBlocks, getAgentImageProgress, getAgentJobFailure, getAgentRequestFailure, getAgentRoundStatus, getAgentRoundSummary, getAgentToolLabel, getAgentInternalToolStatus, isAgentInternalTool, isAgentImageTool, isAgentRequestActive } from '../../utils/playground/agentAssistantBlocks';
 import { insertMention, referenceKey, resolveAgentPromptImageReferences, type ReferenceChoice } from '../../utils/playground/agentImageReferences';
-import { AGENT_DRAFT_KEY, AGENT_IMAGE_MODE_PREFIX, AGENT_PROMPT_EXECUTIONS_KEY, acknowledgeAgentDraft, clearPendingPromptExecution, draftFromPendingAgentSubmission, readAgentDrafts, readAgentImageMode, readPendingAgentSubmissions, readPendingPromptExecutions, saveAgentImageMode, savePendingPromptExecution, shouldSubmitAgentOnKey, type AgentDraft, type PendingAgentSubmission, type PendingPromptExecution } from '../../utils/playground/agentSubmission';
+import { AGENT_DRAFT_KEY, AGENT_IMAGE_MODE_PREFIX, AGENT_PROMPT_EXECUTIONS_KEY, acknowledgeAgentDraft, clearPendingPromptExecution, draftFromPendingAgentSubmission, readAgentDrafts, readAgentImageMode, readPendingAgentSubmissions, readPendingPromptExecutions, saveAgentDraftChanges, saveAgentImageMode, savePendingPromptExecution, shouldSubmitAgentOnKey, type AgentDraft, type PendingAgentSubmission, type PendingPromptExecution } from '../../utils/playground/agentSubmission';
 import { resolveAuto4k } from '../../utils/compatibleRecipe';
 import { agentTextProfileIssue } from '../../utils/profileSettings';
 import { agentJobSource, sharedImageCount, type AgentGalleryCommand, type GalleryImageSettings } from '../../utils/agentGalleryBridge';
-import { readLocalPreferences } from '../../utils/localPreferences';
-import { AGENT_INPUT_PREFERENCES_EVENT, readAgentInputPreferences } from '../../utils/agentInputPreferences';
+import { LOCAL_PREFERENCES_KEY, readLocalPreferences } from '../../utils/localPreferences';
+import { AGENT_INPUT_PREFERENCES_EVENT, AGENT_INPUT_PREFERENCES_KEY, readAgentInputPreferences } from '../../utils/agentInputPreferences';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { copyFinalImageToClipboard } from '../../utils/imageClipboard';
 import { AgentReferencePicker } from './AgentReferencePicker';
@@ -57,7 +57,6 @@ const statusText: Record<string, string> = { queued: '等待执行', running: '�
 const taskTypeText: Record<string, string> = { chat: '连续对话', image_edit: '图片编辑', image_generation: '图片生成', prompt: '提示词创作', analysis: '图片分析', reverse: '提示词反推', prompt_optimization: '提示词优化' };
 const taskHistoryReasonText: Record<string, string> = { legacy_context_missing: '旧会话缺少已确认的完整任务资料', legacy_requirements_in_history: '旧任务的完整要求仍保存在历史消息中', target_changed_requires_prior_evidence: '新增目标与旧图片、旧约束的关系尚待确认', unreconciled_user_addition: '历史补充尚未完整整理到当前任务' };
 const referenceRoleText: Record<string, string> = { target: '主要图片', lighting: '辅助 · 光线', style: '辅助 · 风格', subject: '辅助 · 主体', composition: '辅助 · 构图', other: '辅助 · 其他' };
-function safeStorageSet(key: string, value: string) { try { localStorage.setItem(key, value); } catch { /* UI preferences may be unavailable; submission journal is handled separately. */ } }
 function errorText(reason: unknown) { return reason instanceof Error ? reason.message : '请求未完成'; }
 function sameOriginImage(url?: string | null) { if (!url) return ''; try { const value = new URL(url, location.origin); return value.origin === location.origin ? value.href : ''; } catch { return ''; } }
 
@@ -160,15 +159,27 @@ function ResultCard({ job, preview, onOpen, onSaved, onRecovered, onError, onRef
   </article>;
 }
 
-export default function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, onLibraryChanged, onJobsChanged, focusConversationId, focusToken, galleryCommand, galleryImageSettings, onGalleryImageSettingsChange }: AgentWorkspaceProps) {
+function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, onLibraryChanged, onJobsChanged, focusConversationId, focusToken, galleryCommand, galleryImageSettings, onGalleryImageSettingsChange }: AgentWorkspaceProps) {
   const [config, setConfig] = useState<AgentConfigResponse | null>(null);
   const [preferences, setPreferences] = useState(readLocalPreferences);
   const [inputPreferences, setInputPreferences] = useState(readAgentInputPreferences);
+  const [restoredRequests] = useState(() => readPendingAgentSubmissions(localStorage).filter(entry => !entry.preserveDraft));
   const [drafts, setDrafts] = useState<Record<string, Draft>>(() => {
-    const restored = readAgentDrafts(localStorage, readLocalPreferences().persistInputOnRestart);
-    for (const entry of readPendingAgentSubmissions(localStorage)) if (!entry.preserveDraft) restored[entry.conversationId] = draftFromPendingAgentSubmission(entry, restored[entry.conversationId]);
+    const restored = readAgentDrafts(localStorage, preferences.persistInputOnRestart);
+    // A journal survives even without a draft (storage disabled or interrupted
+    // before the first save). Never replace an existing working copy at boot.
+    if (!restoredRequests.length) return restored;
+    let hasStoredDrafts = false;
+    try { hasStoredDrafts = preferences.persistInputOnRestart && localStorage.getItem(AGENT_DRAFT_KEY) !== null; }
+    catch { /* Fall back to the frozen input if draft storage is unavailable. */ }
+    for (const entry of restoredRequests) {
+      const id = entry.conversationId;
+      if (!hasStoredDrafts || !restored[id]) restored[id] = draftFromPendingAgentSubmission(entry, restored[id]);
+    }
     return restored;
   });
+  const savedDrafts = useRef<Record<string, Draft> | undefined>(undefined);
+  const [draftSaveError, setDraftSaveError] = useState('');
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [handoffBusy, setHandoffBusy] = useState(false);
@@ -235,7 +246,8 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
   const unconfirmedSubmission = pending.find(entry => entry.conversationId === activeId && !submittingRequestIds.has(entry.payload.requestId));
   const unconfirmedPromptExecution = promptExecutions.find(entry => entry.conversationId === activeId && !postingPromptExecutionIds.has(entry.payload.requestId));
   const workspaceSnapshot = useRef(current); workspaceSnapshot.current = current;
-  const storedDraft = useMemo(() => drafts[draftKey] || emptyDraft(), [drafts, draftKey]);
+  const restoredRequest = uncertain && restoredRequests.find(entry => entry.payload.requestId === uncertain.payload.requestId);
+  const storedDraft = useMemo(() => restoredRequest ? draftFromPendingAgentSubmission(restoredRequest, drafts[draftKey]) : drafts[draftKey] || emptyDraft(), [restoredRequest, drafts, draftKey]);
   const sharedSelection = useMemo(() => galleryImageSettings && ({
     profileId: galleryImageSettings.profileId, model: galleryImageSettings.model,
   }), [galleryImageSettings]);
@@ -327,7 +339,7 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
       </select>
     </label>
   );
-  const detailRound = current?.conversation.rounds.find(round => round.id === detailRoundId);
+  const detailRound = detailRoundId ? current?.conversation.rounds.find(round => round.id === detailRoundId) : undefined;
   const detailRequest = current?.request?.id === detailRound?.requestId ? current?.request : null;
   const taskContext = current?.taskContext;
   const overrideMatchesTask = !draft.contextOverrideFor || draft.contextOverrideFor.taskId === (taskContext?.taskId || null) && draft.contextOverrideFor.branchRoundId === (current?.conversation.activeRoundId || null);
@@ -533,7 +545,9 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
     return () => {disposed = true;};
   }, [active, galleryCommand?.id, busy, uploading, inFlight, uncertain?.payload.requestId]);
 
-  const firstSizeRef = resolveAgentPromptImageReferences(draft.text, rounds, new Set((current?.jobs || []).filter(job => job.result_path && ['succeeded','accepted'].includes(job.status)).map(job => job.id)), draft.refs.map(choice => choice.reference)).refs[0];
+  const firstSizeRef = active && (sizeOpen || draft.sizeMode === 'auto4k')
+    ? resolveAgentPromptImageReferences(draft.text, rounds, new Set((current?.jobs || []).filter(job => job.result_path && ['succeeded','accepted'].includes(job.status)).map(job => job.id)), draft.refs.map(choice => choice.reference)).refs[0]
+    : undefined;
   const firstSizeChoice = firstSizeRef ? draft.refs.find(choice => referenceKey(choice.reference) === referenceKey(firstSizeRef)) : undefined;
   const firstSizeAsset = firstSizeRef ? current?.images.find(image => referenceKey(image.source) === referenceKey(firstSizeRef)) : undefined;
   const firstSizeJob = firstSizeRef?.kind === 'job' ? current?.jobs.find(job => job.id === firstSizeRef.jobId) : undefined;
@@ -582,12 +596,6 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
     setNotice('已加入本轮参考图；填写修改要求后发送。'); textarea.current?.focus();
   }, [draftLocked, uploading, handoffBusy, refs, inputLimit, updateDraft, setNotice, setError]);
 
-  function acknowledgeDraft(key: string, revision: number) {
-    const clearInput = readAgentInputPreferences().clearInputAfterSubmit;
-    setDrafts(old => (draftRevisions.current[key] || 0) !== revision || !old[key] ? old : {
-      ...old, [key]: acknowledgeAgentDraft(old[key], clearInput),
-    });
-  }
   function setRequestAuthorization(kind: 'images' | 'search', allowed: boolean) {
     if (activeIdRef.current !== activeId) return;
     authorizationRevision.current[kind] += 1;
@@ -599,10 +607,42 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
     if (activeIdRef.current !== key) return;
     if (authorizationRevision.current.search === revision.search) setAllowWebSearch(false);
   }
-  function acknowledgeSubmission(entry: PendingAgentSubmission, boundary: AgentSubmissionBoundary) {
-    acknowledgeDraft(entry.conversationId, boundary.draft);
+  function acknowledgeSubmission(entry: PendingAgentSubmission, boundary: AgentSubmissionBoundary, receipt: AgentSnapshot) {
     acknowledgeAuthorization(entry.conversationId, boundary.authorization);
-    if (!entry.preserveDraft) setDrafts(old => { const saved = old[entry.conversationId]; return !saved || saved.contextScope !== entry.payload.contextScope || JSON.stringify(saved.historyRoundIds || []) !== JSON.stringify(entry.payload.historyRoundIds || []) ? old : { ...old, [entry.conversationId]: { ...saved, contextScope: 'task', historyRoundIds: [] } }; });
+    const key = entry.conversationId;
+    const restored = restoredRequests.some(item => item.payload.requestId === entry.payload.requestId);
+    const clearInput = readAgentInputPreferences().clearInputAfterSubmit;
+    setDrafts(old => {
+      const saved = old[key];
+      if (!saved) return old;
+      const { payload } = entry;
+      const sameScope = (saved.contextScope || 'task') === (payload.contextScope || 'task')
+        && (saved.contextScope !== 'selected' || JSON.stringify(saved.historyRoundIds || []) === JSON.stringify(payload.historyRoundIds || []));
+      let matches = (draftRevisions.current[key] || 0) === boundary.draft;
+      if (matches && restored) {
+        matches = saved.text === payload.prompt && saved.origin === payload.origin && sameScope &&
+          saved.editId === (payload.derivedFromRoundId || null);
+        if (matches) {
+          // Typed mentions add references at send time. Resolve them on the
+          // original parent path, never against a newer selected branch.
+          const refs = saved.refs.map(choice => choice.reference);
+          matches = JSON.stringify(refs) === JSON.stringify(payload.refs);
+          if (!matches && refs.length < payload.refs.length) {
+            const branch = getAgentRoundPath(receipt.conversation, payload.parentRoundId);
+            const available = receipt.jobs.filter(job => job.result_path && ['succeeded', 'accepted'].includes(job.status));
+            const resolved = resolveAgentPromptImageReferences(saved.text, branch, new Set(available.map(job => job.id)), refs);
+            matches = !resolved.missing.length && JSON.stringify(resolved.refs) === JSON.stringify(payload.refs);
+          }
+        }
+      }
+      if (matches) return { ...old, [key]: acknowledgeAgentDraft(saved, clearInput) };
+      // The previous send consumed its explicit scope even if the next
+      // keystroke arrived before the receipt. Keep new text and attachments.
+      if (sameScope && saved.contextScope && saved.contextScope !== 'task') {
+        return { ...old, [key]: { ...saved, contextScope: 'task', historyRoundIds: [], contextOverrideFor: null } };
+      }
+      return old;
+    });
   }
   const retryAccepted = useCallback(async (_receipt: AgentImageRetryReceipt, conversationId: string) => {
     onJobsChanged?.();
@@ -636,21 +676,54 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
     if (active && !galleryCommand && !search.trim() && !activeIdRef.current && conversations.length) setActiveId(conversations[0].id);
   }, [active, galleryCommand, search, conversations]);
   useEffect(() => {
-    const refreshPreferences = () => setPreferences(readLocalPreferences());
+    const refreshPreferences = (event: Event) => {
+      if ('key' in event && event.key !== null && event.key !== LOCAL_PREFERENCES_KEY) return;
+      setPreferences(readLocalPreferences());
+    };
     window.addEventListener('ipl:local-preferences-changed', refreshPreferences);
     window.addEventListener('storage', refreshPreferences);
     return () => { window.removeEventListener('ipl:local-preferences-changed', refreshPreferences); window.removeEventListener('storage', refreshPreferences); };
   }, []);
   useEffect(() => {
-    const refresh = () => setInputPreferences(readAgentInputPreferences());
+    const refresh = (event: Event) => {
+      if ('key' in event && event.key !== null && event.key !== AGENT_INPUT_PREFERENCES_KEY) return;
+      setInputPreferences(readAgentInputPreferences());
+    };
     window.addEventListener(AGENT_INPUT_PREFERENCES_EVENT, refresh);
     window.addEventListener('storage', refresh);
     return () => { window.removeEventListener(AGENT_INPUT_PREFERENCES_EVENT, refresh); window.removeEventListener('storage', refresh); };
   }, []);
+  const draftsToSave = preferences.persistInputOnRestart ? drafts : undefined;
   useEffect(() => {
-    if (!preferences.persistInputOnRestart) { try { localStorage.removeItem(AGENT_DRAFT_KEY); } catch { /* optional */ } return; }
-    safeStorageSet(AGENT_DRAFT_KEY, JSON.stringify(drafts));
-  }, [drafts, preferences.persistInputOnRestart]);
+    const persist = draftsToSave !== undefined;
+    let current = true;
+    const failed = () => {
+      if (current) setDraftSaveError(persist
+        ? '草稿未能保存到浏览器，请在刷新前复制需要保留的内容。'
+        : '未能清除浏览器中保存的草稿，请检查存储权限。');
+    };
+    const save = () => {
+      // The preference can change while this write waits behind another tab.
+      if (readLocalPreferences({ requireDraftPreference: true }).persistInputOnRestart !== persist) return;
+      if (!persist) {
+        savedDrafts.current = undefined;
+        localStorage.removeItem(AGENT_DRAFT_KEY);
+        if (current) setDraftSaveError('');
+        return;
+      }
+      const { saved, conflict } = saveAgentDraftChanges(localStorage, savedDrafts.current, draftsToSave);
+      savedDrafts.current = saved;
+      if (current) setDraftSaveError(conflict ? '其他页面已修改草稿，本页更改未覆盖它。请在刷新前复制需要保留的内容。' : '');
+    };
+    // Only the optional draft buffer shares this lock. Do not delay a
+    // submission, its safety journal, or the local input behind it.
+    try {
+      const locks = window.navigator?.locks;
+      if (locks) void locks.request(AGENT_DRAFT_KEY, save).catch(failed);
+      else save();
+    } catch { failed(); }
+    return () => { current = false; };
+  }, [draftsToSave]);
   useEffect(() => {
     setScrollbarActive(false);
     return () => {
@@ -1259,6 +1332,7 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
       <div className="agent-input-area">
         <div className="agent-content-column">
         {notice && <p role="status" className="agent-notice">{notice}<button aria-label="关闭提示" onClick={() => setNotice('')}><X size={13} /></button></p>}
+        {draftSaveError && <p role="alert" className="agent-error">{draftSaveError}</p>}
         {error && <p role="alert" className="agent-error">{error}<button aria-label="关闭错误" onClick={() => setError('')}><X size={13} /></button></p>}
         {unconfirmedSubmission && <div className="agent-uncertain"><strong>上次提交结果尚未确认</strong><p>冻结的内容与请求 ID 已保留，重载不会自动重新收费提交。</p><button aria-label="检查原请求状态" disabled={busy} onClick={() => void reconcile(unconfirmedSubmission)}>检查原请求状态</button><button aria-label="用同一请求恢复" disabled={busy} onClick={() => void reconcile(unconfirmedSubmission, true)}>用同一请求恢复</button></div>}
         {unconfirmedPromptExecution && <div className="agent-uncertain" aria-label="直接生成回执待确认"><strong>直接生成回执待确认</strong><p>本次冻结：{unconfirmedPromptExecution.payload.imageCount} 张 · {unconfirmedPromptExecution.payload.imageConfig.model || '供应商默认图片模型'} · {unconfirmedPromptExecution.payload.params.size} · {unconfirmedPromptExecution.payload.params.quality}。原请求 ID 与配方已保存；刷新仅检查原回执。</p><button type="button" aria-label="检查本次直接生成状态" disabled={busy} onClick={() => void checkPromptExecution(unconfirmedPromptExecution)}>检查本次生成状态</button></div>}
@@ -1348,3 +1422,5 @@ export default function AgentWorkspace({ active, onOpenSettings, onProfileChange
     {picker && <AgentReferencePicker remaining={targetPicker ? 1 : Math.max(0, inputLimit - draft.refs.length)} onClose={() => { setPicker(false); setTargetPicker(false); }} onSelect={choices => { if (targetPicker && choices[0]) void changeTaskContext([{ op: 'set_target', ref: choices[0].reference }]); else updateDraft({ refs: [...draft.refs, ...choices.filter(choice => !draft.refs.some(existing => referenceKey(existing.reference) === referenceKey(choice.reference)))] }); }} />}
   </section>;
 }
+
+export default memo(AgentWorkspace);
