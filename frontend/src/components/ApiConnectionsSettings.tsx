@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Plus, Trash2, Copy, ArrowUp, ArrowDown, RefreshCw, KeyRound, Check, ChevronLeft } from 'lucide-react';
-import { apiConnections as connections } from '../api/client';
+import { apiConnections as connections, confirmProfileList } from '../api/client';
 import { copyApiProfile, reorderApiProfiles } from '../api/profileActions';
 import type { ApiConnectionProfile, ApiConnectionProfiles, ApiProtocol, CatalogModel, ConnectionModelDiscovery, ModelCatalog, UiLanguage } from '../types';
 import { connectionEndpointPreview, parseProfileModels, profileValidation } from '../utils/profileSettings';
@@ -206,11 +206,11 @@ export default function ApiConnectionsSettings({ onSaved, uiLanguage, isDefaultC
     if(!collection||dirty||busy||from===to)return;
     const ids=collection.profiles.map(p=>p.id);if(!ids.includes(from)||!ids.includes(to))return;
     const next=ids.filter(id=>id!==from);next.splice(ids.indexOf(to),0,from);
-    void mutate(()=>reorderApiProfiles(next),config?.id);
+    void mutate(()=>reorderApiProfiles(next).then(confirmProfileList),config?.id);
   };
   const duplicate=()=>{
     if(!stored||dirty||busy)return;
-    const id=crypto.randomUUID();void mutate(()=>copyApiProfile(stored.id,id,stored.display_name.slice(0,92)+(en?' Copy':' 副本')),id);
+    const id=crypto.randomUUID();void mutate(()=>copyApiProfile(stored.id,id,stored.display_name.slice(0,92)+(en?' Copy':' 副本')).then(confirmProfileList),id);
   };
   const setDefault=async()=>{
     if(!stored||!config||dirty||busy||!config.configured)return;

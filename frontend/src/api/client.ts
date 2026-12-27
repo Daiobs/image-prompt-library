@@ -197,6 +197,24 @@ export const mediaUrl = (path?: string) => {
   return `/media/${path}`;
 };
 
+const providersPath = '/api/generation-providers';
+const profilesPath = providersPath + '/openai-compatible/profiles';
+const profilePath = (id: string) => `${profilesPath}/${encodeURIComponent(id)}`;
+const catalogPath = (id: string) => profilePath(id) + '/models';
+
+// Refresh local readers only. This does not run provider model discovery.
+export function confirmProfileList(value: OpenAICompatibleProfiles) {
+  readJson.refreshPending(profilesPath);
+  return value;
+}
+
+async function writeProfile(id: string, init: RequestInit, setDefault = false) {
+  const value = await json<OpenAICompatibleProfiles>(profilePath(id) + (setDefault ? '/default' : ''), init);
+  if (!setDefault) readJson.refreshPending(catalogPath(id));
+  readJson.refreshPending(providersPath);
+  return confirmProfileList(value);
+}
+
 export const api = isDemoMode ? {
   health: () => Promise.resolve({ ok: true, version: 'demo' }),
   config: () => Promise.resolve<AppConfig>({ version: 'demo', library_path: 'GitHub Pages read-only sandbox', database_path: 'Static JSON bundle', preferred_prompt_language: 'en', features: { camelot: { percival: true } } }),
@@ -348,13 +366,20 @@ export const api = isDemoMode ? {
     if (!response.ok) throw new Error(await responseError(response));
     return response.json();
   },
-  generationProviders: () => readJson<GenerationProviderStatus[]>('/api/generation-providers'),
-  openAICompatibleProfiles: () => readJson<OpenAICompatibleProfiles>('/api/generation-providers/openai-compatible/profiles'),
-  openAICompatibleModels: (id: string) => readJson<ModelCatalog>(`/api/generation-providers/openai-compatible/profiles/${encodeURIComponent(id)}/models`),
-  refreshOpenAICompatibleModels: (id: string) => json<ModelCatalog>(`/api/generation-providers/openai-compatible/profiles/${encodeURIComponent(id)}/models/refresh`, { method: 'POST' }),
-  saveOpenAICompatibleProfile: (id: string, payload: OpenAICompatibleProfileSave) => json<OpenAICompatibleProfiles>(`/api/generation-providers/openai-compatible/profiles/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
-  deleteOpenAICompatibleProfile: (id: string) => json<OpenAICompatibleProfiles>(`/api/generation-providers/openai-compatible/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  defaultOpenAICompatibleProfile: (id: string) => json<OpenAICompatibleProfiles>(`/api/generation-providers/openai-compatible/profiles/${encodeURIComponent(id)}/default`, { method: 'PUT' }),
+  generationProviders: () => readJson<GenerationProviderStatus[]>(providersPath),
+  openAICompatibleProfiles: () => readJson<OpenAICompatibleProfiles>(profilesPath),
+  openAICompatibleModels: (id: string) => readJson<ModelCatalog>(catalogPath(id)),
+  refreshOpenAICompatibleModels: async (id: string) => {
+    const catalog = await json<ModelCatalog>(catalogPath(id) + '/refresh', { method: 'POST' });
+    // A refresh can finish after the connection changed. Only the local cache
+    // GET is authoritative for a reader of the current connection.
+    readJson.refreshPending(catalogPath(id));
+    readJson.refreshPending(profilesPath);
+    return catalog;
+  },
+  saveOpenAICompatibleProfile: (id: string, payload: OpenAICompatibleProfileSave) => writeProfile(id, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteOpenAICompatibleProfile: (id: string) => writeProfile(id, { method: 'DELETE' }),
+  defaultOpenAICompatibleProfile: (id: string) => writeProfile(id, { method: 'PUT' }, true),
   openAICompatibleConfig: () => json<OpenAICompatibleConfig>('/api/generation-providers/openai-compatible/config'),
   saveOpenAICompatibleConfig: (payload: Omit<OpenAICompatibleConfig, 'api_key_present'> & { api_key?: string }) => json<OpenAICompatibleConfig>('/api/generation-providers/openai-compatible/config', { method: 'PUT', body: JSON.stringify(payload) }),
   codexNativeAuthStart: () => json<CodexNativeAuthStart>('/api/generation-providers/openai-codex-native/auth/start', { method: 'POST' }),
