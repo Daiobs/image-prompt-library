@@ -63,6 +63,12 @@ export function readAgentDrafts(storage: Pick<Storage, 'getItem'>, enabled: bool
   } catch { return {}; }
 }
 
+// A request restored from the journal may still need its first draft write.
+// Capture only the entries we read before any queued lock or write can fail.
+export function loadedAgentDrafts(drafts: Record<string, AgentDraft>): Record<string, AgentDraft> {
+  return Object.fromEntries(Object.entries(drafts).filter(([, draft]) => originalDrafts.has(draft)));
+}
+
 // Drafts are immutable per conversation. Merge only this tab's edits into
 // the latest v1 container, including entries this client cannot interpret.
 // This never writes the separate submission journal or resolves a request.

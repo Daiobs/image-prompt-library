@@ -9,17 +9,19 @@ async function compile(file) {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
   }).outputText;
 }
-function evaluate(code, dependencies) {
+function evaluate(code, dependencies, { timers = new Map(), confirm = () => false } = {}) {
+  let nextTimer = 0;
   const module = { exports: {} };
   const window = {
     localStorage: { getItem: () => 'en', setItem() {} }, addEventListener() {}, removeEventListener() {},
-    setTimeout: () => 1, clearTimeout() {}, matchMedia: () => ({ matches: true }),
+    setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; },
+    clearTimeout(key) { timers.delete(key); }, matchMedia: () => ({ matches: true }),
   };
   const document = { documentElement: {}, addEventListener() {}, removeEventListener() {} };
-  new Function('require', 'module', 'exports', 'window', 'document', 'location', 'HTMLElement', code)(name => {
+  new Function('require', 'module', 'exports', 'window', 'document', 'location', 'HTMLElement', 'confirm', code)(name => {
     assert.ok(name in dependencies, name);
     return dependencies[name];
-  }, module, module.exports, window, document, { search: '' }, class {});
+  }, module, module.exports, window, document, { search: '' }, class {}, confirm);
   return module.exports;
 }
 const app = await compile('App.tsx'), detail = await compile('components/ItemDetailModal.tsx');
@@ -42,7 +44,7 @@ function deferred() {
 }
 
 // Keep the real App navigation and detail controls, with independently scheduled reads and writes.
-async function mount(code, api, props = {}) {
+async function mount(code, api, props = {}, environment = {}) {
   const slots = [], effects = [];
   let cursor, dirty, tree;
   const hooks = {
@@ -92,7 +94,7 @@ async function mount(code, api, props = {}) {
   for (const name of ['TopBar', 'FiltersPanel', 'ExploreView', 'CardsView', 'ItemDetailModal', 'ItemEditorModal', 'TrashModal', 'QuickCaptureModal', 'gallery/GalleryWorkspace', 'agent/AgentWorkspace', 'ConfigPanel', 'BatchActionDialog']) {
     deps['./components/' + name] = { __esModule: true, default: name, trashLabels: () => ({}) };
   }
-  const Component = evaluate(code, deps).default;
+  const Component = evaluate(code, deps, environment).default;
   const flush = async () => {
     for (let i = 0; i < 12; i++) {
       if (dirty) {
@@ -145,6 +147,82 @@ test('repeating edit A shares its pending read and A → B → A keeps only the 
   reads[2].resolve({ ...item('A'), title: 'latest' }); await h.flush();
   assert.equal(h.find('ItemEditorModal').item.title, 'latest');
   assert.equal(h.find('CardsView').editingItemId, undefined);
+});
+
+for (const action of ['close', 'mobile-hero-close', 'backdrop', 'escape']) {
+  test('a pending move to trash allows exit via ' + action + ' without starting another write', async () => {
+    const pending = deferred(), timers = new Map();
+    let calls = 0, closed = 0;
+    const h = await mount(detail, {}, {
+      onDelete: () => { calls++; return pending.promise; },
+      onClose: () => { closed++; },
+    }, { timers });
+    const deletion = h.find('detail-delete-button').onClick(); await h.flush();
+    h.find('detail-delete-button').onClick();
+    assert.equal(calls, 1);
+    assert.ok(h.all('edit-button').every(button => button.disabled));
+    assert.ok(h.all('detail-delete-button').every(button => button.disabled));
+    const backdrop = h.find('modal-backdrop');
+    if (action === 'escape') backdrop.onKeyDown({ key: 'Escape', preventDefault() {} });
+    else if (action === 'backdrop') backdrop.onClick();
+    else {
+      assert.ok(!h.find(action).disabled);
+      h.find(action).onClick();
+    }
+    for (const timer of [...timers.values()]) timer();
+    assert.equal(closed, 1);
+    h.unmount(); pending.resolve(); await deletion;
+    assert.equal(closed, 1);
+  });
+}
+
+test('a close animation cannot dismiss the next detail after the pending delete succeeds', async () => {
+  const timers = new Map(), pending = deferred();
+  let closed = 0;
+  const h = await mount(detail, {}, { onDelete: () => pending.promise, onClose: () => { closed++; } }, { timers });
+  const deletion = h.find('detail-delete-button').onClick(); await h.flush();
+  h.find('modal-backdrop').onClick();
+  pending.resolve(); await deletion; h.unmount();
+  for (const timer of [...timers.values()]) timer();
+  assert.equal(closed, 0);
+});
+
+for (const next of ['same visit', 'other item', 'reopened', 'editor']) {
+  test('late trash receipt affects only the original detail visit: ' + next, async () => {
+    const pending = deferred(), requests = [];
+    const h = await mount(app, { deleteItem: id => { requests.push(id); return pending.promise; } }, {}, { confirm: () => true });
+    const open = h.find('CardsView').onOpen;
+    open('A'); await h.flush();
+    const modal = h.find('ItemDetailModal');
+    const deletion = modal.onDelete(item('A'));
+    if (next !== 'same visit') {
+      modal.onClose(); await h.flush();
+      open(next === 'reopened' ? 'A' : 'B'); await h.flush();
+      if (next === 'editor') { h.find('ItemDetailModal').onEdit(item('B')); await h.flush(); }
+      if (next === 'reopened') await h.find('ItemDetailModal').onDelete(item('A'));
+    }
+    assert.deepEqual(requests, ['A']);
+    pending.resolve(item('A')); await deletion; await h.flush();
+    assert.equal(h.find('gallery/GalleryWorkspace').refreshKey, 1);
+    if (next === 'editor') assert.equal(h.find('ItemEditorModal').item.id, 'B');
+    else if (next === 'same visit') assert.equal(h.find('ItemDetailModal'), undefined);
+    else assert.equal(h.find('ItemDetailModal').id, next === 'reopened' ? 'A' : 'B');
+  });
+}
+
+test('a lost trash receipt is reported as unconfirmed and never replayed', async () => {
+  let count = 0;
+  const h = await mount(app, {
+    deleteItem: async () => { count++; throw new TypeError('network interrupted'); },
+  }, {}, { confirm: () => true });
+  h.find('CardsView').onOpen('A'); await h.flush();
+  await h.find('ItemDetailModal').onDelete(item('A')); await h.flush();
+  assert.equal(count, 1);
+  assert.equal(h.find('toast-title').children, 'trashUnconfirmed');
+  assert.equal(h.find('ItemDetailModal').id, 'A');
+  h.find('ItemDetailModal').onClose(); await h.flush();
+  assert.equal(h.find('ItemDetailModal'), undefined);
+  assert.equal(count, 1);
 });
 
 test('a favorite write cannot overlap an edit or erase previously saved tags', async () => {

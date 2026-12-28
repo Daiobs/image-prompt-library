@@ -242,13 +242,16 @@ export default function ItemDetailModal({
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const modalRef = useRef<HTMLDivElement | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
+  const closeTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(closeTimer.current), [id]);
 
   const handleClose = () => {
-    if (isClosing || mutation === 'delete') return;
+    if (isClosing || closeTimer.current !== undefined) return;
     setIsClosing(true);
     const opener = openerRef.current;
     const delay = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 180;
-    window.setTimeout(() => {
+    closeTimer.current = window.setTimeout(() => {
+      closeTimer.current = undefined;
       onClose();
       window.setTimeout(() => {
         const fallbacks = Array.from(document.querySelectorAll<HTMLElement>('[data-card-id]'))
@@ -551,7 +554,7 @@ export default function ItemDetailModal({
                   <div className="placeholder hero-image">{t('noImage')}</div>
                 )}
                 <div className="mobile-hero-actions" aria-label={t('itemActions')}>
-                  <button className="modal-icon-button mobile-hero-close" onClick={handleClose} disabled={mutation === 'delete'} aria-label={t('close')}>
+                  <button className="modal-icon-button mobile-hero-close" onClick={handleClose} aria-label={t('close')}>
                     <X size={20} strokeWidth={2.25} />
                   </button>
                   {(selectedImage || showMutations) && (
@@ -603,7 +606,7 @@ export default function ItemDetailModal({
                     </button>}
                     {allowManagementActions && <details className="detail-more-actions"><summary className="modal-icon-button" tabIndex={0} aria-label={t('moreActions')} title={t('moreActions')}><Ellipsis size={18} /></summary><button type="button" className="detail-delete-button" onClick={handleDelete} disabled={deleteBusy}><Trash2 size={18} />{t('deleteReference')}</button></details>}
                   </span>
-                  <button className="modal-icon-button close" onClick={handleClose} disabled={mutation === 'delete'} aria-label={t('close')}>
+                  <button className="modal-icon-button close" onClick={handleClose} aria-label={t('close')}>
                     <X size={20} strokeWidth={2.25} />
                   </button>
                 </div>

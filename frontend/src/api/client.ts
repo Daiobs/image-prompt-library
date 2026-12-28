@@ -352,7 +352,7 @@ export const api = isDemoMode ? {
   capture: createCaptureRequest,
   detectCaptureLanguage: (text: string, signal?: AbortSignal) => json<CaptureLanguageResult>('/api/captures/detect-language', { method: 'POST', body: JSON.stringify({ text }), signal }),
   updateItem: (id: string, payload: ItemUpdate) => json<ItemDetail>(`/api/items/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
-  deleteItem: (id: string) => json<ItemDetail>(`/api/items/${id}`, { method: 'DELETE' }),
+  deleteItem: (id: string, signal?: AbortSignal) => json<ItemDetail>(`/api/items/${id}`, { method: 'DELETE', signal }),
   restoreItem: (id: string) => json<ItemDetail>(`/api/items/${id}/restore`, { method: 'POST' }),
   permanentlyDeleteItem: (id: string) => json<ItemDetail>(`/api/items/${id}/permanent?confirmed=true`, { method: 'DELETE' }),
   batchItems: (payload: ItemBatchRequest) => json<ItemBatchResult>('/api/items/batch', { method: 'POST', body: JSON.stringify(payload) }),

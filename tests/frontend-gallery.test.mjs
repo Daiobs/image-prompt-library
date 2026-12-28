@@ -879,6 +879,67 @@ async function seedLegacyDraft(t) {
   return {legacy, stored};
 }
 
+for (const phase of ['before autosave', 'after a competing edit']) test('a new saved Gallery composer retains its first paid receipt ' + phase, async t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: new IDBFactory() });
+  t.after(() => { if (previous) Object.defineProperty(globalThis, 'indexedDB', previous); else delete globalThis.indexedDB; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const shared = new Map(), calls = [], sent = [], writes = [];
+  let online = false;
+  const open = async () => {
+    const client = submissionClient(async (url, init) => {
+      calls.push([init.method, url]);
+      if (!online) throw Error('lost receipt');
+      return Response.json(setReceipt(3));
+    }, shared);
+    let read;
+    const track = fn => (...args) => { const result = fn(...args); sent.push(result); return result; };
+    const h = inputHarness(t, { preferences: { persistInputOnRestart: true } }, {
+      pendingGeneration: client.pendingGeneration, checkSubmission: track(client.checkSubmission),
+      createGenerationJob: track(client.createGenerationJob), createGenerationSet: track(client.createGenerationSet),
+    }, {
+      readGalleryDraft: version => read = drafts.readGalleryDraft(version),
+      saveGalleryDraft: (...args) => { const result = drafts.saveGalleryDraft(...args); writes.push(result); return result; },
+    });
+    await read; await h.flush();
+    return h;
+  };
+  const type = async h => {
+    h.find('textarea', '画廊提示词').onChange({ target: { value: 'same new prompt' } }); await h.flush();
+    if (phase === 'after a competing edit') {
+      t.mock.timers.tick(400); await h.flush(); await Promise.allSettled(writes); await h.flush();
+    }
+  };
+  const submit = async h => {
+    h.find('button', '生成图片').onClick(); await h.flush(); await Promise.allSettled(sent); await h.flush();
+  };
+  const first = await open();
+  const other = phase === 'after a competing edit' ? await open() : undefined;
+  await type(first);
+  if (other) {
+    await type(other);
+    assert.match(JSON.stringify(other.tree), /其他页面已修改画廊草稿/);
+  }
+  await chooseCount(first, 3);
+  await submit(first);
+  assert.deepEqual(calls.map(([method]) => method), ['POST', 'GET']);
+  const second = other ?? await open();
+  if (!other) {
+    assert.equal(writes.length, 0);
+    await type(second);
+    assert.equal(second.find('button', '生成图片').disabled, true);
+  }
+  await submit(second);
+  assert.deepEqual(calls.map(([method]) => method), ['POST', 'GET']);
+  assert.equal(second.find('textarea', '画廊提示词').value, 'same new prompt');
+  online = true;
+  second.find('button', '检查原回执').onClick(); await second.flush();
+  await Promise.allSettled(sent); await second.flush();
+  assert.deepEqual(calls[2], calls[1]);
+  assert.equal(second.state.created, 1);
+  assert.equal(second.find('button', '生成图片').disabled, false);
+});
+
 test('concurrent legacy draft readers share a committed ID before a batch can race a single image', async t => {
   const {legacy,stored} = await seedLegacyDraft(t);
   const [a,b] = await Promise.all([drafts.readGalleryDraft(),drafts.readGalleryDraft()]);

@@ -3,12 +3,13 @@ import { readGenerationPreference } from './generationPreferences';
 import { pickCompatibleTransportOverrides } from './compatibleRecipe';
 // One optional composer buffer, never a task/image database. Opening it never submits.
 const DATABASE = 'image-prompt-library-workspace-draft';
+const isDraftId = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value);
 export function validateGalleryDraft(value: unknown): GalleryDraft | undefined {
   if(!value||typeof value!=='object')return;
   const draft=value as Partial<GalleryDraft>;
   if(typeof draft.prompt!=='string'||draft.prompt.length>200000||!Array.isArray(draft.inputs)||draft.inputs.length>16||!['openai_compatible','openai_codex_oauth_native','xai_grok_oauth'].includes(draft.provider||''))return;
   const fallback=emptyGalleryDraft();
-  const draftId = typeof draft.draftId === 'string' && /^[a-f0-9-]{36}$/.test(draft.draftId) ? draft.draftId : undefined;
+  const draftId = isDraftId(draft.draftId) ? draft.draftId : undefined;
   // Historical transport overrides belong to this current card only. The normal
   // per-profile preference reader deliberately excludes them for future tasks.
   const recipe={...readGenerationPreference({getItem:()=>JSON.stringify(draft.recipe),setItem:()=>undefined},'',draft.recipe?.model||'',draft.recipe?.protocol,draft.recipe?.service_preset),...(draft.provider==='openai_compatible'?{...pickCompatibleTransportOverrides(draft.recipe),...(draft.recipe?.transportLegacyDerived===true?{transportLegacyDerived:true as const}:{})}:{})};
@@ -34,8 +35,9 @@ function openDraft(): Promise<IDBDatabase> {
 }
 // This token belongs only to the browser's single draft buffer. It never
 // replaces draftId, which can still own an unresolved paid submission.
-export interface GalleryDraftVersion { token?: string }
+export interface GalleryDraftVersion { token?: string; draftId?: string }
 const VERSION_KEY = 'currentVersion';
+const EMPTY_ID_KEY = 'emptyDraftId';
 
 export async function readGalleryDraft(version?: GalleryDraftVersion): Promise<GalleryDraft | undefined> {
   const db = await openDraft();
@@ -47,12 +49,17 @@ export async function readGalleryDraft(version?: GalleryDraftVersion): Promise<G
       const store = tx.objectStore('draft');
       let draft: GalleryDraft | undefined;
       let token: string | undefined;
+      let emptyId: string | undefined;
       tx.oncomplete = () => {
-        if (version) version.token = token;
+        if (version) {
+          version.token = token;
+          version.draftId = draft?.draftId ?? emptyId;
+        }
         resolve(draft);
       };
       tx.onabort = () => reject(tx.error ?? new Error('无法确认草稿标识'));
       const prior = store.get(VERSION_KEY);
+      const reservation = version && store.get(EMPTY_ID_KEY);
       const request = store.get('current');
       request.onsuccess = () => {
         try {
@@ -61,8 +68,16 @@ export async function readGalleryDraft(version?: GalleryDraftVersion): Promise<G
             draft.draftId = crypto.randomUUID();
             store.put({...request.result, draftId: draft.draftId}, 'current');
           }
+          // Reserve the first submission identity before typing or autosave.
+          // No placeholder recipe should override the current provider defaults.
+          if (!draft && reservation) {
+            const id = reservation.result;
+            if (id !== undefined && !isDraftId(id)) throw Error('无法确认草稿标识');
+            emptyId = id ?? crypto.randomUUID();
+            if (id === undefined) store.put(emptyId, EMPTY_ID_KEY);
+          }
           token = prior.result;
-          if (draft && !token) {
+          if ((draft || version) && !token) {
             token = crypto.randomUUID();
             store.put(token, VERSION_KEY);
           }
@@ -88,7 +103,10 @@ export async function saveGalleryDraft(value?: GalleryDraft, version?: GalleryDr
       const next = safe ? crypto.randomUUID() : undefined;
       let conflict = false;
       tx.oncomplete = () => {
-        if (version) version.token = next;
+        if (version) {
+          version.token = next;
+          version.draftId = safe?.draftId;
+        }
         resolve();
       };
       tx.onabort = () => reject(conflict
@@ -99,6 +117,7 @@ export async function saveGalleryDraft(value?: GalleryDraft, version?: GalleryDr
         // an ordinary versioned write of an empty prompt and image list.
         store.delete('current');
         store.delete(VERSION_KEY);
+        store.delete(EMPTY_ID_KEY);
         return;
       }
       // Compare and publish together. Do not load a previous large image
@@ -107,13 +126,14 @@ export async function saveGalleryDraft(value?: GalleryDraft, version?: GalleryDr
       prior.onsuccess = () => {
         // A fresh page with persistence off has neither restored nor saved
         // a buffer. Its first explicit opt-in starts tracking on commit.
-        // A read of an empty store, in contrast, owns an explicit undefined.
+        // Opening an empty buffer already reserved its ID and version.
         if (version && Object.hasOwn(version, 'token') && prior.result !== version.token) {
           conflict = true;
           tx.abort();
           return;
         }
         store.put(safe, 'current');
+        store.delete(EMPTY_ID_KEY);
         store.put(next, VERSION_KEY);
       };
     });

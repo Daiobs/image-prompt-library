@@ -106,9 +106,10 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
       }
       if(!alive)return;
       initialized.current=true;
-      if(restored?.draftId){
-        setDraftId(restored.draftId);
-        const pending=api.pendingGeneration('gallery',restored.draftId);
+      const savedId=restored?.draftId??version.draftId;
+      if(savedId){
+        setDraftId(savedId);
+        const pending=api.pendingGeneration('gallery',savedId);
         if(pending){setPendingReceipt(pending);setUncertain(true);setCount(pending.setCount??1);}
       }
       if(editRevision.current!==0)return;

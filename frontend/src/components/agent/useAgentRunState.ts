@@ -24,6 +24,7 @@ interface Options {
   onSummary: (value: AgentConversationSummary) => void;
   onJobsChanged?: () => void;
   onAccepted: (entry: PendingAgentSubmission, boundary: AgentSubmissionBoundary, receipt: AgentSnapshot) => void;
+  onReplayRejected: (entry: PendingAgentSubmission) => void;
   onSelection: () => void;
 }
 
@@ -261,6 +262,7 @@ export function useAgentRunState(options: Options) {
     } catch (reason) {
       if (replayed && rejected(reason)) {
         clearPendingAgentSubmission(localStorage, entry.payload.requestId); refreshPending(); delete boundaries.current[entry.payload.requestId];
+        if (mounted.current && !entry.preserveDraft) callbacks.current.onReplayRejected(entry);
         throw Error(`${errorText(reason)}。图库已明确拒绝该请求；图文仍保留，可修改后发送。`);
       }
       throw Error(`${errorText(reason)}。原请求 ID 与内容已保留。`);

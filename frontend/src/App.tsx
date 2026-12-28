@@ -155,7 +155,10 @@ export default function App() {
   const selectionActionsRef = useRef<HTMLDivElement>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const batchActionInFlightRef = useRef(false);
-  const detailDeleteInFlightRef = useRef(false);
+  const detailDeletes = useRef(new Set<string>());
+  const detailVisit = useRef(0);
+  // Closing and reopening the same record starts a different detail visit.
+  useLayoutEffect(() => { detailVisit.current++; }, [detailId]);
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus>();
   const [restartRequiredVersion, setRestartRequiredVersion] = useState<string>();
   const libraryVisited = libraryView.current !== undefined;
@@ -451,16 +454,26 @@ export default function App() {
     });
   }, []);
   const deleteDetail = async (item: ItemDetail) => {
-    if (detailDeleteInFlightRef.current) return;
+    if (item.id !== detailId) return;
+    if (detailDeletes.current.has(item.id)) {
+      setToast({ title: t('trashUnconfirmed'), tone: 'error' });
+      return;
+    }
     if (!confirm(t('deleteReferenceConfirm'))) return;
-    detailDeleteInFlightRef.current = true;
+    const visit = detailVisit.current;
+    detailDeletes.current.add(item.id);
     try {
-      await api.deleteItem(item.id);
-      deleted();
-    } catch {
-      setToast({ title: t('saveFailed'), tone: 'error' });
+      await api.deleteItem(item.id, AbortSignal.timeout(30_000));
+      if (detailVisit.current === visit) deleted();
+      else savedLibraryAssets();
+    } catch (error) {
+      // Losing the receipt does not establish that the move failed.
+      const status = (error as { status?: number } | null)?.status;
+      const rejected = status && status >= 400 && status < 500 && status !== 408;
+      setToast({ title: t(rejected ? 'deleteFailed' : 'trashUnconfirmed'), tone: 'error' });
+      if (!rejected) savedLibraryAssets();
     } finally {
-      detailDeleteInFlightRef.current = false;
+      detailDeletes.current.delete(item.id);
     }
   };
   const runBatchAction = async (action: ItemBatchAction, extra: { tags?: string[]; cluster_id?: string; cluster_name?: string } = {}) => {

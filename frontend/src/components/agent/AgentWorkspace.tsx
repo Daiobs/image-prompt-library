@@ -16,7 +16,7 @@ import type { GenerationJobRecord } from '../../types';
 import { getActiveAgentRounds, getAgentBranchLeafId, getAgentRoundPath, getAgentSiblingRounds } from '../../utils/playground/agentConversationState';
 import { agentPhaseLabels, getAgentAssistantBlocks, getAgentImageProgress, getAgentJobFailure, getAgentRequestFailure, getAgentRoundStatus, getAgentRoundSummary, getAgentToolLabel, getAgentInternalToolStatus, isAgentInternalTool, isAgentImageTool, isAgentRequestActive } from '../../utils/playground/agentAssistantBlocks';
 import { insertMention, referenceKey, resolveAgentPromptImageReferences, type ReferenceChoice } from '../../utils/playground/agentImageReferences';
-import { AGENT_DRAFT_KEY, AGENT_IMAGE_MODE_PREFIX, AGENT_PROMPT_EXECUTIONS_KEY, acknowledgeAgentDraft, clearPendingPromptExecution, draftFromPendingAgentSubmission, readAgentDrafts, readAgentImageMode, readPendingAgentSubmissions, readPendingPromptExecutions, saveAgentDraftChanges, saveAgentImageMode, savePendingPromptExecution, shouldSubmitAgentOnKey, type AgentDraft, type PendingAgentSubmission, type PendingPromptExecution } from '../../utils/playground/agentSubmission';
+import { AGENT_DRAFT_KEY, AGENT_IMAGE_MODE_PREFIX, AGENT_PROMPT_EXECUTIONS_KEY, acknowledgeAgentDraft, clearPendingPromptExecution, draftFromPendingAgentSubmission, loadedAgentDrafts, readAgentDrafts, readAgentImageMode, readPendingAgentSubmissions, readPendingPromptExecutions, saveAgentDraftChanges, saveAgentImageMode, savePendingPromptExecution, shouldSubmitAgentOnKey, type AgentDraft, type PendingAgentSubmission, type PendingPromptExecution } from '../../utils/playground/agentSubmission';
 import { resolveAuto4k } from '../../utils/compatibleRecipe';
 import { agentTextProfileIssue } from '../../utils/profileSettings';
 import { agentJobSource, sharedImageCount, type AgentGalleryCommand, type GalleryImageSettings } from '../../utils/agentGalleryBridge';
@@ -53,6 +53,7 @@ type PromptChoice = {
   confirmationBoundary?: { conversationId: string; conversationRevision: number; taskId: string | null; taskRevision: number | null; branchRoundId: string | null };
 };
 const emptyDraft = (): Draft => ({ text: '', refs: [], params: { size: 'auto', quality: 'auto', background: 'auto', output_format: 'png' }, editId: null, origin: 'send' });
+const rejectedDraftPrefix = (id: string) => `rejected:${id}:`;
 const statusText: Record<string, string> = { queued: '等待执行', running: '正在响应', waiting_for_jobs: '等待图片任务', stop_requested: '正在停止后续调用', completed: '已完成', stopped: '已停止后续调用', failed: '执行失败', interrupted: '执行已中断', unknown: '上游结果未知', succeeded: '已生成', accepted: '已收录', discarded: '已清理', cancelled: '已取消', pending: '等待执行' };
 const taskTypeText: Record<string, string> = { chat: '连续对话', image_edit: '图片编辑', image_generation: '图片生成', prompt: '提示词创作', analysis: '图片分析', reverse: '提示词反推', prompt_optimization: '提示词优化' };
 const taskHistoryReasonText: Record<string, string> = { legacy_context_missing: '旧会话缺少已确认的完整任务资料', legacy_requirements_in_history: '旧任务的完整要求仍保存在历史消息中', target_changed_requires_prior_evidence: '新增目标与旧图片、旧约束的关系尚待确认', unreconciled_user_addition: '历史补充尚未完整整理到当前任务' };
@@ -232,11 +233,12 @@ function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, on
     conversationLoading, conversationLoadError, reloadConversation, inFlight, terminalObservations,
     applySnapshot, runCommand, submitPrepared, reconcile, stop, resume, newConversation } = useAgentRunState({
       active, useStream: config?.capabilities.progressTransport === 'sse', onSummary: upsertConversation,
-      onJobsChanged, onAccepted: acknowledgeSubmission, onSelection: () => setAllowWebSearch(false),
+      onJobsChanged, onAccepted: acknowledgeSubmission, onReplayRejected: keepRejectedInput, onSelection: () => setAllowWebSearch(false),
     });
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
   const draftKey = activeId || 'new';
+  const rejectedDraftKeys = useMemo(() => Object.keys(drafts).filter(key => key.startsWith(rejectedDraftPrefix(draftKey))), [drafts, draftKey]);
   const imageMode = activeId ? (Object.hasOwn(imageModes, activeId) ? imageModes[activeId] : readAgentImageMode(localStorage, activeId)) : newImageMode;
   const imagesAllowed = imageMode;
   const uncertain = pending.find(entry => entry.conversationId === activeId);
@@ -607,6 +609,17 @@ function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, on
     if (activeIdRef.current !== key) return;
     if (authorizationRevision.current.search === revision.search) setAllowWebSearch(false);
   }
+  function keepRejectedInput(entry: PendingAgentSubmission) {
+    const { conversationId, payload } = entry;
+    setDrafts(old => {
+      const currentDraft = old[conversationId];
+      if (currentDraft?.text === payload.prompt && JSON.stringify(currentDraft.refs.map(choice => choice.reference)) === JSON.stringify(payload.refs)) return old;
+      // Preserve both inputs. The copy is a local draft, never a retryable
+      // request or a way to reuse the rejected request's authorization.
+      const { text, refs } = draftFromPendingAgentSubmission(entry, currentDraft);
+      return { ...old, [rejectedDraftPrefix(conversationId) + payload.requestId]: { ...emptyDraft(), text, refs } };
+    });
+  }
   function acknowledgeSubmission(entry: PendingAgentSubmission, boundary: AgentSubmissionBoundary, receipt: AgentSnapshot) {
     acknowledgeAuthorization(entry.conversationId, boundary.authorization);
     const key = entry.conversationId;
@@ -696,6 +709,7 @@ function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, on
   const draftsToSave = preferences.persistInputOnRestart ? drafts : undefined;
   useEffect(() => {
     const persist = draftsToSave !== undefined;
+    if (persist) savedDrafts.current ??= loadedAgentDrafts(draftsToSave);
     let current = true;
     const failed = () => {
       if (current) setDraftSaveError(persist
@@ -706,8 +720,8 @@ function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, on
       // The preference can change while this write waits behind another tab.
       if (readLocalPreferences({ requireDraftPreference: true }).persistInputOnRestart !== persist) return;
       if (!persist) {
-        savedDrafts.current = undefined;
         localStorage.removeItem(AGENT_DRAFT_KEY);
+        savedDrafts.current = {};
         if (current) setDraftSaveError('');
         return;
       }
@@ -1334,6 +1348,16 @@ function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, on
         {notice && <p role="status" className="agent-notice">{notice}<button aria-label="关闭提示" onClick={() => setNotice('')}><X size={13} /></button></p>}
         {draftSaveError && <p role="alert" className="agent-error">{draftSaveError}</p>}
         {error && <p role="alert" className="agent-error">{error}<button aria-label="关闭错误" onClick={() => setError('')}><X size={13} /></button></p>}
+        {rejectedDraftKeys.map(key => {
+          const { text, refs } = drafts[key];
+          return <details key={key} className="agent-uncertain">
+            <summary>被拒绝的请求原稿 · {refs.length} 张参考图</summary>
+            <p className="agent-original-text">{text}</p>
+            <button type="button" aria-label="恢复被拒绝的图文到空输入框" disabled={draftLocked || uploading || handoffBusy || Boolean(draft.text || draft.refs.length || draft.editId)}
+              onClick={() => updateDraft({ text, refs })}>恢复到空输入框</button>
+            <button type="button" onClick={() => setDrafts(old => { const next = { ...old }; delete next[key]; return next; })}>移除此副本</button>
+          </details>;
+        })}
         {unconfirmedSubmission && <div className="agent-uncertain"><strong>上次提交结果尚未确认</strong><p>冻结的内容与请求 ID 已保留，重载不会自动重新收费提交。</p><button aria-label="检查原请求状态" disabled={busy} onClick={() => void reconcile(unconfirmedSubmission)}>检查原请求状态</button><button aria-label="用同一请求恢复" disabled={busy} onClick={() => void reconcile(unconfirmedSubmission, true)}>用同一请求恢复</button></div>}
         {unconfirmedPromptExecution && <div className="agent-uncertain" aria-label="直接生成回执待确认"><strong>直接生成回执待确认</strong><p>本次冻结：{unconfirmedPromptExecution.payload.imageCount} 张 · {unconfirmedPromptExecution.payload.imageConfig.model || '供应商默认图片模型'} · {unconfirmedPromptExecution.payload.params.size} · {unconfirmedPromptExecution.payload.params.quality}。原请求 ID 与配方已保存；刷新仅检查原回执。</p><button type="button" aria-label="检查本次直接生成状态" disabled={busy} onClick={() => void checkPromptExecution(unconfirmedPromptExecution)}>检查本次生成状态</button></div>}
         {config && !config.ready && <p className="agent-help">{config.issues.map(issue => issue.message).join('；')} <button className="agent-text-button" aria-label="打开 Agent 设置" onClick={onOpenSettings}>打开设置</button></p>}

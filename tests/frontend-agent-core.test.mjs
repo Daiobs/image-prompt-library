@@ -1742,6 +1742,62 @@ test('checking a lost receipt after reload clears only the matching persisted dr
   }
 });
 
+test('a rejected same-ID restore keeps the frozen input beside a newer draft without replaying it', async t => {
+  const key = 'ipl.agent.drafts.v1', journal = 'ipl.agent.pending-submissions.v1';
+  const first = harness(t); await first.flush();
+  first.find('textarea')[0].onKeyDown(keyEvent()); await first.flush();
+  const payload = first.submissions[0].payload;
+  first.submissions[0].reject(Error('lost receipt')); await first.flush(); first.unmount();
+  const newer = { ...savedDraft(first), text: '  Newer draft\n', refs: [reference('new-upload')] };
+  const storage = first.storage;
+  storage.set(key, JSON.stringify({ current: newer }));
+  const restored = harness(t, { storage, readStoredDrafts: true }); await restored.flush();
+  assert.equal(restored.find('textarea')[0].value, payload.prompt);
+  restored.find('button', p => p['aria-label'] === '用同一请求恢复')[0].onClick(); await restored.flush();
+  restored.requestReads[0].reject(new restored.AgentApiError(404, 'Not found')); await restored.flush();
+  assert.deepEqual(restored.submissions.map(s => s.payload), [JSON.parse(storage.get(journal))[0].payload]);
+  restored.submissions[0].reject(new restored.AgentApiError(409, 'Conflict')); await restored.flush();
+  assert.deepEqual(JSON.parse(storage.get(journal)), []);
+  assert.equal(restored.find('button', p => p['aria-label'] === '用同一请求恢复').length, 0);
+  assert.equal(restored.find('textarea')[0].value, newer.text);
+  assert.deepEqual(savedDraft(restored), newer);
+  const restoreButton = h => h.find('button', p => p['aria-label'] === '恢复被拒绝的图文到空输入框')[0];
+  assert.ok(restoreButton(restored)?.disabled, 'the original stays available without replacing newer input');
+  assert.doesNotMatch(storage.get(key), /authorization|expectedRevision|configRevision/);
+  restored.unmount();
+  const reopened = harness(t, { storage, readStoredDrafts: true }); await reopened.flush();
+  assert.equal(reopened.find('textarea')[0].value, newer.text);
+  assert.deepEqual(savedDraft(reopened), newer);
+  reopened.find('textarea')[0].onChange({ target: { value: '', selectionStart: 0 } }); await reopened.flush();
+  reopened.find('button', p => p['aria-label'] === '移除参考图 1')[0].onClick(); await reopened.flush();
+  assert.equal(restoreButton(reopened).disabled, false);
+  restoreButton(reopened).onClick(); await reopened.flush();
+  assert.equal(reopened.find('textarea')[0].value, payload.prompt);
+  assert.deepEqual(savedDraft(reopened).refs.map(choice => choice.reference), payload.refs);
+  assert.equal(reopened.requestReads.length + reopened.submissions.length, 0);
+  assert.deepEqual(JSON.parse(storage.get(journal)), []);
+});
+
+test('a failed initial journal draft write cannot swallow the first real edit after recovery', async t => {
+  const key = 'ipl.agent.drafts.v1';
+  const current = { text: 'Original', refs: [reference('kept')], params, editId: null, origin: 'send' };
+  const storage = new Map([['ipl.agent.active-conversation', 'current'], [key, JSON.stringify({ current })]]);
+  const entry = { conversationId: 'other', payload: { requestId: 'pending-only', prompt: 'Frozen', refs: [], params, origin: 'send' } };
+  const set = storage.set;
+  storage.set = (k, value) => { if (k === key) throw Error('storage full'); return set.call(storage, k, value); };
+  const h = harness(t, { storage, pending: [entry], readStoredDrafts: true }); await h.flush();
+  assert.match(JSON.stringify(h.find('p', p => p.role === 'alert')), /草稿未能保存/);
+  storage.set = set;
+  for (const value of ['First edit', 'Next edit']) {
+    h.find('textarea')[0].onChange({ target: { value, selectionStart: value.length } }); await h.flush();
+    assert.deepEqual(savedDraft(h), { ...current, text: value });
+    assert.equal(allDrafts(h).other.text, 'Frozen');
+    assert.equal(h.find('p', p => p.role === 'alert').length, 0);
+  }
+  assert.deepEqual(JSON.parse(storage.get('ipl.agent.pending-submissions.v1')), [entry]);
+  assert.equal(h.submissions.length, 0);
+});
+
 test('an accepted typed history mention clears only when its frozen branch and image still match', async t => {
   const text = 'Use @第1轮图1';
   for (const changed of [false, true]) {
