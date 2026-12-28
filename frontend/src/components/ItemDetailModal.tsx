@@ -403,6 +403,8 @@ export default function ItemDetailModal({
     if (!item || inlineMutationBusyRef.current) return;
     if (isClosing) return;
     inlineMutationBusyRef.current = true;
+    // Keep Escape inside the dialog when the focused delete button becomes disabled.
+    if (kind === 'delete') modalRef.current?.focus({ preventScroll: true });
     setMutation(kind === 'delete' ? 'delete' : 'save');
     setSaveError('');
     try {

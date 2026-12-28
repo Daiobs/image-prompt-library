@@ -157,14 +157,19 @@ for (const action of ['close', 'mobile-hero-close', 'backdrop', 'escape']) {
       onDelete: () => { calls++; return pending.promise; },
       onClose: () => { closed++; },
     }, { timers });
+    // Disabling the focused button can redirect the next key to document.body.
+    let focusInside = false;
+    h.find('polished-modal').ref.current = { focus: () => { focusInside = true; } };
     const deletion = h.find('detail-delete-button').onClick(); await h.flush();
     h.find('detail-delete-button').onClick();
     assert.equal(calls, 1);
     assert.ok(h.all('edit-button').every(button => button.disabled));
     assert.ok(h.all('detail-delete-button').every(button => button.disabled));
     const backdrop = h.find('modal-backdrop');
-    if (action === 'escape') backdrop.onKeyDown({ key: 'Escape', preventDefault() {} });
-    else if (action === 'backdrop') backdrop.onClick();
+    if (action === 'escape') {
+      assert.equal(focusInside, true, 'Escape must still reach the dialog after the delete button loses focus');
+      backdrop.onKeyDown({ key: 'Escape', preventDefault() {} });
+    } else if (action === 'backdrop') backdrop.onClick();
     else {
       assert.ok(!h.find(action).disabled);
       h.find(action).onClick();
