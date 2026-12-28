@@ -282,7 +282,6 @@ export default function ConfigPanel({
     setProviderBusy(undefined);
     closeMotionCleanupRef.current?.();
     const fallbacks = Array.from(document.querySelectorAll<HTMLElement>('.config-button, .toolbar-search input'));
-    // Static compatibility marker: focusFirstAvailable([opener, ...fallbacks]) runs after drawer exit.
     closeMotionCleanupRef.current = restoreFocusAfterMotion(drawerRef.current, [openerRef.current, ...fallbacks]);
     onClose();
   };

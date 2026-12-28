@@ -1,5 +1,5 @@
 import { emptyGalleryDraft, type GalleryDraft } from './galleryRecipe';
-import { readGenerationPreference } from './generationPreferences';
+import { normalizeGenerationPreference } from './generationPreferences';
 import { pickCompatibleTransportOverrides } from './compatibleRecipe';
 // One optional composer buffer, never a task/image database. Opening it never submits.
 const DATABASE = 'image-prompt-library-workspace-draft';
@@ -10,9 +10,12 @@ export function validateGalleryDraft(value: unknown): GalleryDraft | undefined {
   if(typeof draft.prompt!=='string'||draft.prompt.length>200000||!Array.isArray(draft.inputs)||draft.inputs.length>16||!['openai_compatible','openai_codex_oauth_native','xai_grok_oauth'].includes(draft.provider||''))return;
   const fallback=emptyGalleryDraft();
   const draftId = isDraftId(draft.draftId) ? draft.draftId : undefined;
-  // Historical transport overrides belong to this current card only. The normal
-  // per-profile preference reader deliberately excludes them for future tasks.
-  const recipe={...readGenerationPreference({getItem:()=>JSON.stringify(draft.recipe),setItem:()=>undefined},'',draft.recipe?.model||'',draft.recipe?.protocol,draft.recipe?.service_preset),...(draft.provider==='openai_compatible'?{...pickCompatibleTransportOverrides(draft.recipe),...(draft.recipe?.transportLegacyDerived===true?{transportLegacyDerived:true as const}:{})}:{})};
+  const saved = draft.recipe;
+  const recipe = normalizeGenerationPreference(saved, saved?.model || '', saved?.protocol, saved?.service_preset);
+  if (draft.provider === 'openai_compatible') {
+    Object.assign(recipe, pickCompatibleTransportOverrides(saved));
+    if (saved?.transportLegacyDerived === true) recipe.transportLegacyDerived = true;
+  }
   const templateValues=draft.templateValues&&typeof draft.templateValues==='object'?Object.fromEntries(Object.entries(draft.templateValues).filter(([key,value])=>key.length<=200&&typeof value==='string'&&value.length<=200000)):undefined;
   const inputs:GalleryDraft['inputs']=[];
   for(const input of draft.inputs){

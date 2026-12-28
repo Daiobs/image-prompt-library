@@ -25,17 +25,6 @@ class UnexpectedFinalImages:
         self.images = tuple(images)
 
 
-@dataclass(frozen=True)
-class ModelCapabilities:
-    input_modalities: tuple[str, ...] = ()
-    output_modalities: tuple[str, ...] = ()
-    modes: tuple[str, ...] = ()
-    max_input_images: int | None = None
-    param_keys: tuple[str, ...] = ()
-    image_generation: bool | None = None
-    source: str = 'unknown'
-
-
 class ImageProvider(Protocol):
     def generate(self, prompt: str, parameters: dict[str, Any],
                  input_images: list[ImageInput] | None = None,
@@ -72,7 +61,6 @@ class ProviderDescriptor:
     catalog_factory: Callable[[], ModelCatalog] | None = None
     text_factory: Callable[[], TextProvider] | None = None
     mapper_factory: Callable[[], ParamMapper] | None = None
-    legacy_executor: bool = False
 
     @property
     def automated(self) -> bool:

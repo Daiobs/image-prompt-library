@@ -253,7 +253,7 @@ function harness(t, options = {}) {
     localResultRecovery(id, signal, cursor) { localRecoveryReads.push({ id, signal, cursor }); return options.localResultRecovery?.(id, signal, cursor) ?? Promise.resolve({ requestId: id, marker: 'validated', state: 'pending', canRecover: true, message: '图片已取得，本地保存记录待恢复。', complete: true, nextCursor: null, foundJobIds: ['retained'], registeredJobIds: [], blocked: false }); },
     deleteConversation: async id => options.deleteConversation?.(id),
     upload: async file => { uploads.push(file); return options.upload?.(file) ?? { uploadId: `restored-${uploads.length}`, image: { status: 'available', url: `http://isolated.test/restored-${uploads.length}.png` } }; },
-    updateEditingTask: async (id, body) => { taskUpdates.push({ id, body }); return options.updateEditingTask?.(id, body) ?? { ...snapshot, revision: snapshot.revision + 1, editingTask: body.task }; },
+    updateTaskContext: async (id, body) => { taskUpdates.push({ id, body }); return options.updateTaskContext?.(id, body) ?? { ...snapshot, revision: snapshot.revision + 1 }; },
     conversations(cursor, signal, query) { const reply = deferred(); calls.push({ cursor, signal, query, ...reply }); return reply.promise; },
     conversation: async id => { conversationReads.push(id); return options.conversation?.(id) ?? snapshots.get(id) ?? { ...snapshot, conversation: { ...snapshot.conversation, id } }; },
     updateConversation: async (id, body) => { conversationUpdates.push({ id, body }); const current = snapshots.get(id) || snapshot; const value = { ...current, revision: current.revision + 1, conversation: { ...current.conversation, id, activeRoundId: body.activeRoundId } }; snapshots.set(id, value); return options.updateConversation?.(id, body) ?? value; },
@@ -286,10 +286,7 @@ function harness(t, options = {}) {
     '../../utils/agentGalleryBridge': galleryBridge,
     '../../utils/playground/agentImageRetry': imageRetry,
     '../../utils/recipeInputs': recipeInputs,
-    './AgentImageRetryDialog': { __esModule: true, default: 'retry-dialog' },
     './AgentImageRetryButton': { __esModule: true, default: 'retry-button' },
-    './AgentEditingTaskDialog': { __esModule: true, default: 'editing-task-dialog' },
-    './AgentFailedImageEditDialog': { __esModule: true, default: 'failed-image-edit-dialog' },
     './AgentImageOptions': { __esModule: true, default: 'image-options' }, '../gallery/SizeDialog': { __esModule: true, default: 'size-dialog' },
     '../../utils/localPreferences': {
       LOCAL_PREFERENCES_KEY: 'image-prompt-library.local-preferences.v1',
@@ -1279,9 +1276,29 @@ test('conversation editing state has no separate task editor or redundant failur
   data.editingTask = { target: { source: { kind: 'upload', uploadId: 'old-task' } }, requirements: 'Keep pose', constraints: ['Keep lighting'], auxiliaries: [] };
   const h = harness(t, { snapshot: data }); await h.flush(); const before = savedDraft(h);
   assert.equal(h.find('button', p => /当前编辑任务|使用当前生图配置重试|修改提示词后重新生成/.test(p['aria-label'] || '')).length, 0);
-  assert.equal(h.find('editing-task-dialog').length, 0);
   await h.open('生图设置'); await h.close();
   assert.deepEqual(savedDraft(h), before); assert.deepEqual(h.taskUpdates, []); assert.equal(h.submissions.length, 0);
+});
+
+test('choosing the current draft as a Prompt uses its exact text and branch without sending or generating', async t => {
+  const text = '  Keep the light.\n\nNo other changes.  ';
+  const data = displaySnapshot('completed');
+  data.revision = 12;
+  const h = harness(t, { snapshot: data, draft: { text } });
+  await h.flush();
+  const before = savedDraft(h);
+  await h.open('对话更多选项');
+  assert.deepEqual(h.taskUpdates, []);
+  const choose = h.find('button', p => p['aria-label'] === '将输入框原文设为 Prompt')[0];
+  assert.equal(choose.disabled, false);
+  choose.onClick(); await h.flush();
+  assert.deepEqual(h.taskUpdates, [{ id: 'current', body: {
+    expectedRevision: 12, branchRoundId: 'r1', taskRevision: null,
+    operations: [{ op: 'set_prompt', kind: 'selected', text }],
+  } }]);
+  assert.deepEqual(savedDraft(h), before);
+  assert.deepEqual(h.submissions, []);
+  assert.deepEqual(h.jobsChanged, []);
 });
 
 test('failed images receive current shared settings and retain distinct retry results without replacing the draft', async t => {

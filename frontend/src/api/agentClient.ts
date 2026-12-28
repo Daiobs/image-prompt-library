@@ -149,17 +149,11 @@ export type AgentTaskContextOperation =
   | { op: 'select_prompt' | 'restore_prompt'; id: string }
   | { op: 'set_unresolved'; items: string[] };
 export type AgentReferenceRole = 'lighting' | 'style' | 'subject' | 'composition' | 'other';
-export interface AgentEditingTaskInput {
-  target: AgentReference | null;
-  auxiliaries: Array<{ ref: AgentReference; role: AgentReferenceRole }>;
-  requirements: string; constraints: string[];
-  workflow: 'auto' | 'image-prompt-reverse' | 'gpt-image';
-}
 export interface AgentEditingTask {
   version: 1; conversationId: string; branchRoundId: string | null;
   target: { assetId: string; source: AgentReference } | null;
   auxiliaries: Array<{ assetId: string; source: AgentReference; role: AgentReferenceRole }>;
-  requirements: string; constraints: string[]; workflow: AgentEditingTaskInput['workflow'];
+  requirements: string; constraints: string[]; workflow: 'auto' | 'image-prompt-reverse' | 'gpt-image';
   needsTargetSelection: boolean;
   configIdentity: { mode: AgentConfig['apiConfigMode']; textProfileId: string | null; textModel: string; imageProfileId: string | null; imageModel: string };
 }
@@ -321,7 +315,6 @@ export const agentApi = {
   executePrompt: (id: string, payload: AgentPromptExecutionInput) => request<AgentSnapshot>(`/conversations/${encodeURIComponent(id)}/prompt-executions`, { method: 'POST', body: JSON.stringify(payload) }),
   promptExecutionReceipt: (id: string, conversationId: string, signal?: AbortSignal) => request<AgentSnapshot>(`/prompt-executions/${encodeURIComponent(id)}?conversation_id=${encodeURIComponent(conversationId)}`, { signal }),
   updateTaskContext: (id: string, payload: { expectedRevision: number; branchRoundId: string | null; taskRevision: number | null; operations: AgentTaskContextOperation[] }) => request<AgentSnapshot>(`/conversations/${encodeURIComponent(id)}/task-context`, { method: 'PATCH', body: JSON.stringify(payload) }),
-  updateEditingTask: (id: string, payload: { expectedRevision: number; branchRoundId: string | null; task: AgentEditingTaskInput | null }) => request<AgentSnapshot>(`/conversations/${encodeURIComponent(id)}/editing-task`, { method: 'PATCH', body: JSON.stringify(payload) }),
   retryImage: (jobId: string, payload: AgentImageRetryInput) => request<AgentImageRetryReceipt>(`/${encodeURIComponent(jobId)}/retry-current`, { method: 'POST', body: JSON.stringify(payload) }, '/api/generation-jobs'),
   imageRetryReceipt: (retryId: string, conversationId: string) => request<AgentImageRetryReceipt>(`/retry-submissions/${encodeURIComponent(retryId)}?conversation_id=${encodeURIComponent(conversationId)}`, {}, '/api/generation-jobs'),
   conversations: (cursor?: string, signal?: AbortSignal, query?: string) => request<{ conversations: AgentConversationSummary[]; nextCursor: string | null }>(`/conversations?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}${query?.trim() ? `&q=${encodeURIComponent(query.trim())}` : ''}`, { signal }),
