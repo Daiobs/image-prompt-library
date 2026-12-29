@@ -49,10 +49,11 @@ function harness(t, job, overrides = {}) {
     '../../utils/clipboard': { copyTextToClipboard: async text => { events.copies.push(text); return typeof overrides.copyResult === 'function' ? overrides.copyResult() : overrides.copyResult ?? true; } },
     '../../hooks/useModalFocus': { useModalFocus: () => ({ containerRef: {}, handleModalKeyDown() {} }) },
     '../GenerationResultSummary': { GenerationResultSummary: 'GenerationResultSummary' }, './DetailModal.css': {},
+    './LocalEdit': {__esModule:true, default:'LocalEdit'}, './EditCanvas': {EditCompare:'EditCompare'},
   }, { localStorage: overrides.storage ?? { getItem: () => null, setItem() {} }, setTimeout(callback) { timers.push(callback); return timers.length; }, clearTimeout(id) { timers[id - 1] = undefined; } });
   function render() {
     cursor = 0; dirty = false;
-    tree = DetailModal({ job, t: key => key, onClose() {}, onLightbox() {}, onChange: updated => { events.changed++; events.updated = updated; }, onAccepted: (id, autoTitle) => { events.accepted.push(id); events.naming.push(autoTitle); }, onReuse: (...args) => events.reused.push(args), onVersion: overrides.onVersion });
+    tree = DetailModal({ job, t: key => key, onClose() {}, onLightbox() {}, onChange: updated => { events.changed++; events.updated = updated; }, onAccepted: (id, autoTitle) => { events.accepted.push(id); events.naming.push(autoTitle); }, onReuse: (...args) => events.reused.push(args), onVersion: overrides.onVersion, onEdited: overrides.onEdited, onBeginEdit: overrides.onBeginEdit });
     effects.splice(0).forEach(effect => effect());
   }
   async function flush() { for (let i = 0; i < 20; i++) { if (dirty) render(); await Promise.resolve(); } if (dirty) render(); }
@@ -69,6 +70,23 @@ const job = {
   parameters: { size: '2160x3840', quality: 'max', compatible_profile_name: 'Selected provider', input_images: [{ id: 'ref', name: 'Source original', result_path: 'originals/reference.png' }] },
   metadata: { requested: { quality: 'high', moderation: 'low' }, decoded_image: { width: 941, height: 1676, format: 'webp' } },
 };
+
+test('restore and new local edits keep their version and never overwrite the ordinary draft', async t => {
+  const edited = { ...job, parameters:{ ...job.parameters, local_edit:{version:1} } };
+  for (const restore of [false, true]) {
+    let invalidated = 0;
+    const h = harness(t, edited, {onEdited:assert.fail, onBeginEdit:()=>invalidated++});
+    h.find('button', p => p.children?.includes?.(restore ? '恢复选区' : '局部编辑')).onClick();
+    await h.flush();
+    assert.equal(invalidated, 1);
+    assert.equal(h.find('LocalEdit').job, edited);
+    assert.equal(h.find('LocalEdit').restoring, restore);
+    assert.deepEqual(h.events.reused, []);
+    assert.deepEqual(h.events.writes, []);
+  }
+  const unknown = harness(t, {...edited,status:'failed',metadata:{failure:{outcomeUnknown:true}}}, {onEdited:assert.fail});
+  assert.equal(unknown.find('button', p => p.className === 'pg-detail-reuse'), undefined);
+});
 
 test('a detached detail recovery requests workspace invalidation without replaying an old job', async t => {
   const pending = {...job, status:'failed', result_path:null,metadata:{

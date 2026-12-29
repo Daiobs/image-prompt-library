@@ -78,6 +78,7 @@ function harness(t, name, props = {}, options = {}) {
     '../../utils/generationQueueHistory': { clearGenerationQueueHistory() {} }, '../../utils/generationSiblings': { mapGenerationRetryJob: value => value },
     '../NativeImageParameters': { __esModule: true, default: 'NativeImageParameters' },
     fflate: {}, '../GenerationResultSummary': { GenerationResultSummary: 'GenerationResultSummary' },
+    './LocalEdit': {__esModule:true, default:'LocalEdit'}, './EditCanvas': {EditCompare:'EditCompare'},
     '../GenerationQueueDrawer': { __esModule: true, default: 'GenerationQueueDrawer', groupGenerationQueueJobs: () => [] },
     '../ToolbarSelect': { __esModule: true, default: 'ToolbarSelect' },
   };

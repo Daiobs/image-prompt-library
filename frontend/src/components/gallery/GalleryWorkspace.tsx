@@ -329,6 +329,7 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
     const current=()=>read.current()&&revision===draftRevision.current;
     try{
     const fresh=await api.generationJob(job.id,{revision:detailMutation.current});if(!current())return;
+    if(!editResult&&fresh.parameters?.local_edit){setDetail(fresh);return;}
     if(['agent_native','agent_native_batch'].includes(fresh.provider)){if(sendToAgent){sendToAgent(fresh,editResult?'reference':'conversation');return;}const agent=agentJobSource(fresh);if(agent&&onOpenAgent){closeDetail();onOpenAgent(agent.conversationId);return;}setError('此原生 Responses 结果的 Agent 会话已不可用，请从 Agent 开始新会话并主动选择该图。');return;}
     setLocalCommand({id:Date.now(),job:fresh,editResult});closeDetail();
   }catch(e){if(current())setError(String(e));}finally{read.finish();}},[sendToAgent,onOpenAgent,closeDetail,ownsScope,beginDetailRead]);
@@ -404,6 +405,17 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
       onQueueChanged();
     } finally { operation.finish(); }
   }
+  const createdJobs=(created?:GenerationJobRecord[])=>{
+      if(!ownsScope())return;
+      invalidateHistory();
+      if(created?.length){
+        const ids=new Set(created.map(job=>job.id));
+        setJobs(current=>[...created,...current.filter(job=>!ids.has(job.id))]);
+        setTotal(current=>current+created.filter(job=>!jobs.some(existing=>existing.id===job.id)).length);
+        setLoading(false);setFromCache(false);setStatus('');saveGalleryFilter('');setQuery('');
+      }
+      setBatch(undefined);setSelected(new Set());setMessage('');resultsRef.current?.scrollTo({top:0});setMutationRevision(value=>value+1);onQueueChanged();
+    };
   return <section className="pg-gallery" hidden={!active} aria-label="画廊工作区">
     <header className="pg-gallery-header"><div className={`pg-gallery-filters ${selected.size?'is-inactive':''}`} inert={selected.size>0} aria-hidden={selected.size>0||undefined}><ToolbarSelect className="pg-status-filter" label="任务状态筛选" value={status} disabled={!active||selected.size>0} onChange={value=>{setStatus(value);saveGalleryFilter(value);setSelected(new Set());}} options={[{value:'',label:'全部状态'},{value:'active',label:'进行中'},{value:'successful',label:'成功'},{value:'accepted',label:'已收录'},{value:'failed',label:'失败'}]}/><label><Search size={17}/><input aria-label="搜索生成历史" placeholder="搜索提示词、模型或任务…" value={query} onChange={e=>setQuery(e.target.value)}/></label><button aria-label="刷新生成历史" title={fromCache?'上次列表 · 正在后台更新':refreshing?'正在更新生成历史':'刷新生成历史'} aria-busy={refreshing} onClick={()=>void refresh()}><RefreshCw size={17} className={refreshing?'pg-history-refreshing':undefined}/></button>
       {active&&<GenerationQueueDrawer t={t} libraryScope={libraryScope} awaitingLibrary={awaitingLibrary} placement="gallery" open={queueOpen} refreshKey={refreshKey} onChanged={(updated?:GenerationJobRecord)=>{if(!ownsScope())return;invalidateHistory();if(updated?.status==='discarded'){setJobs(current=>current.filter(job=>job.id!==updated.id));if(jobs.some(job=>job.id===updated.id))setTotal(current=>Math.max(0,current-1));setBatch(current=>current?{...current,jobs:current.jobs.filter(job=>job.id!==updated.id)}:current);discardDetail(updated.id,updated);setSelected(current=>{const next=new Set(current);next.delete(updated.id);return next;});}setMutationRevision(value=>value+1);}} onOpen={()=>{if(ownsScope())onQueueOpenChange(true);}} onClose={()=>{if(!ownsScope())return;onQueueOpenChange(false);void refresh();}} onOpenJob={job=>{if(!ownsScope())return;onQueueOpenChange(false);void openJob(job);}} onOpenBatch={(batchJobs,batchTotal,groupId)=>{if(!ownsScope())return;onQueueOpenChange(false);closeDetail();setBatch({id:groupId,jobs:batchJobs.filter(job=>job.status!=='discarded'),total:batchTotal});setBatchOpenVersion(value=>value+1);setSelected(new Set());setQuery('');setStatus('');resultsRef.current?.scrollTo({top:0});}} onOpenProviders={()=>{if(!ownsScope())return;onQueueOpenChange(false);onOpenSettings();}}/>}
@@ -419,18 +431,12 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
     {scopeReady&&!batch&&jobs.length<total&&<button className="pg-load-more" disabled={refreshing} onClick={()=>void refresh('more')}>已加载 {jobs.length} / {total} · 加载更多</button>}
     </div>
     {(error||loadError||message)&&<div className={`pg-gallery-feedback ${error||loadError?'is-error':''}`} role={error||loadError?'alert':'status'}><span>{error||(loadError?`${fromCache?'当前显示上次列表，历史更新失败：':''}${loadError}`:message)}</span><button aria-label="关闭画廊提示" onClick={()=>{setError('');setLoadError('');setMessage('');}}><X size={15}/></button></div>}
-    <InputBar active={active} draftRevision={draftRevision} command={localCommand} imageSettingsCommand={imageSettingsCommand} preferences={preferences} t={t} onCreated={(created?:GenerationJobRecord[])=>{
-      if(!ownsScope())return;
-      invalidateHistory();
-      if(created?.length){
-        const ids=new Set(created.map(job=>job.id));
-        setJobs(current=>[...created,...current.filter(job=>!ids.has(job.id))]);
-        setTotal(current=>current+created.filter(job=>!jobs.some(existing=>existing.id===job.id)).length);
-        setLoading(false);setFromCache(false);setStatus('');saveGalleryFilter('');setQuery('');
-      }
-      setBatch(undefined);setSelected(new Set());setMessage('');resultsRef.current?.scrollTo({top:0});setMutationRevision(value=>value+1);onQueueChanged();
-    }} onOpenSettings={onOpenSettings} configurationRevision={configurationRevision} promptVariablesEnabled={promptVariablesEnabled} promptLanguage={promptLanguage} preferredProvider={preferredProvider} onOpenAgent={onOpenAgent} onImageSettingsChange={onImageSettingsChange} onSendToAgent={sendToAgent}/>
-    {scopeReady&&detail&&active&&!largeJob&&<DetailModal key={detail.id} job={detail} onVersion={id=>void openJob({id})} t={t} onClose={closeDetail} onChange={updateDetail} onAccepted={(id,autoTitle)=>{if(!ownsScope())return;invalidateHistory();closeDetail();onAccepted(id,autoTitle);}} onReuse={reuse} onSendToAgent={sendToAgent} onLightbox={()=>{if(ownsScope())setLightbox(detail.id);}}/ >}
+    <InputBar active={active} draftRevision={draftRevision} command={localCommand} imageSettingsCommand={imageSettingsCommand} preferences={preferences} t={t} onCreated={createdJobs} onOpenSettings={onOpenSettings} configurationRevision={configurationRevision} promptVariablesEnabled={promptVariablesEnabled} promptLanguage={promptLanguage} preferredProvider={preferredProvider} onOpenAgent={onOpenAgent} onImageSettingsChange={onImageSettingsChange} onSendToAgent={sendToAgent}/>
+    {scopeReady&&detail&&active&&!largeJob&&<DetailModal key={detail.id} job={detail} onVersion={id=>void openJob({id})} t={t} onClose={closeDetail}
+      onBeginEdit={()=>{detailSequence.current++;pendingDetail.current=undefined;}} onEdited={job=>{
+      if(!ownsScope()||activeDetail.current?.id!==detail.id)return;
+      closeDetail();createdJobs([job]);
+    }} onChange={updateDetail} onAccepted={(id,autoTitle)=>{if(!ownsScope())return;invalidateHistory();closeDetail();onAccepted(id,autoTitle);}} onReuse={reuse} onSendToAgent={sendToAgent} onLightbox={()=>{if(ownsScope())setLightbox(detail.id);}}/ >}
     {scopeReady&&largeJob&&active&&<Lightbox src={mediaUrl(largeJob.result_path!)} currentIndex={largeIndex} total={resultJobs.length} onClose={()=>setLightbox(undefined)} onPrev={()=>setLightbox(resultJobs[(largeIndex-1+resultJobs.length)%resultJobs.length].id)} onNext={()=>setLightbox(resultJobs[(largeIndex+1)%resultJobs.length].id)}/>}
   </section>;
 }

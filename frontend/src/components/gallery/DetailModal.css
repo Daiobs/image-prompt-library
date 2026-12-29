@@ -15,6 +15,8 @@
 .pg-detail-unavailable.failed>span { color:#b54738; }
 .pg-detail-refined .pg-detail-info { display:flex;flex-direction:column;min-height:0;max-height:none;overflow:hidden;padding:0; }
 .pg-detail-scroll { flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:26px 32px 18px;scrollbar-gutter:stable; }
+.pg-detail-refined .pg-compare-toggle { color:var(--accent);border:0;border-radius:8px;background:color-mix(in srgb,var(--accent) 8%,transparent);padding:5px 8px; }
+.pg-detail-refined .pg-edit-compare img { width:100%;height:100%;object-fit:contain; }
 .pg-detail-heading { display:flex;align-items:center;gap:9px;margin:0 34px 24px 0;font-size:11px;color:var(--muted); }
 .pg-detail-status { padding:2px 6px;border-radius:4px;background:color-mix(in srgb,var(--ink) 4%,transparent); }
 .pg-detail-status.failed { color:#b54738; }

@@ -12,6 +12,8 @@ import { GenerationResultSummary } from '../GenerationResultSummary';
 import LocalResultRecovery from '../LocalResultRecovery';
 import { localResultRecovery, localResultRecoveryLabel } from '../../utils/localResultRecovery';
 import './DetailModal.css';
+import LocalEdit from './LocalEdit';
+import { EditCompare } from './EditCanvas';
 
 interface Props {
   job: GenerationJobRecord;
@@ -23,6 +25,8 @@ interface Props {
   onSendToAgent?: (job: GenerationJobRecord, intent: 'reference' | 'conversation') => void;
   onLightbox: () => void;
   onVersion?: (id: string) => void;
+  onEdited?: (job: GenerationJobRecord) => void;
+  onBeginEdit?: () => void;
 }
 
 const AUTO_TITLE_KEY = 'ipl:gallery-auto-title:v1';
@@ -40,7 +44,9 @@ function parameter(value: unknown) {
     ? String(value) : '未记录';
 }
 
-export default function DetailModal({ job, t, onClose, onChange, onAccepted, onReuse, onSendToAgent, onLightbox, onVersion }: Props) {
+export default function DetailModal({ job, t, onClose, onChange, onAccepted, onReuse, onSendToAgent, onLightbox, onVersion, onEdited, onBeginEdit }: Props) {
+  const [editing, setEditing] = useState<'new' | 'restore'>();
+  const [compare, setCompare] = useState(false);
   const [versions, setVersions] = useState<GalleryVersion[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -55,7 +61,7 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
   const [itemsLoading, setItemsLoading] = useState(false);
   const [copied, setCopied] = useState(0);
   const copyRequestRef = useRef(0);
-  const {containerRef,handleModalKeyDown}=useModalFocus<HTMLDivElement>(onClose,{fallbackFocusSelector:'.pg-gallery:not([hidden]) .gallery-history-trigger'});
+  const {containerRef,handleModalKeyDown}=useModalFocus<HTMLDivElement>(onClose,{active:!editing,fallbackFocusSelector:'.pg-gallery:not([hidden]) .gallery-history-trigger'});
 
   useEffect(() => () => { copyRequestRef.current += 1; }, []);
 
@@ -154,12 +160,20 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
     }
   }
 
+  const local = Boolean(job.parameters?.local_edit);
+  const original = local && canUse && inputs[0]?.previewUrl;
+  function beginEdit(mode: 'new' | 'restore') {
+    onBeginEdit?.();
+    setEditing(mode);
+  }
+  if (editing && onEdited) return <LocalEdit job={job} restoring={editing === 'restore'}
+    onBack={() => setEditing(undefined)} onCreated={onEdited}/>;
   return <div className="pg-overlay pg-detail-overlay" onClick={onClose}>
     <section className="pg-detail pg-detail-refined" ref={containerRef} role="dialog" aria-modal="true" aria-label="生成任务详情" tabIndex={-1} onKeyDown={handleModalKeyDown} onClick={e => e.stopPropagation()}>
       <button className="pg-detail-close" aria-label="关闭生成详情" title="关闭" data-modal-initial-focus onClick={onClose}><X size={20}/></button>
       <div className="pg-detail-body">
         <div className="pg-detail-image">
-          {canUse ? <>
+          {compare && original ? <EditCompare original={original} current={mediaUrl(job.result_path!)}/> : canUse ? <>
             <button className="pg-detail-original" onClick={onLightbox} aria-label="查看原图大图"><img src={mediaUrl(job.result_path!)} alt="生成结果"/></button>
             {actualSize && <span className="pg-detail-image-size" title="实际文件尺寸">{actualSize}</span>}
             <a className="pg-detail-download" href={mediaUrl(job.result_path!)} download aria-label="下载原图" title="下载原图"><Download size={18}/></a>
@@ -167,7 +181,9 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
         </div>
         <div className="pg-detail-info">
           <div className="pg-detail-scroll">
-            <div className="pg-detail-heading"><span>生成详情</span><span className={`pg-detail-status ${job.status}`}>{status}</span></div>
+            <div className="pg-detail-heading"><span>生成详情</span><span className={`pg-detail-status ${job.status}`}>{status}</span>
+              {original && <button className="pg-compare-toggle" aria-pressed={compare} onClick={() => setCompare(!compare)}>{compare ? '关闭对比' : '对比原图'}</button>}
+            </div>
             {versions.length > 1 && <nav className="pg-detail-versions" aria-label="编辑版本">
               {versions.map(({id, status, parent_id}, index) => {
                 const parent = parent_id && numbers.get(parent_id);
@@ -201,7 +217,7 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
             <details className="pg-detail-provenance"><summary>请求配方与来源</summary><dl><dt>供应商</dt><dd>{parameter(job.parameters?.compatible_profile_name || job.provider)}</dd><dt>请求模型</dt><dd>{parameter(job.model)}</dd><dt>任务 ID</dt><dd>{job.id}</dd></dl><pre>{JSON.stringify(job.parameters, null, 2)}</pre></details>
             <p className="pg-detail-created">创建于 <time dateTime={job.created_at}>{new Date(job.created_at).toLocaleString()}</time></p>
             {job.accepted_image_id && <p className="pg-detail-saved"><Check size={14}/>已收录到 Library，重复操作不会再次创建资产。</p>}
-            {job.status === 'failed' && !recovery && <p className="pg-note">{unknown ? t('generationVerifyReceipt') : '需要再次生成时请先恢复配方。重新提交可能收费，不会自动重试。'}</p>}
+            {job.status === 'failed' && !recovery && <p className="pg-note">{unknown ? t('generationVerifyReceipt') : local ? '可恢复选区后修改。重新提交可能收费，不会自动重试。' : '需要再次生成时请先恢复配方。重新提交可能收费，不会自动重试。'}</p>}
           </div>
           <div className="pg-detail-bottom">
             {error && <p role="alert" className="pg-error">{error}</p>}
@@ -227,7 +243,9 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
               <button className="pg-detail-save-confirm" disabled={busy || (attachMode && !target)} onClick={() => void accept()}>{busy ? '保存中…' : '确认保存'}</button>
             </div>}
             <div className="pg-detail-actions">
-              {!recovery && <button className="pg-detail-reuse" onClick={() => onReuse(job)}><RotateCcw size={16}/>恢复配方</button>}
+              {!recovery && (!local || (onEdited && !unknown && !['queued','running'].includes(job.status))) &&
+                <button className="pg-detail-reuse" disabled={local && (busy || saveOpen)} onClick={() => local ? beginEdit('restore') : onReuse(job)}><RotateCcw size={16}/>{local ? '恢复选区' : '恢复配方'}</button>}
+              {canUse && !recovery && onEdited && <button disabled={busy || saveOpen} onClick={() => beginEdit('new')}>局部编辑</button>}
               <button disabled={!canUse} onClick={() => onReuse(job, true)}><ImagePlus size={16}/>继续编辑</button>
               {canUse && onSendToAgent && <button onClick={() => onSendToAgent(job, 'reference')}><MessageSquare size={16}/>带到 Agent 继续</button>}
               {canUse && !job.accepted_image_id && <button className="pg-detail-save" aria-expanded={saveOpen} onClick={() => setSaveOpen(!saveOpen)}>{saveOpen ? '取消收录' : '保存到 Library'}</button>}

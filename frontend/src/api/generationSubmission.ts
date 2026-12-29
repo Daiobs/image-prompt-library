@@ -18,7 +18,7 @@ function remember(key: string, id: string) {
   else window.localStorage.setItem(key, id);
 }
 
-export type GenerationComposer = 'gallery' | 'panel';
+export type GenerationComposer = 'gallery' | 'panel' | `local-edit-${string}`;
 type GenerationTarget = { composer: GenerationComposer | undefined; setCount?: GenerationSetCount; draftId?: string };
 type AcceptanceTarget = { jobId: string; itemId?: string };
 export type PendingSubmission = { key: string; id: string; acceptance?: AcceptanceTarget } & Partial<GenerationTarget>;
@@ -68,7 +68,7 @@ function validReceiptId(value: unknown) {
   return typeof value === 'string' && value.length > 0 && value.trim() === value;
 }
 
-async function decodeReceipt<T>(response: Response, {acceptance, setCount}: PendingSubmission): Promise<T> {
+async function decodeReceipt<T>(response: Response, {acceptance, setCount, composer}: PendingSubmission): Promise<T> {
   const value = await response.json();
   if (acceptance) {
     const job = value?.job, item = value?.item, images = item?.images;
@@ -87,6 +87,9 @@ async function decodeReceipt<T>(response: Response, {acceptance, setCount}: Pend
     }
   } else if (!validReceiptId(value?.id) || value.jobs !== undefined) {
     throw new Error('返回的任务与原提交不符，请检查历史记录。');
+  } else if (composer?.startsWith('local-edit-') && (value.mode !== 'image_edit' || !value.parameters?.local_edit
+    || value.metadata?.gallery_edit?.parent_id !== composer.slice('local-edit-'.length))) {
+    throw new Error('局部编辑回执与原版本不符，请检查历史记录。');
   }
   return value;
 }
