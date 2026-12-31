@@ -140,6 +140,23 @@ def test_detail_does_not_mix_versions_when_an_edit_commits_during_the_read(tmp_p
     assert after["first_image"]["original_path"] == after["images"][0]["original_path"] == "originals/after.png"
 
 
+def test_cluster_pages_preserve_id_and_name_matches_across_visibility_filters(tmp_path):
+    repo = ItemRepository(tmp_path / "library")
+    with connect(repo.library_path) as conn:
+        conn.executemany("INSERT INTO clusters(id,name,created_at,updated_at) VALUES(?,?,'2026','2026')",
+                         [("first", "Study"), ("second", "first"), ("other", "Other")])
+        conn.executemany("""INSERT INTO items(id,title,slug,cluster_id,archived,deleted_at,created_at,updated_at)
+                            VALUES(?1,?1,?1,?2,?3,?4,'2026','2026')""", [
+            ("a", "first", 0, None), ("b", "second", 0, None), ("c", "first", 1, None),
+            ("d", "second", 0, "2026"), ("e", "other", 0, None),
+        ])
+    page = repo.list_items(cluster="first", offset=1, limit=1)
+    assert page.total == 2 and [item.id for item in page.items] == ["b"]
+    assert repo.list_items(cluster="first", limit=0).total == 2
+    assert [item.id for item in repo.list_items(cluster="first", q="archived:true").items] == ["c"]
+    assert [item.id for item in repo.list_items(cluster="first", trashed=True).items] == ["d"]
+
+
 def test_cluster_previews_are_batched_and_keep_one_image_per_visible_card(tmp_path, monkeypatch):
     repo = ItemRepository(tmp_path / "library")
     with connect(repo.library_path) as conn:

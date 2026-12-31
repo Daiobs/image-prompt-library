@@ -648,6 +648,10 @@ class ItemRepository:
         if trashed: archived = None
         if archived is not None: where.append("i.archived=?"); params.append(int(archived))
         if cluster:
+            # Most cards are visible. Without ANALYZE, SQLite can prefer
+            # scanning every unarchived item to using the cluster index.
+            if not trashed and archived is False:
+                where = [f"likely({condition})" for condition in where]
             where.append("(i.cluster_id=? OR i.cluster_id=(SELECT id FROM clusters WHERE name=?))")
             params += [cluster, cluster]
         if tag:
