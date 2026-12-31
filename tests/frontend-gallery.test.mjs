@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
 import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
-import { Zip, ZipPassThrough, unzipSync } from 'fflate';
+import { zipSync, unzipSync } from 'fflate';
 import { clientCode, setReceipt, submissionClient } from './frontend-generation-submission-fixture.mjs';
 
 const modules = new Map();
@@ -1913,6 +1913,17 @@ test('legacy history displays its transport fallback until the user explicitly c
   assert.equal(message(), undefined);
 });
 
+const workerSource = await readFile(new URL('../frontend/src/components/gallery/originalZip.worker.ts', import.meta.url), 'utf8');
+const workerJs = ts.transpileModule(workerSource, {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
+class OriginalZipWorker {
+  postMessage(files, transfer) {
+    const scope = {postMessage: data => this.onmessage({data})};
+    new Function('require', 'exports', 'self', workerJs)(() => ({zipSync}), {}, scope);
+    scope.onmessage({data: structuredClone(files, {transfer})});
+  }
+  terminate() {}
+}
+
 const workspaceSource = await readFile(new URL('../frontend/src/components/gallery/GalleryWorkspace.tsx', import.meta.url), 'utf8');
 const workspaceJs = ts.transpileModule(workspaceSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
 function workspaceHarness(t, api, overrides = {}, environment = {}) {
@@ -1926,7 +1937,7 @@ function workspaceHarness(t, api, overrides = {}, environment = {}) {
   };
   const jsx = (type, props) => ({ type, props });
   const deps = { react: hooks, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' }, 'lucide-react': new Proxy({}, { get: (_, key) => key }),
-    fflate: { Zip, ZipPassThrough }, '../../api/client': { api, mediaUrl: path => `/media/${path}` },
+    './originalZip.worker?worker': {__esModule:true, default:environment.worker || OriginalZipWorker}, '../../api/client': { api, mediaUrl: path => `/media/${path}` },
     '../../utils/galleryRecipe': recipe, './InputBar': { __esModule: true, default: 'InputBar' }, './TaskGrid': { __esModule: true, default: 'TaskGrid' }, './DetailModal': { __esModule: true, default: 'DetailModal' }, './Lightbox': { __esModule: true, default: 'Lightbox' }, './GalleryWorkspace.css': {},
     '../../utils/agentGalleryBridge': agentGalleryBridge,
     '../ToolbarSelect': { __esModule: true, default: 'ToolbarSelect' },
@@ -3345,6 +3356,7 @@ test('an old queue batch refreshes outside the global page and uses its current 
   assert.equal(calls.archives.length, 1);
   const archive = new Uint8Array(await calls.archives[0].arrayBuffer());
   assert.equal(new DataView(archive.buffer).getUint16(8, true), 0, 'store without compression');
+  assert.equal(new DataView(archive.buffer).getUint16(6, true) & 8, 0, 'stream readers require the stored size up front');
   assert.deepEqual(unzipSync(archive), { 'old-slot.webp': bytes });
   assert.equal(calls.clicks, 1); assert.equal(anchor.download, 'generation-results.zip');
   assert.deepEqual(calls.revoked, ['blob:isolated-download']);
@@ -3357,6 +3369,36 @@ test('an old queue batch refreshes outside the global page and uses its current 
   assert.deepEqual(calls.sets, ['old-batch', 'old-batch', 'old-batch']);
   harness.node('button', props => props.children === '返回全部历史').onClick(); await harness.flush();
   assert.deepEqual(harness.node('TaskGrid').jobs.map(job => job.id), ['newer-global-job']);
+});
+
+for (const cancel of [false, true]) test('packaging original files in order, cancel during ZIP: ' + cancel, async t => {
+  const files = {'one.png':new Uint8Array([1,0,2]), 'two.webp':new Uint8Array([7,8])};
+  const jobs = Object.keys(files).map(name => historicalJob({id:name.split('.')[0], result_path:name}));
+  let worker, archive, terminated = 0, clicks = 0;
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({jobs, total:jobs.length}),
+  }, {}, {
+    fetch: async url => new Response(files[url.slice('/media/'.length)]),
+    worker: class extends OriginalZipWorker {
+      postMessage(...args) { worker = this; this.finish = () => super.postMessage(...args); }
+      terminate() { terminated++; }
+    },
+    URL: {createObjectURL(blob) { archive = blob; return 'blob:test'; }, revokeObjectURL() {}},
+    document: {createElement: () => ({click() { clicks++; }})},
+    setTimeout: fn => fn(),
+  });
+  await h.flush();
+  h.node('TaskGrid').onSelection(new Set(['one','two'])); await h.flush();
+  h.node('button', p => p.children?.includes?.('打包原图')).onClick(); await h.flush();
+  assert.ok(worker);
+  if (cancel) h.node('button', p => p.children === '取消选择').onClick();
+  worker.finish(); await h.flush();
+  assert.equal(terminated, 1);
+  assert.equal(clicks, cancel ? 0 : 1);
+  if (cancel) return assert.equal(archive, undefined);
+  const packed = new Uint8Array(await archive.arrayBuffer());
+  assert.deepEqual(Object.keys(unzipSync(packed)), Object.keys(files));
+  assert.deepEqual(unzipSync(packed), files);
 });
 
 test('reopening the same batch focuses its results each time, while refresh does not steal focus', async t => {
@@ -3832,6 +3874,36 @@ test('gallery passes opt-in naming through collection to the application and clo
   h.node('DetailModal').onAccepted('new-library-item', true); await h.flush();
   assert.deepEqual(accepted, [['new-library-item', true]]);
   assert.equal(h.node('DetailModal'), undefined);
+});
+
+for (const delayed of [false, true]) test('off-page version reopened during collection, pending read: ' + delayed, async t => {
+  const a = historicalJob({ id: 'a' }), b = historicalJob({ id: 'b' });
+  const saved = {...a, status:'accepted', accepted_image_id:'saved'};
+  const pending = deferred();
+  let reads = 0;
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({jobs:[b], total:1}),
+    generationJob: async (id, options) => {
+      if (id === b.id) return b;
+      reads++;
+      if (options.fresh) return saved;
+      if (reads === 1) return a;
+      return delayed ? pending.promise : a;
+    },
+  });
+  async function openA() {
+    h.node('TaskGrid').onOpen(b); await h.flush();
+    h.node('DetailModal').onVersion(a.id); await h.flush();
+  }
+  await h.flush(); await openA();
+  const old = h.node('DetailModal');
+  old.onClose(); await h.flush(); await openA();
+  old.onChange({...saved, parameters:{}});
+  old.onAccepted('saved-item', false);
+  await h.flush();
+  pending.resolve(a); await h.flush();
+  assert.deepEqual(h.node('DetailModal').job, saved);
+  assert.equal(reads, delayed ? 3 : 2, 'only a stale GET needs a fresh read');
 });
 
 for (const action of ['pending', 'other', 'reopen', 'leave', 'switch library']) {

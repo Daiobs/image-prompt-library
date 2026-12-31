@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Search, Trash2, RefreshCw, X } from 'lucide-react';
-import { Zip, ZipPassThrough } from 'fflate';
+import OriginalZipWorker from './originalZip.worker?worker';
 import { api, mediaUrl } from '../../api/client';
 import type { GenerationJobList, GenerationJobRecord } from '../../types';
 import type { Translator } from '../../utils/i18n';
@@ -257,7 +257,9 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
   const updateDetail=useCallback((updated?:GenerationJobRecord)=>{
     if(!ownsScope())return;
     detailMutation.current=Symbol();
-    // A recovered version may be outside both the filtered page and the active batch.
+    // A recovered or collected version may be outside the page and batch.
+    const pending = pendingDetail.current;
+    if (pending && updated?.id === pending.id) pending.status = updated.status;
     if(updated)setDetail(current=>current?.id===updated.id?{...updated,parameters:current.parameters}:current);
     // Run the next read with the current filter and batch, even if the
     // notification came from a detail or card that has since unmounted.
@@ -277,7 +279,8 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
       let fresh=await api.generationJob(id,{revision});
       if(!selected()||fresh.id!==id)return;
       const advanced=request.status&&request.status!==fresh.status&&(
-        fresh.status==='queued'||(fresh.status==='running'&&request.status!=='queued'));
+        fresh.status==='queued'||(fresh.status==='running'&&request.status!=='queued')||
+        (fresh.status==='succeeded'&&request.status==='accepted'));
       // Recheck at most once if the history advanced or a local result was
       // registered during the request. Only a detail response has the recipe.
       if(advanced||(revision!==detailMutation.current&&localResultRecovery(fresh)?.can_recover)){
@@ -350,13 +353,7 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
     if (!operation) return;
     try {
       if (!downloadJobs.length) throw new Error('没有可下载的结果');
-      // Compute CRCs as the originals arrive. Blob parts let the browser
-      // assemble the download without a second archive-sized JS buffer.
-      const parts: BlobPart[] = [];
-      const archive = new Zip((error, chunk) => {
-        if (error) throw error;
-        parts.push(chunk);
-      });
+      const files: Record<string, Uint8Array<ArrayBuffer>> = {};
       let bytes = 0;
       for (const job of downloadJobs) {
         if (!operation.current()) return;
@@ -367,14 +364,24 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
         if (!operation.current()) return;
         bytes += data.byteLength;
         if (bytes > 300 * 1024 * 1024) throw new Error('本次下载超过 300 MB，请减少选择后重试');
-        const start = parts.length;
-        const entry = new ZipPassThrough(`${job.id}.${job.result_path!.split('.').pop()}`);
-        archive.add(entry);
-        entry.push(data, true);
-        parts.push(new Blob(parts.splice(start)));
+        files[`${job.id}.${job.result_path!.split('.').pop()}`] = data;
       }
-      archive.end();
-      const url = URL.createObjectURL(new Blob(parts, { type: 'application/zip' }));
+      // Transfer ownership of the originals; keep CRCs and the archive copy
+      // off the UI thread. A cancelled operation never publishes a download.
+      const worker = new OriginalZipWorker();
+      let archive: Blob;
+      try {
+        archive = await new Promise<Blob>((resolve, reject) => {
+          worker.onmessage = event => resolve(event.data);
+          worker.onerror = worker.onmessageerror = () => reject(new Error('原图打包失败，请重试'));
+          operation.signal.addEventListener('abort', () => reject(operation.signal.reason), { once:true });
+          worker.postMessage(files, Object.values(files).map(file => file.buffer));
+        });
+      } finally {
+        worker.terminate();
+      }
+      if (!operation.current()) return;
+      const url = URL.createObjectURL(archive);
       const link = document.createElement('a');
       link.href = url;
       link.download = 'generation-results.zip';
