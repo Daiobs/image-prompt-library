@@ -373,6 +373,11 @@ export default function App() {
     cancelPendingEdit();
     setDetailId(id);
   }, []);
+  function galleryAccepted(id: string, autoTitle?: boolean, mode?: 'background') {
+    saved();
+    if (mode !== 'background') openItemDetail(id);
+    if (autoTitle) trackGalleryTitle(id);
+  }
   const chooseFirstRunLanguage = (language: UiLanguage) => {
     updateUiLanguage(language);
     setHasChosenUiLanguage(true);
@@ -587,7 +592,7 @@ export default function App() {
         : <CardsView t={t} items={localizedData.items} loading={contentLoading || refreshing} emptyMode={emptyMode} total={localizedData.total} sort={activeSort} onSort={updateSort} clusterName={localizedClusterName(selectedCluster, uiLanguage)} hasActiveSearch={Boolean(parsedSearchQuery.q.trim())} onClearCluster={clearCluster} onOpen={openItemDetail} onFavorite={isDemoMode ? undefined : favorite} onEdit={isDemoMode ? undefined : editSummary} editingItemId={editingItemId} onToggleSelection={selectionMode ? toggleSelectedItem : undefined} selectedIds={selectedItemIds} onCopyPrompt={copyPrompt} onAdd={isDemoMode ? undefined : openNewItemEditor} onOpenConfig={openConfig} hasMore={dataScopeMatches && hasMore} loadingMore={loadingMore} loadMoreError={loadMoreError} onLoadMore={loadMore} />)}
     </main>
     {!isDemoMode && <>
-      <GalleryWorkspace active={view === 'gallery'} imageSettingsCommand={galleryImageSettingsCommand} onImageSettingsChange={setGalleryImageSettings} onSendToAgent={(job,intent) => {setAgentGalleryCommand({id:Date.now(),job,intent}); updateView('agent');}} queueOpen={galleryQueueOpen} onQueueOpenChange={setGalleryQueueOpen} t={t} preferences={localPreferences} libraryScope={appConfig?.library_path} awaitingLibrary={appConfig === undefined} command={galleryCommand} focusJobId={focusedGenerationJobId} onCloseDetail={() => setFocusedGenerationJobId(undefined)} refreshKey={generationQueueRefreshKey} configurationRevision={configurationRevision} promptVariablesEnabled={Boolean(appConfig?.features?.camelot?.percival)} promptLanguage={preferredLanguage === 'origin' ? uiLanguage : preferredLanguage} preferredProvider={defaultAiProvider} onOpenAgent={id => {setAgentFocus({id,token:Date.now()}); updateView('agent');}} onOpenSettings={openProviders} onAccepted={(id, autoTitle) => { saved(); openItemDetail(id); if (autoTitle) trackGalleryTitle(id); }} onQueueChanged={() => setGenerationQueueRefreshKey(value => value + 1)} />
+      <GalleryWorkspace active={view === 'gallery'} imageSettingsCommand={galleryImageSettingsCommand} onImageSettingsChange={setGalleryImageSettings} onSendToAgent={(job,intent) => {setAgentGalleryCommand({id:Date.now(),job,intent}); updateView('agent');}} queueOpen={galleryQueueOpen} onQueueOpenChange={setGalleryQueueOpen} t={t} preferences={localPreferences} libraryScope={appConfig?.library_path} awaitingLibrary={appConfig === undefined} command={galleryCommand} focusJobId={focusedGenerationJobId} onCloseDetail={() => setFocusedGenerationJobId(undefined)} refreshKey={generationQueueRefreshKey} configurationRevision={configurationRevision} promptVariablesEnabled={Boolean(appConfig?.features?.camelot?.percival)} promptLanguage={preferredLanguage === 'origin' ? uiLanguage : preferredLanguage} preferredProvider={defaultAiProvider} onOpenAgent={id => {setAgentFocus({id,token:Date.now()}); updateView('agent');}} onOpenSettings={openProviders} onAccepted={galleryAccepted} onQueueChanged={() => setGenerationQueueRefreshKey(value => value + 1)} />
       <AgentWorkspace galleryCommand={agentGalleryCommand} galleryImageSettings={galleryImageSettings} onGalleryImageSettingsChange={updateSharedImageSettings} onProfileChange={setAgentProfileId} focusConversationId={agentFocus?.id} focusToken={agentFocus?.token} active={view === 'agent'} onOpenSettings={openAgentSettings} onOpenJob={openAgentJob} onLibraryChanged={saved} onJobsChanged={refreshJobs} />
     </>}
     </div>

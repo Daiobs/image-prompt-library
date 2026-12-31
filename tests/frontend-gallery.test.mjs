@@ -3833,3 +3833,33 @@ test('gallery passes opt-in naming through collection to the application and clo
   assert.deepEqual(accepted, [['new-library-item', true]]);
   assert.equal(h.node('DetailModal'), undefined);
 });
+
+for (const action of ['pending', 'other', 'reopen', 'leave', 'switch library']) {
+  test('late collection does not take over a newer Gallery visit: ' + action, async t => {
+    historyStorage(t);
+    const a = historicalJob({ id: 'a' }), b = historicalJob({ id: 'b' });
+    const accepted = [], pending = deferred();
+    let reads = 0;
+    const h = workspaceHarness(t, {
+      generationJobs: async () => { reads++; return { jobs: [a, b], total: 2 }; },
+      generationJob: async id => id === 'a' ? a : action === 'pending' ? pending.promise : b,
+    }, { libraryScope: 'one', onAccepted: (...args) => accepted.push(args) });
+    await h.flush();
+    h.node('TaskGrid').onOpen(a); await h.flush();
+    const old = h.node('DetailModal');
+    old.onClose(); await h.flush();
+    if (action === 'leave') h.update({active: false});
+    else if (action === 'switch library') h.update({libraryScope: 'two'});
+    else h.node('TaskGrid').onOpen(action === 'reopen' ? a : b);
+    await h.flush();
+    const before = reads;
+    old.onChange();
+    old.onAccepted('saved-a', true);
+    pending.resolve(b); await h.flush();
+    assert.deepEqual(accepted, action === 'switch library' ? [] : [['saved-a', true, 'background']]);
+    if (action !== 'leave' && action !== 'switch library') {
+      assert.ok(reads > before, 'the current page still refreshes after a save');
+      assert.equal(h.node('DetailModal')?.job.id, action === 'reopen' ? 'a' : 'b');
+    }
+  });
+}

@@ -83,7 +83,7 @@ async function readGalleryPages(status: string, requestedLimit: number, fresh: b
   throw new Error('生成历史已变化，请刷新后重试');
 }
 
-interface Props {active:boolean;queueOpen:boolean;onQueueOpenChange:(open:boolean)=>void;t:Translator;preferences:LocalPreferences;libraryScope?:string;awaitingLibrary?:boolean;command?:GalleryCommand;imageSettingsCommand?:GalleryImageSettingsCommand;focusJobId?:string;refreshKey:number;configurationRevision:number;promptVariablesEnabled?:boolean;promptLanguage?:string;preferredProvider?:string;onOpenAgent?:(id:string)=>void;onImageSettingsChange?:(settings:GalleryImageSettings)=>void;onSendToAgent?:(job:GenerationJobRecord,intent:'reference'|'conversation')=>void;onOpenSettings:()=>void;onAccepted:(id:string,autoTitle?:boolean)=>void;onQueueChanged:()=>void;onCloseDetail?:()=>void}
+interface Props {active:boolean;queueOpen:boolean;onQueueOpenChange:(open:boolean)=>void;t:Translator;preferences:LocalPreferences;libraryScope?:string;awaitingLibrary?:boolean;command?:GalleryCommand;imageSettingsCommand?:GalleryImageSettingsCommand;focusJobId?:string;refreshKey:number;configurationRevision:number;promptVariablesEnabled?:boolean;promptLanguage?:string;preferredProvider?:string;onOpenAgent?:(id:string)=>void;onImageSettingsChange?:(settings:GalleryImageSettings)=>void;onSendToAgent?:(job:GenerationJobRecord,intent:'reference'|'conversation')=>void;onOpenSettings:()=>void;onAccepted:(id:string,autoTitle?:boolean,mode?:'background')=>void;onQueueChanged:()=>void;onCloseDetail?:()=>void}
 export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,preferences,libraryScope,awaitingLibrary,command,imageSettingsCommand,focusJobId,refreshKey,configurationRevision,promptVariablesEnabled,promptLanguage,preferredProvider,onOpenAgent,onImageSettingsChange,onSendToAgent,onOpenSettings,onAccepted,onQueueChanged,onCloseDetail}:Props) {
   const [jobs,setJobs]=useState<GenerationJobRecord[]>([]),[total,setTotal]=useState(0),[loading,setLoading]=useState(true),[error,setError]=useState(''),[loadError,setLoadError]=useState(''),[message,setMessage]=useState('');
   const [query,setQuery]=useState(''),[status,setStatus]=useState(readGalleryFilter),[selected,setSelected]=useState<Set<string>>(new Set()),[detail,setDetail]=useState<GenerationJobRecord>(),[lightbox,setLightbox]=useState<string>(),[localCommand,setLocalCommand]=useState<GalleryCommand>(),[busy,setBusy]=useState(false);
@@ -426,6 +426,18 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
       }
       setBatch(undefined);setSelected(new Set());setMessage('');resultsRef.current?.scrollTo({top:0});setMutationRevision(value=>value+1);onQueueChanged();
     };
+  // Collection can finish after closing, reopening the same job or starting
+  // another detail read. Refresh the library without stealing the newer view.
+  const visit = detailSequence.current;
+  function collected(id: string, autoTitle?: boolean) {
+    if (!ownsScope()) return;
+    if (visit !== detailSequence.current || activeDetail.current?.id !== detail?.id) {
+      onAccepted(id, autoTitle, 'background');
+      return;
+    }
+    closeDetail();
+    onAccepted(id, autoTitle);
+  }
   return <section className="pg-gallery" hidden={!active} aria-label="画廊工作区">
     <header className="pg-gallery-header"><div className={`pg-gallery-filters ${selected.size?'is-inactive':''}`} inert={selected.size>0} aria-hidden={selected.size>0||undefined}><ToolbarSelect className="pg-status-filter" label="任务状态筛选" value={status} disabled={!active||selected.size>0} onChange={value=>{setStatus(value);saveGalleryFilter(value);setSelected(new Set());}} options={[{value:'',label:'全部状态'},{value:'active',label:'进行中'},{value:'successful',label:'成功'},{value:'accepted',label:'已收录'},{value:'failed',label:'失败'}]}/><label><Search size={17}/><input aria-label="搜索生成历史" placeholder="搜索提示词、模型或任务…" value={query} onChange={e=>setQuery(e.target.value)}/></label><button aria-label="刷新生成历史" title={fromCache?'上次列表 · 正在后台更新':refreshing?'正在更新生成历史':'刷新生成历史'} aria-busy={refreshing} onClick={()=>void refresh()}><RefreshCw size={17} className={refreshing?'pg-history-refreshing':undefined}/></button>
       {active&&<GenerationQueueDrawer t={t} libraryScope={libraryScope} awaitingLibrary={awaitingLibrary} placement="gallery" open={queueOpen} refreshKey={refreshKey} onChanged={(updated?:GenerationJobRecord)=>{if(!ownsScope())return;invalidateHistory();if(updated?.status==='discarded'){setJobs(current=>current.filter(job=>job.id!==updated.id));if(jobs.some(job=>job.id===updated.id))setTotal(current=>Math.max(0,current-1));setBatch(current=>current?{...current,jobs:current.jobs.filter(job=>job.id!==updated.id)}:current);discardDetail(updated.id,updated);setSelected(current=>{const next=new Set(current);next.delete(updated.id);return next;});}setMutationRevision(value=>value+1);}} onOpen={()=>{if(ownsScope())onQueueOpenChange(true);}} onClose={()=>{if(!ownsScope())return;onQueueOpenChange(false);void refresh();}} onOpenJob={job=>{if(!ownsScope())return;onQueueOpenChange(false);void openJob(job);}} onOpenBatch={(batchJobs,batchTotal,groupId)=>{if(!ownsScope())return;onQueueOpenChange(false);closeDetail();setBatch({id:groupId,jobs:batchJobs.filter(job=>job.status!=='discarded'),total:batchTotal});setBatchOpenVersion(value=>value+1);setSelected(new Set());setQuery('');setStatus('');resultsRef.current?.scrollTo({top:0});}} onOpenProviders={()=>{if(!ownsScope())return;onQueueOpenChange(false);onOpenSettings();}}/>}
@@ -446,7 +458,7 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
       onBeginEdit={()=>{detailSequence.current++;pendingDetail.current=undefined;}} onEdited={job=>{
       if(!ownsScope()||activeDetail.current?.id!==detail.id)return;
       closeDetail();createdJobs([job]);
-    }} onChange={updateDetail} onAccepted={(id,autoTitle)=>{if(!ownsScope())return;invalidateHistory();closeDetail();onAccepted(id,autoTitle);}} onReuse={reuse} onSendToAgent={sendToAgent} onLightbox={()=>{if(ownsScope())setLightbox(detail.id);}}/ >}
+    }} onChange={updateDetail} onAccepted={collected} onReuse={reuse} onSendToAgent={sendToAgent} onLightbox={()=>{if(ownsScope()){detailSequence.current++;setLightbox(detail.id);}}}/ >}
     {scopeReady&&largeJob&&active&&<Lightbox src={mediaUrl(largeJob.result_path!)} currentIndex={largeIndex} total={resultJobs.length} onClose={()=>setLightbox(undefined)} onPrev={()=>setLightbox(resultJobs[(largeIndex-1+resultJobs.length)%resultJobs.length].id)} onNext={()=>setLightbox(resultJobs[(largeIndex+1)%resultJobs.length].id)}/>}
   </section>;
 }

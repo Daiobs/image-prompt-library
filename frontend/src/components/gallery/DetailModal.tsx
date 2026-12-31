@@ -142,6 +142,9 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
 
   async function accept() {
     if (busy || (attachMode && !target)) return;
+    // The confirmation button becomes disabled while saving. Keep Escape
+    // and Tab inside this dialog instead of dropping focus onto the page.
+    containerRef.current?.focus({preventScroll: true});
     setBusy(true);
     setError('');
     try {
