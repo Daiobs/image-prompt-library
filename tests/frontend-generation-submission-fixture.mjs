@@ -7,8 +7,6 @@ const compile = source => ts.transpileModule(source, {
 export const clientCode = compile((await readFile(new URL('../frontend/src/api/client.ts', import.meta.url), 'utf8')).replaceAll('import.meta.env', 'testEnv'));
 const submissionCode = compile(await readFile(new URL('../frontend/src/api/generationSubmission.ts', import.meta.url), 'utf8'));
 const storage = map => ({
-  get length() { return map.size; },
-  key: index => [...map.keys()][index] ?? null,
   getItem: key => map.get(key) ?? null,
   setItem: (key, value) => map.set(key, value),
   removeItem: key => map.delete(key),

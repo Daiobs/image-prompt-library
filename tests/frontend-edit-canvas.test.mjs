@@ -93,8 +93,35 @@ test('an inline edit receipt left by an older tab prevents a new POST after swit
   assert.deepEqual(calls.at(-1), ['GET', '/api/generation-jobs/submissions/' + id]);
   assert.equal(shared.size, 0);
   await current.createGenerationJob(compact, composer, undefined, legacy);
-  assert.equal(conversions, 1, 'the regular path never encodes the source');
+  assert.equal(conversions, 1, 'the identical edit reuses its compatibility digest');
   assert.equal(calls.filter(([method]) => method === 'POST').length, 2);
+});
+
+test('an older tab finds the pending masked edit by its inline hash without posting again', async () => {
+  const shared = new Map(), posts = [], reads = [];
+  const composer = 'local-edit-gen_original';
+  const local_edit = {version:1, strokes:[1]};
+  const old = {mode:'image_edit', parameters:{local_edit, input_images:[{
+    source:'uploaded', edit_parent_id:'gen_original', data_url:'data:image/png;base64,AAAA',
+  }]}};
+  const compact = {...old, parameters:{local_edit, input_images:[{
+    source:'generated_result', edit_parent_id:'gen_original', edit_parent_sha256:'a'.repeat(64),
+  }]}};
+  const fetch = async (url, init) => {
+    if (init.method === 'POST') posts.push(init);
+    else reads.push(url);
+    throw Error('unconfirmed');
+  };
+  const current = submissionClient(fetch, shared);
+  await assert.rejects(current.createGenerationJob(compact, composer, undefined, async () => old));
+  const original = current.pendingGeneration(composer);
+  // An old tab knows the inline body hash only, never the new parent scope.
+  await assert.rejects(submissionClient(fetch, shared).createGenerationJob(old));
+  assert.equal(posts.length, 1);
+  assert.deepEqual(JSON.parse(posts[0].body), compact);
+  assert.deepEqual(reads, Array(2).fill('/api/generation-jobs/submissions/' + original.id));
+  current.releaseSubmission(original);
+  assert.equal(shared.size, 0);
 });
 
 const source = await readFile(new URL('../frontend/src/utils/editCanvas.ts', import.meta.url), 'utf8');

@@ -1222,6 +1222,55 @@ for (const phase of ['providers', 'decode', 'enable']) test('an early edit keeps
   }
 });
 
+for (const action of ['count', 'invalid upload']) test('early '+action+' cannot overwrite a saved draft on configuration failure', async t => {
+  const {stored} = await seedLegacyDraft(t);
+  const original = await drafts.readGalleryDraft();
+  const gate = deferred(), writes = [];
+  let read;
+  t.mock.timers.enable({apis:['setTimeout']});
+  const h = inputHarness(t, {preferences:{persistInputOnRestart:true}}, {
+    generationProviders: () => gate.promise,
+  }, {
+    readGalleryDraft: owner => read = drafts.readGalleryDraft(owner),
+    saveGalleryDraft: (...args) => { const write = drafts.saveGalleryDraft(...args); writes.push(write); return write; },
+  });
+  await read; await h.flush();
+  if (action === 'count') await chooseCount(h, 3);
+  else h.find('textarea', '画廊提示词').onDrop({preventDefault(){}, dataTransfer:{files:[new File(['bad'],'file.txt',{type:'text/plain'})]}});
+  await h.flush();
+  gate.reject(Error('configuration offline')); await h.flush();
+  t.mock.timers.tick(400); await h.flush(); await Promise.all(writes);
+  assert.equal(writes.length, 0);
+  assert.equal((await stored()).prompt, original.prompt);
+  assert.equal(h.find('textarea','画廊提示词').value, original.prompt);
+  assert.deepEqual(children(h.tree).filter(node=>node.type==='img').map(node=>node.props.src), original.inputs.map(i=>i.dataUrl));
+  assert.equal(h.state.posts.length, 0);
+});
+
+for (const valid of [false,true]) test('a file batch still decoding when configuration arrives owns the draft only on success: '+valid, async t => {
+  await seedLegacyDraft(t);
+  const gate=deferred(), files=deferred();
+  let read;
+  const h=inputHarness(t, {preferences:{persistInputOnRestart:true}}, {
+    generationProviders:()=>gate.promise,
+  }, {
+    readGalleryDraft: owner=>read=drafts.readGalleryDraft(owner),
+    readFile: file=>files.promise.then(()=> 'data:image/png;base64,'+file.name),
+  });
+  await read; await h.flush();
+  const chosen=['one','two','three'].map(name=>new File(['synthetic'],name,{type:'image/png'}));
+  h.find('textarea','画廊提示词').onPaste({preventDefault(){},clipboardData:{files:chosen}});
+  await h.flush();
+  gate.resolve([]); await h.flush();
+  if(valid) files.resolve(); else files.reject(Error('file unavailable'));
+  await h.flush();
+  const images=children(h.tree).filter(node=>node.type==='img');
+  assert.equal(h.find('textarea','画廊提示词').value, valid?'':originalPrompt);
+  if(valid) assert.deepEqual(images.map(node=>node.props.alt),chosen.map(file=>file.name));
+  else assert.equal(images.length,2);
+  assert.equal(h.state.posts.length,0);
+});
+
 for (const failure of ['generationProviders', 'openAICompatibleProfiles']) test(`a failed initial ${failure} still restores the receipt and saves local edits`, async t => {
   const {stored} = await seedLegacyDraft(t);
   const original = await drafts.readGalleryDraft();

@@ -117,7 +117,7 @@ export async function readSubmission<T>(action: PendingSubmission): Promise<T> {
 }
 
 async function send<T>(key: string, url: string, body: string | undefined, errorText: (r:Response)=>Promise<string>,
-                       destination?: GenerationTarget | AcceptanceTarget, legacyEdit?: () => Promise<unknown>): Promise<T> {
+                       destination?: GenerationTarget | AcceptanceTarget): Promise<T> {
   const target = destination && 'composer' in destination ? destination : undefined;
   const acceptance = destination && 'jobId' in destination ? destination : undefined;
   const storageUnavailable = () => Object.assign(
@@ -128,24 +128,14 @@ async function send<T>(key: string, url: string, body: string | undefined, error
     if (target?.composer && typeof window !== 'undefined') {
       outstanding = parseGeneration(window.sessionStorage.getItem(composerPrefix + target.composer), target.composer)
         ?? savedGeneration(target.composer, target.draftId);
-      if (legacyEdit && target.composer.startsWith('local-edit-') && !outstanding && !pending(key)) {
-        // Older tabs left only a body hash after closing. Reconstruct that
-        // hash locally only when there is a receipt to match. Never POST it.
-        const storage = window.localStorage;
-        for (let i = 0; i < storage.length; i++) {
-          if (!storage.key(i)?.startsWith(prefix)) continue;
-          const oldKey = await submissionKey(url, encodeBody(await legacyEdit()));
-          outstanding = savedGeneration(target.composer);
-          const id = pending(oldKey);
-          if (id && !outstanding) {
-            outstanding = {key: oldKey, id, composer: target.composer};
-            storage.setItem(composerPrefix + target.composer, JSON.stringify(outstanding));
-          }
-          break;
-        }
-      }
     }
     previous = outstanding?.id ?? pending(key);
+    if (previous && !outstanding && target?.composer?.startsWith('local-edit-') && typeof window !== 'undefined') {
+      // A pre-upgrade tab did not write a parent pointer. Preserve it on
+      // discovery even if the receipt GET fails and this tab closes too.
+      outstanding = {key, id:previous, composer:target.composer};
+      window.localStorage.setItem(composerPrefix + target.composer, JSON.stringify(outstanding));
+    }
   }
   catch { throw storageUnavailable(); }
   if (outstanding && outstanding.key !== key) {
@@ -221,6 +211,11 @@ async function submissionKey(url: string, body?: string) {
   return prefix + Array.from(digest, b=>b.toString(16).padStart(2,'0')).join('');
 }
 
+// An already-open older tab only knows the inline request hash. Use that
+// same lock and journal key in both directions, but POST the compact body.
+// Keep only two digests so rechecking the same edit never re-encodes pixels.
+let lastEdit: {compact: string; inline: string} | undefined;
+
 export async function submitGenerationAction<T>(url: string, payload: unknown, errorText: (r:Response)=>Promise<string>,
                                                   target?: GenerationTarget | AcceptanceTarget, legacyEdit?: () => Promise<unknown>): Promise<T> {
   if (!globalThis.crypto?.subtle || !globalThis.crypto.randomUUID) {
@@ -228,10 +223,16 @@ export async function submitGenerationAction<T>(url: string, payload: unknown, e
   }
   const generation = target && 'composer' in target ? target : undefined;
   const body = encodeBody(payload);
-  const key = await submissionKey(url, body);
+  let key = await submissionKey(url, body);
+  if (legacyEdit && generation?.composer?.startsWith('local-edit-')) {
+    if (lastEdit?.compact !== key) {
+      lastEdit = {compact:key, inline:await submissionKey(url, encodeBody(await legacyEdit()))};
+    }
+    key = lastEdit.inline;
+  }
   const current = inflight.get(key);
   if (current) return current as Promise<T>;
-  const run = () => send<T>(key, url, body, errorText, target, legacyEdit);
+  const run = () => send<T>(key, url, body, errorText, target);
   const locks = globalThis.navigator?.locks;
   const guarded = (name: string, submit: () => Promise<T>) => locks ? locks.request(name, {ifAvailable:true}, lock => {
     if (!lock) throw Object.assign(new Error('另一页面正在提交相同内容，请查看原任务。'), {rejectedSubmission:true});
