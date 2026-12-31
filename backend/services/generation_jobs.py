@@ -1485,9 +1485,18 @@ class GenerationJobRepository:
             # Select/sort only IDs before reading large recipe records. Sorting
             # full rows spills historical inline image payloads into SQLite's
             # temporary sorter, even when the requested page is very small.
+            # Without a filter, sorting text IDs reads the entire recipe table.
+            # Existing indexes cover created_at and rowid. Resolve IDs only
+            # for the resulting page and explicitly restore the same tie order.
+            page_sql = (
+                f"SELECT id FROM generation_jobs {where} ORDER BY created_at DESC, rowid LIMIT ? OFFSET ?"
+                if where else
+                """SELECT id FROM generation_jobs WHERE rowid IN (
+                       SELECT rowid FROM generation_jobs ORDER BY created_at DESC, rowid LIMIT ? OFFSET ?
+                   ) ORDER BY created_at DESC, rowid"""
+            )
             page_ids = [row["id"] for row in conn.execute(
-                f"SELECT id FROM generation_jobs {where} ORDER BY created_at DESC, rowid LIMIT ? OFFSET ?",
-                (*params, limit + 1 if gallery else limit, offset),
+                page_sql, (*params, limit + 1 if gallery else limit, offset),
             ).fetchall()]
             # An item may enter and another leave a filter between two GETs,
             # keeping all counts identical. Check continuity with one ID only.
@@ -1510,11 +1519,12 @@ class GenerationJobRepository:
             summary_params: list[object] = []
             if status is None and not statuses:
                 source_filter = " AND jobs.source_item_id=?" if source_item_id is not None else ""
+                # Find active groups once using the status index, even for the
+                # one-row queue preview. Don't probe every historical batch.
                 visibility.append(
-                    "EXISTS ("
-                    "SELECT 1 FROM generation_jobs AS jobs "
-                    "WHERE jobs.generation_group_id=sets.generation_group_id "
-                    "AND jobs.status IN ('queued', 'running')"
+                    "sets.generation_group_id IN ("
+                    "SELECT jobs.generation_group_id FROM generation_jobs AS jobs "
+                    "WHERE jobs.status IN ('queued', 'running')"
                     f"{source_filter}"
                     ")"
                 )
@@ -1533,7 +1543,7 @@ class GenerationJobRepository:
                         sets.total
                     FROM generation_sets AS sets
                     WHERE {' OR '.join(visibility)}
-                    ORDER BY sets.created_at DESC
+                    ORDER BY sets.created_at DESC, sets.rowid
                     """,
                     summary_params,
                 ).fetchall()
