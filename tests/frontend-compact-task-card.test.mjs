@@ -98,6 +98,24 @@ test('compact card retains actual dimensions, full model, exact prompt and origi
   assert.equal(h.find('time', () => true).dateTime, job.created_at);
 });
 
+test('large accepted cards request a thumbnail but keep the original for download, editing and fallback', t => {
+  const accepted = { ...job, status: 'accepted' };
+  const h = render(t, accepted);
+  const image = h.find('img', () => true);
+  const original = '/media/' + job.result_path;
+  assert.equal(image.src, original + '?gallery_card=1');
+  assert.equal(h.find('a', p => p['aria-label'] === '下载原图').href, original);
+  h.find('button', p => p['aria-label'] === '使用结果继续编辑').onClick();
+  assert.deepEqual(h.events.reused, [[accepted, true]]);
+  const writes = [];
+  const currentTarget = { getAttribute: () => writes.at(-1) ?? image.src, set src(url) { writes.push(url); } };
+  image.onError({ currentTarget });
+  image.onError({ currentTarget });
+  assert.deepEqual(writes, [original]);
+  h.update({ jobs: [{ ...accepted, result_width: 300, result_height: 400 }] });
+  assert.equal(h.find('img', () => true).src, original);
+});
+
 test('ten running clocks keep ticking without rebuilding completed cards or freezing selection and actions', async t => {
   const started_at = '2026-01-01T10:00:00Z';
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.parse(started_at) });
