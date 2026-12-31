@@ -1222,6 +1222,98 @@ for (const phase of ['providers', 'decode', 'enable']) test('an early edit keeps
   }
 });
 
+for (const failure of ['generationProviders', 'openAICompatibleProfiles']) test(`a failed initial ${failure} still restores the receipt and saves local edits`, async t => {
+  const {stored} = await seedLegacyDraft(t);
+  const original = await drafts.readGalleryDraft();
+  const gate = deferred(), writes = [], receipts = [];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let read;
+  const h = inputHarness(t, { preferences: { persistInputOnRestart: true } }, {
+    [failure]: () => gate.promise,
+    pendingGeneration: (_, id) => { if (id) { receipts.push(id); return {id: 'pending', setCount: 3}; } },
+  }, {
+    readGalleryDraft: owner => read = drafts.readGalleryDraft(owner),
+    saveGalleryDraft: (...args) => { const write = drafts.saveGalleryDraft(...args); writes.push(write); return write; },
+  });
+  await read; await h.flush();
+  const prompt = () => h.find('textarea', '画廊提示词');
+  const earlyEdit = failure === 'generationProviders';
+  if (earlyEdit) { prompt().onChange({target: {value: 'typed before failure'}}); await h.flush(); }
+  gate.reject(Error('configuration offline')); await h.flush();
+  assert.match(JSON.stringify(h.tree), /configuration offline/);
+  assert.doesNotMatch(JSON.stringify(h.tree), /请选择已完成配置的接口/);
+  assert.equal(prompt().value, earlyEdit ? 'typed before failure' : original.prompt);
+  assert.deepEqual(receipts, [original.draftId]);
+  assert.match(JSON.stringify(h.tree), /张图片尚未确认/);
+  assert.equal(h.find('button', '生成图片').disabled, true);
+  for (const value of ['first local edit', 'another local edit']) {
+    prompt().onChange({target: {value}}); await h.flush();
+    t.mock.timers.tick(400); await h.flush(); await Promise.all(writes); await h.flush();
+    const saved = await stored();
+    assert.equal(saved.prompt, value);
+    assert.equal(saved.draftId, original.draftId);
+    if (!earlyEdit) assert.deepEqual(saved.inputs.map(i => i.dataUrl), original.inputs.map(i => i.dataUrl));
+  }
+  assert.equal(writes.length, 2);
+  assert.equal(h.state.posts.length, 0);
+});
+
+test('an empty composer can still select provider defaults after an initial configuration failure', async t => {
+  let offline = true;
+  const h = inputHarness(t, {}, {
+    openAICompatibleProfiles: async () => {
+      if (offline) throw Error('configuration offline');
+      return {profiles: [{id: 'configured', configured: true, model: 'recovered-model'}], default_profile_id: 'configured'};
+    },
+  });
+  await h.flush();
+  assert.match(JSON.stringify(h.tree), /configuration offline/);
+  offline = false;
+  h.update({configurationRevision: 1}); await h.flush();
+  h.find('button', '请求模型 recovered-model');
+  assert.doesNotMatch(JSON.stringify(h.tree), /configuration offline/);
+  assert.equal(h.state.posts.length, 0);
+});
+
+for (const phase of ['providers', 'decode', 'pending read']) test(`settings refresh during ${phase} cannot rebase an early edit on another tab's draft`, async t => {
+  const {stored} = await seedLegacyDraft(t);
+  const other = {}, original = await drafts.readGalleryDraft(other);
+  const gate = deferred(), reads = [], writes = [], receipts = [];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = inputHarness(t, { preferences: { persistInputOnRestart: true } }, {
+    ...(phase === 'providers' ? { openAICompatibleProfiles: () => gate.promise } : {}),
+    pendingGeneration: (_, id) => { if (id) receipts.push(id); if (id === original.draftId) return {id: 'pending', setCount: 3}; },
+  }, {
+    readGalleryDraft: owner => {
+      const read = drafts.readGalleryDraft(owner);
+      reads.push(read);
+      return phase === 'pending read' ? read.then(async draft => { await gate.promise; return draft; }) : read;
+    },
+    decode: () => phase === 'decode' ? gate.promise : undefined,
+    saveGalleryDraft: (...args) => { const write = drafts.saveGalleryDraft(...args); writes.push(write); return write; },
+  });
+  await Promise.all(reads); await h.flush();
+  h.find('textarea', '画廊提示词').onChange({target: {value: 'local edit'}}); await h.flush();
+  if (phase === 'pending read') {
+    await drafts.saveGalleryDraft(undefined, other);
+    await drafts.readGalleryDraft(other);
+    assert.notEqual(other.draftId, original.draftId);
+  }
+  await drafts.saveGalleryDraft({...original, draftId: other.draftId, prompt: 'other tab', inputs: []}, other);
+  const committed = await stored();
+  h.update({configurationRevision: 1}); await h.flush(); await Promise.all(reads);
+  gate.resolve({profiles: []}); await h.flush();
+  t.mock.timers.tick(400); await h.flush(); await Promise.allSettled(writes); await h.flush();
+  assert.deepEqual(await stored(), committed);
+  assert.equal(h.find('textarea', '画廊提示词').value, 'local edit');
+  assert.deepEqual(receipts, [original.draftId]);
+  assert.match(JSON.stringify(h.tree), /张图片尚未确认/);
+  assert.equal(writes.length, 1);
+  await assert.rejects(writes[0], {code: 'draft_conflict'});
+  assert.match(JSON.stringify(h.tree), /其他页面已修改画廊草稿/);
+  assert.equal(h.state.posts.length, 0);
+});
+
 test('early input during a slow profile read cannot bypass the stored submission receipt', async t => {
   const gate = deferred(), pending = {id: 'unconfirmed', setCount: 3}, found = [];
   const saved = { ...persistedLibraryDraft([]), draftId: crypto.randomUUID() };
@@ -1308,6 +1400,44 @@ test('disabling draft persistence still clears storage and re-enabling it saves 
   h.find('textarea', '画廊提示词').onChange({ target: { value: 'input with persistence off' } }); await h.flush();
   t.mock.timers.tick(400); await h.flush();
   assert.equal(h.state.persisted.length, 3, 'clear once, not on later keystrokes');
+});
+
+for (const other of ['empty', 'pending', 'edited']) test('re-enabling drafts after clearing respects another tab: '+other, async t => {
+  const {stored} = await seedLegacyDraft(t);
+  const reads = [], writes = [], sent = [];
+  const reservation = {};
+  t.mock.timers.enable({apis:['setTimeout']});
+  const h = inputHarness(t, {preferences:{persistInputOnRestart:true}}, {
+    pendingGeneration: (_, id) => id && other === 'pending' && id === reservation.draftId
+      ? {id:'waiting', setCount:3} : undefined,
+    createGenerationJob: async (_, composer, id) => { sent.push(id); return historicalJob(); },
+  }, {
+    readGalleryDraft: owner => { const read=drafts.readGalleryDraft(owner); reads.push(read); return read; },
+    saveGalleryDraft: (...args) => { const write=drafts.saveGalleryDraft(...args); writes.push(write); return write; },
+  });
+  await Promise.all(reads); await h.flush();
+  h.update({preferences:{persistInputOnRestart:false}}); await h.flush();
+  t.mock.timers.tick(400); await h.flush(); await Promise.all(writes); await h.flush();
+  assert.equal(await stored(), undefined);
+  assert.equal(await drafts.readGalleryDraft(reservation), undefined);
+  if (other==='edited') await drafts.saveGalleryDraft({...persistedLibraryDraft([]), draftId:reservation.draftId, prompt:'other tab'}, reservation);
+  h.update({preferences:{persistInputOnRestart:true}}); await h.flush();
+  await Promise.all(reads); await h.flush();
+  for (const value of ['mine', 'still mine']) {
+    h.find('textarea','画廊提示词').onChange({target:{value}}); await h.flush();
+    t.mock.timers.tick(400); await h.flush(); await Promise.allSettled(writes); await h.flush();
+    assert.equal(h.find('textarea','画廊提示词').value, value);
+    assert.equal((await stored())?.prompt, other==='edited'?'other tab':value);
+    assert.equal((await stored()).draftId, reservation.draftId);
+  }
+  assert.equal(sent.length, 0);
+  if (other==='edited') assert.match(JSON.stringify(h.tree), /其他页面已修改画廊草稿/);
+  else {
+    assert.doesNotMatch(JSON.stringify(h.tree), /其他页面已修改画廊草稿/);
+    h.find('button','生成图片').onClick(); await h.flush();
+    if (other==='pending') assert.match(JSON.stringify(h.tree), /张图片尚未确认/);
+    assert.deepEqual(sent, other==='pending'?[]:[reservation.draftId]);
+  }
 });
 
 test('a confirmed submit can clear a restored draft even without typing first', async t => {
