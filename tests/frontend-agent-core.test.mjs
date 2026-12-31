@@ -322,6 +322,38 @@ function harness(t, options = {}) {
 }
 const row = id => ({ id, title: `Title ${id}`, updatedAt: 10, roundCount: 2 });
 
+test('editing history asks before replacing an unsent draft, including attachments alone', async t => {
+  const data = displaySnapshot('completed');
+  const h = harness(t, { snapshot: data, draft: { text: '  Unsent\n' } });
+  await h.flush();
+  let confirmations = 0;
+  h.window.confirm = () => { confirmations++; return false; };
+  const edit = async () => {
+    h.find('button', p => p['aria-label'] === '编辑重发')[0].onClick();
+    await h.flush();
+    h.requestReads.at(-1).resolve({ ...data, images: [] });
+    await h.flush();
+  };
+  for (const text of ['  Unsent\n', '']) {
+    h.find('textarea')[0].onChange({ target: { value: text, selectionStart: text.length } });
+    await h.flush();
+    const before = savedDraft(h);
+    assert.equal(before.refs[0].reference.uploadId, 'u1');
+    await edit();
+    assert.deepEqual(savedDraft(h), before);
+    assert.equal(h.find('textarea')[0].value, text);
+  }
+  assert.equal(confirmations, 2);
+  h.window.confirm = () => { confirmations++; return true; };
+  await edit();
+  assert.equal(savedDraft(h).text, data.conversation.rounds[0].prompt);
+  assert.deepEqual(savedDraft(h).refs, []);
+  assert.equal(savedDraft(h).editId, 'r1');
+  await edit();
+  assert.equal(confirmations, 3, 'unchanged content needs no second confirmation');
+  assert.equal(h.submissions.length, 0);
+});
+
 test('editing round eight validates that source branch instead of parent seven or current seventeen', async t => {
   const data = displaySnapshot('completed');
   data.revision=692;
@@ -332,6 +364,7 @@ test('editing round eight validates that source branch instead of parent seven o
   data.conversation={...data.conversation,activeRoundId:'r17',rounds,messages:[]};
   data.taskContext=rounds[16].taskContext;data.request={...data.request,roundId:'r17'};
   const h=harness(t,{snapshot:data});await h.flush();
+  h.window.confirm = () => true;
   h.find('button',p=>p['aria-label']==='编辑重发')[7].onClick();await h.flush();
   h.requestReads[0].resolve({...data,images:[],request:{...data.request,roundId:'r8'}});await h.flush();
   h.find('textarea')[0].onChange({target:{value:'Revised eighth question',selectionStart:22}});await h.flush();

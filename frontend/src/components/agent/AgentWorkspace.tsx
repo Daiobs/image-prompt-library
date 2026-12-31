@@ -805,13 +805,17 @@ function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, on
     const key = draftKey, revision = draftRevisions.current[draftKey] || 0;
     await runCommand(async command => {
       const original = await agentApi.request(round.requestId);
-      const choices = round.inputImageIds.map(id => {
+      const choices = round.inputImageIds.map((id): ReferenceChoice => {
         const image = original.images.find(image => image.id === id) || current.images.find(image => image.id === id);
-        return image ? { reference: image.source, label: '原始参考图', url: sameOriginImage(image.thumbnailUrl || image.url), missing: image.status !== 'available' } : null;
+        if (!image) throw new Error('原始参考图记录缺失，不能悄悄改为无参考图生成。');
+        return { reference: image.source, label: '原始参考图', url: sameOriginImage(image.thumbnailUrl || image.url), missing: image.status !== 'available' };
       });
-      if (choices.some(choice => !choice)) throw new Error('原始参考图记录缺失，不能悄悄改为无参考图生成。');
       if (!command.current() || activeIdRef.current !== key || (draftRevisions.current[key] || 0) !== revision) return;
-      updateDraft({ text: round.prompt, refs: choices as ReferenceChoice[], editId: round.id, origin });
+      const sameContent = draft.text === round.prompt && draft.refs.length === choices.length
+        && draft.refs.every((ref, i) => referenceKey(ref.reference) === referenceKey(choices[i].reference));
+      if ((draft.text || draft.refs.length) && !sameContent
+          && !window.confirm('用历史消息替换输入框里的文字和图片？取消将保留当前草稿。')) return;
+      updateDraft({ text: round.prompt, refs: choices, editId: round.id, origin });
       textarea.current?.focus();
     });
   }
