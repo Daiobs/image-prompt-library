@@ -34,9 +34,17 @@ function parseGeneration(raw: string | null, composer: GenerationComposer): Pend
   return action;
 }
 
+// A masked edit has no persisted draft. Its selected parent is the stable
+// scope for outstanding receipts, even if the user closes the original tab.
+function receiptScope(composer?: GenerationComposer, draftId?: string) {
+  if (composer?.startsWith('local-edit-')) return composerPrefix + composer;
+  return draftId ? draftPrefix + draftId : undefined;
+}
+
 function savedGeneration(composer: GenerationComposer, draftId?: string) {
-  if (!draftId || typeof window === 'undefined') return;
-  const raw = window.localStorage.getItem(draftPrefix + draftId);
+  const scope = receiptScope(composer, draftId);
+  if (!scope || typeof window === 'undefined') return;
+  const raw = window.localStorage.getItem(scope);
   if (!raw) return;
   const action = parseGeneration(raw, composer);
   if (!action || action.draftId !== draftId) throw new Error('Invalid draft receipt');
@@ -60,7 +68,8 @@ export function releasePending({key, id, composer, draftId}: PendingSubmission) 
   if (composer && typeof window !== 'undefined') {
     const current = pendingGeneration(composer);
     if (current?.key === key && current.id === id) window.sessionStorage.removeItem(composerPrefix + composer);
-    if (draftId && savedGeneration(composer, draftId)?.id === id) window.localStorage.removeItem(draftPrefix + draftId);
+    const scope = receiptScope(composer, draftId);
+    if (scope && savedGeneration(composer, draftId)?.id === id) window.localStorage.removeItem(scope);
   }
 }
 
@@ -107,7 +116,8 @@ export async function readSubmission<T>(action: PendingSubmission): Promise<T> {
   return receipt;
 }
 
-async function send<T>(key: string, url: string, body: string | undefined, errorText: (r:Response)=>Promise<string>, destination?: GenerationTarget | AcceptanceTarget): Promise<T> {
+async function send<T>(key: string, url: string, body: string | undefined, errorText: (r:Response)=>Promise<string>,
+                       destination?: GenerationTarget | AcceptanceTarget, legacyEdit?: () => Promise<unknown>): Promise<T> {
   const target = destination && 'composer' in destination ? destination : undefined;
   const acceptance = destination && 'jobId' in destination ? destination : undefined;
   const storageUnavailable = () => Object.assign(
@@ -118,6 +128,22 @@ async function send<T>(key: string, url: string, body: string | undefined, error
     if (target?.composer && typeof window !== 'undefined') {
       outstanding = parseGeneration(window.sessionStorage.getItem(composerPrefix + target.composer), target.composer)
         ?? savedGeneration(target.composer, target.draftId);
+      if (legacyEdit && target.composer.startsWith('local-edit-') && !outstanding && !pending(key)) {
+        // Older tabs left only a body hash after closing. Reconstruct that
+        // hash locally only when there is a receipt to match. Never POST it.
+        const storage = window.localStorage;
+        for (let i = 0; i < storage.length; i++) {
+          if (!storage.key(i)?.startsWith(prefix)) continue;
+          const oldKey = await submissionKey(url, encodeBody(await legacyEdit()));
+          outstanding = savedGeneration(target.composer);
+          const id = pending(oldKey);
+          if (id && !outstanding) {
+            outstanding = {key: oldKey, id, composer: target.composer};
+            storage.setItem(composerPrefix + target.composer, JSON.stringify(outstanding));
+          }
+          break;
+        }
+      }
     }
     previous = outstanding?.id ?? pending(key);
   }
@@ -145,8 +171,9 @@ async function send<T>(key: string, url: string, body: string | undefined, error
   }
   try {
     remember(key, action.id);
-    if (action.draftId && typeof window !== 'undefined') {
-      window.localStorage.setItem(draftPrefix + action.draftId, JSON.stringify(action));
+    const scope = receiptScope(action.composer, action.draftId);
+    if (scope && typeof window !== 'undefined') {
+      window.localStorage.setItem(scope, JSON.stringify(action));
     }
   }
   catch {
@@ -180,28 +207,38 @@ async function send<T>(key: string, url: string, body: string | undefined, error
   }
 }
 
-export async function submitGenerationAction<T>(url: string, payload: unknown, errorText: (r:Response)=>Promise<string>, target?: GenerationTarget | AcceptanceTarget): Promise<T> {
+function encodeBody(payload: unknown) {
+  // Preserve array order, tolerate reordered properties after draft restore.
+  return JSON.stringify(payload, (_field, value) => {
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value;
+  });
+}
+
+async function submissionKey(url: string, body?: string) {
+  const bytes = new TextEncoder().encode(url + '\n' + (body ?? ''));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return prefix + Array.from(digest, b=>b.toString(16).padStart(2,'0')).join('');
+}
+
+export async function submitGenerationAction<T>(url: string, payload: unknown, errorText: (r:Response)=>Promise<string>,
+                                                  target?: GenerationTarget | AcceptanceTarget, legacyEdit?: () => Promise<unknown>): Promise<T> {
   if (!globalThis.crypto?.subtle || !globalThis.crypto.randomUUID) {
     throw Object.assign(new Error('请使用 localhost 或 HTTPS 打开应用以安全记录提交。'), {rejectedSubmission:true});
   }
   const generation = target && 'composer' in target ? target : undefined;
-  // Preserve array order, tolerate reordered properties after draft restore.
-  const body = JSON.stringify(payload, (_field, value) => {
-    return value && typeof value === 'object' && !Array.isArray(value)
-      ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value;
-  });
-  const bytes = new TextEncoder().encode(url + '\n' + (body ?? ''));
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-  const key = prefix + Array.from(digest, b=>b.toString(16).padStart(2,'0')).join('');
+  const body = encodeBody(payload);
+  const key = await submissionKey(url, body);
   const current = inflight.get(key);
   if (current) return current as Promise<T>;
-  const run = () => send<T>(key, url, body, errorText, target);
+  const run = () => send<T>(key, url, body, errorText, target, legacyEdit);
   const locks = globalThis.navigator?.locks;
   const guarded = (name: string, submit: () => Promise<T>) => locks ? locks.request(name, {ifAvailable:true}, lock => {
     if (!lock) throw Object.assign(new Error('另一页面正在提交相同内容，请查看原任务。'), {rejectedSubmission:true});
     return submit();
   }) : submit();
-  const action = guarded(key, () => generation?.draftId ? guarded(draftPrefix + generation.draftId, run) : run());
+  const scope = receiptScope(generation?.composer, generation?.draftId);
+  const action = guarded(key, () => scope ? guarded(scope, run) : run());
   inflight.set(key, action);
   try { return await action; }
   finally { inflight.delete(key); }

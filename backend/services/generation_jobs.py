@@ -711,7 +711,22 @@ class GenerationJobRepository:
             raise KeyError(image_id)
         return self._record_from_row(row)
 
-    def _gallery_edit(self, mode, parameters):
+    def _edit_parent_bytes(self, parent, expected):
+        """Read the selected version, never a client-supplied file path."""
+        from .generation_result_recovery import MAX_RESULT_BYTES, _read_regular
+
+        rel = Path(parent['result_path'])
+        if (not isinstance(expected, str) or not re.fullmatch(r'[a-f0-9]{64}', expected)
+                or expected != parent['result_sha256'] or len(rel.parts) != 3 or rel.parts[1] != parent['id']):
+            raise GenerationJobConflict("原图版本不匹配，请重新打开局部编辑。")
+        try:
+            path = resolve_generation_input_image_file(
+                self.library_path, parent['result_path'], allowed_roots={GENERATION_RESULT_ROOT})
+            return _read_regular(path, MAX_RESULT_BYTES)
+        except (OSError, ValueError) as exc:
+            raise GenerationJobConflict("原图缺失、已更改或超出大小限制，请重新检查。") from exc
+
+    def _gallery_edit(self, mode, parameters, *, job_id=None, created_files=None):
         """Bind only an explicit Continue editing action to the exact frozen pixels."""
         images = parameters.get("input_images")
         if "local_edit" in parameters and (
@@ -720,15 +735,23 @@ class GenerationJobRepository:
             raise GenerationJobConflict("局部编辑必须指定唯一的原始版本。")
         if not isinstance(images, list):
             return {}
-        sources = [spec for spec in images if isinstance(spec, dict) and 'edit_parent_id' in spec]
+        sources = [spec for spec in images if isinstance(spec, dict)
+                   and ('edit_parent_id' in spec or 'edit_parent_sha256' in spec)]
         if not sources:
             return {}
         if len(sources) != 1 or sources[0] is not images[0] or mode != 'image_edit':
             raise GenerationJobConflict("请将所选编辑版本保留为第一张参考图。")
         source = sources[0]
-        parent_id = source.pop("edit_parent_id")
-        if (not isinstance(parent_id, str) or not parent_id or source.get('source') != 'uploaded'
-                or source.get('image_id') or source.get('result_path') or not isinstance(source.get('data_url'), str)):
+        parent_id = source.pop("edit_parent_id", None)
+        by_reference = 'edit_parent_sha256' in source
+        if not isinstance(parent_id, str) or not parent_id:
+            raise GenerationJobConflict("所选编辑版本不完整，请重新选择。")
+        if by_reference:
+            if (not job_id or "local_edit" not in parameters or source.get('source') != 'generated_result'
+                    or source.keys() != {'source', 'edit_parent_sha256'}):
+                raise GenerationJobConflict("局部编辑只能引用所选原图，请重新选择。")
+        elif (source.get('source') != 'uploaded' or source.get('image_id') or source.get('result_path')
+              or not isinstance(source.get('data_url'), str)):
             raise GenerationJobConflict("所选版本的图片信息不完整，请重新选择。")
         with connect(self.library_path) as conn:
             parent = conn.execute("""SELECT id, status, result_path, result_sha256,
@@ -736,7 +759,8 @@ class GenerationJobRepository:
                         FROM generation_jobs WHERE id=?""", (parent_id,)).fetchone()
         if not parent or parent['status'] not in {'succeeded','accepted'} or not parent['result_path']:
             raise GenerationJobConflict("所选编辑版本已不可用，请重新选择。")
-        pixels = self._inline_bytes(source['data_url'])
+        pixels = (self._edit_parent_bytes(parent, source.pop('edit_parent_sha256')) if by_reference
+                  else self._inline_bytes(source['data_url']))
         if hashlib.sha256(pixels).hexdigest() != parent['result_sha256']:
             raise GenerationJobConflict("参考图与所选编辑版本不符，请重新选择。")
         source['source_generation_job_id'] = parent_id
@@ -748,6 +772,12 @@ class GenerationJobRepository:
             except ValueError as exc:
                 raise GenerationJobConflict(str(exc)) from None
             lineage["mask_sha256"] = hashlib.sha256(mask).hexdigest()
+            lineage["parent_sha256"] = parent['result_sha256']
+            # Freeze exactly the bytes used to rasterize the mask. Keep the
+            # existing inline snapshot format for retries, backup and restore.
+            relative = self._persist_reference_bytes(job_id, 0, pixels, created_files)
+            source.pop('data_url', None)
+            source.update(source='uploaded', result_path=relative, preview_path=relative)
         return {'gallery_edit': lineage}
 
     def gallery_versions(self, job_id):
@@ -778,12 +808,12 @@ class GenerationJobRepository:
             raise GenerationJobConflict(f"Generation edit supports up to {input_limit} input images")
         job_id = job_id or new_id("gen")
         self._verify_recipe_uploads(parameters)
-        metadata.update(self._gallery_edit(payload.mode, parameters))
         # Agent-owned transactions manage their own lifetime. A standalone job
         # can compensate only a fresh, unregistered directory that it owns.
         root = self.library_path / GENERATION_REFERENCE_ROOT / job_id
         created_files = {} if connection is None and not os.path.lexists(root) else None
         try:
+            metadata.update(self._gallery_edit(payload.mode, parameters, job_id=job_id, created_files=created_files))
             return self._insert_job(payload, job_id, parameters, metadata, connection, submission, created_files)
         except Exception:
             if created_files:
@@ -823,6 +853,15 @@ class GenerationJobRepository:
         with (nullcontext(connection) if connection is not None else connect(self.library_path)) as conn:
             if submission is not None:
                 submission.record(conn, job_id)
+            if "local_edit" in prepared_parameters:
+                # The receipt owns the write transaction. A discard while
+                # preparing the mask must win before this job can be queued.
+                edit = metadata['gallery_edit']
+                if not conn.execute("""
+                    SELECT 1 FROM generation_jobs WHERE id=? AND status IN ('succeeded','accepted')
+                    AND result_path IS NOT NULL AND result_sha256=?
+                """, (edit['parent_id'], edit['parent_sha256'])).fetchone():
+                    raise GenerationJobConflict("原图版本已变更，请重新打开局部编辑。")
             created = conn.execute(
                 """
                 INSERT INTO generation_jobs(
@@ -1144,10 +1183,12 @@ class GenerationJobRepository:
 
     def _persist_inline_reference(self, job_id: str, index: int, data_url: str,
                                   created_files: dict[Path, str] | None = None) -> str:
-        data = self._inline_bytes(data_url)
-        _validate_storeable_image_bytes(data)
-        with Image.open(BytesIO(data)) as image:
-            suffix = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp", "GIF": "gif"}.get(image.format, "png")
+        return self._persist_reference_bytes(job_id, index, self._inline_bytes(data_url), created_files)
+
+    def _persist_reference_bytes(self, job_id: str, index: int, data: bytes,
+                                 created_files: dict[Path, str] | None) -> str:
+        fmt, _, _ = _validate_storeable_image_bytes(data)
+        suffix = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp", "GIF": "gif"}.get(fmt, "png")
         digest = hashlib.sha256(data).hexdigest()
         relative = f"{GENERATION_REFERENCE_ROOT}/{job_id}/input-{index}-{digest}.{suffix}"
         target = resolve_generation_write_path(self.library_path, relative, allowed_root=GENERATION_REFERENCE_ROOT)

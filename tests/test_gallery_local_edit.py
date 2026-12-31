@@ -6,8 +6,10 @@ import sqlite3
 import time
 
 import pytest
+from fastapi.testclient import TestClient
 from PIL import Image
 
+from backend.db import connect
 from backend.schemas import GenerationJobCreate
 from backend.services.generation_jobs import GenerationJobRepository
 from scripts import preview_agent
@@ -56,10 +58,19 @@ def wait_job(client, response):
     raise AssertionError('worker did not finish')
 
 
-def test_local_edit_queue_mask_protected_pixels_versions_and_collection(preview, monkeypatch):
+def use_parent_reference(root, body):
+    ref = dict(source='generated_result', edit_parent_id=root.id, edit_parent_sha256=root.result_sha256)
+    body['parameters']['input_images'] = [ref]
+    return ref
+
+
+@pytest.mark.parametrize('by_reference', [False, True])
+def test_local_edit_queue_mask_protected_pixels_versions_and_collection(preview, monkeypatch, by_reference):
     client, provider, _, library = preview
     calls = capture_provider(provider, monkeypatch)
     root, body = example(library)
+    if by_reference:
+        use_parent_reference(root, body)
     job = submit(client, body)
     assert job['status'] == 'succeeded', job.get('error')
     assert submit(client, body)['id'] == job['id']
@@ -78,6 +89,8 @@ def test_local_edit_queue_mask_protected_pixels_versions_and_collection(preview,
     assert summary['parameters']['local_edit'] == {'summary': True}
     assert 'strokes' not in str(summary)
     frozen = job['parameters']['input_images'][0]
+    assert frozen['source_generation_job_id'] == root.id
+    assert frozen['result_path'] == f"generation-references/{job['id']}/input-0-{root.result_sha256}.png"
     assert 'data_url' not in frozen and (library / frozen['result_path']).read_bytes() == source
     output = library / job['result_path']
     before = Image.open(io.BytesIO(source)).convert('RGBA')
@@ -96,11 +109,14 @@ def test_local_edit_queue_mask_protected_pixels_versions_and_collection(preview,
 
 
 @pytest.mark.parametrize('fmt', ['jpeg', 'webp'])
-def test_local_edit_normalizes_wire_format_only(preview, monkeypatch, fmt):
+@pytest.mark.parametrize('by_reference', [False, True])
+def test_local_edit_normalizes_wire_format_only(preview, monkeypatch, fmt, by_reference):
     client, provider, _, library = preview
     calls = capture_provider(provider, monkeypatch)
     original = preview_agent.synthetic_image(0, output_format=fmt)
     root, body = example(library, original)
+    if by_reference:
+        use_parent_reference(root, body)
     job = submit(client, body)
     assert job['status'] == 'succeeded'
     assert len(calls) == 1
@@ -112,6 +128,77 @@ def test_local_edit_normalizes_wire_format_only(preview, monkeypatch, fmt):
     assert sent.convert('RGBA').tobytes() == source.tobytes()
     assert (library / job['parameters']['input_images'][0]['result_path']).read_bytes() == original
     assert (library / root.result_path).read_bytes() == original
+
+
+def test_parent_reference_rejects_stale_or_mixed_sources_before_queueing(preview):
+    client, provider, _, library = preview
+    root, body = example(library)
+    other, _ = example(library)  # Same bytes, different owner.
+    ref = use_parent_reference(root, body)
+    params = body['parameters']
+    for override in [dict(edit_parent_sha256='f' * 64), dict(edit_parent_id='missing'),
+                     dict(data_url=inline(preview_agent.synthetic_png())), dict(result_path=root.result_path),
+                     dict(image_id='unrelated'), dict(source='uploaded')]:
+        mixed = dict(params, input_images=[dict(ref, **override)])
+        assert client.post(BASE, headers=HEADERS, json=dict(body, parameters=mixed)).status_code == 409
+    plain = {k: v for k, v in params.items() if k != 'local_edit'}
+    assert client.post(BASE, headers=HEADERS, json=dict(body, parameters=plain)).status_code == 409
+    path = library / root.result_path
+    path.write_bytes(preview_agent.synthetic_png(2))
+    assert client.post(BASE, headers=HEADERS, json=body).status_code == 409
+    path.unlink()
+    assert client.post(BASE, headers=HEADERS, json=body).status_code == 409
+    with connect(library) as conn:
+        conn.execute("UPDATE generation_jobs SET result_path=? WHERE id=?", (other.result_path, root.id))
+    assert client.post(BASE, headers=HEADERS, json=body).status_code == 409
+    assert client.get(BASE + '/submissions/local_edit_test').status_code == 404
+    assert not list((library / 'generation-references').rglob('input-*'))
+    assert provider.counts['images'] == 0
+
+
+def test_parent_discard_before_registration_rolls_back_receipt_and_snapshot(preview, monkeypatch):
+    from backend.services import gallery_mask
+    client, provider, _, library = preview
+    root, body = example(library)
+    use_parent_reference(root, body)
+    prepare = gallery_mask.prepare_mask
+
+    def discard_after_read(*args):
+        mask = prepare(*args)
+        GenerationJobRepository(library).discard_job(root.id)
+        return mask
+
+    monkeypatch.setattr(gallery_mask, 'prepare_mask', discard_after_read)
+    assert client.post(BASE, headers=HEADERS, json=body).status_code == 409
+    assert client.get(BASE + '/' + root.id).json()['status'] == 'discarded'
+    assert client.get(BASE + '/submissions/local_edit_test').status_code == 404
+    assert not list((library / 'generation-references').rglob('input-*'))
+    assert provider.counts['images'] == 0
+
+
+def test_parent_discard_after_registration_keeps_receipt_and_frozen_source(tmp_path):
+    from backend.services.library_archives import backup_library, restore_library
+    # Close the fixture app before taking the archive's exclusive library lock.
+    with preview_agent.preview_session(tmp_path / 'preview', delay=0) as (app, provider, _):
+        library = app.state.library_path
+        with TestClient(app, base_url='http://127.0.0.1:8766', client=('127.0.0.1', 45678)) as client:
+            root, body = example(library)
+            use_parent_reference(root, body)
+            job = submit(client, body)
+            assert job['status'] == 'succeeded'
+            GenerationJobRepository(library).discard_job(root.id)
+            assert not (library / root.result_path).exists()
+            assert submit(client, body)['id'] == client.get(BASE + '/submissions/local_edit_test').json()['id'] == job['id']
+    path = job['parameters']['input_images'][0]['result_path']
+    assert (library / path).read_bytes() == preview_agent.synthetic_png()
+    archive = backup_library(library, tmp_path / 'edits.tar.gz')
+    destination = tmp_path / 'restored'
+    restore_library(archive, destination, confirm=True)
+    restored = GenerationJobRepository(destination).get_job(job['id'])
+    assert restored.metadata['gallery_edit']['parent_sha256'] == root.result_sha256
+    assert restored.parameters['input_images'][0]['result_path'] == path
+    assert (destination / path).read_bytes() == preview_agent.synthetic_png()
+    assert provider.counts['images'] == 1 and provider.counts['responses'] == 0
 
 
 def test_invalid_edits_blocked_before_dispatch(preview):
@@ -149,13 +236,18 @@ def test_local_edit_keeps_uncomposed_proposal_without_replay(preview, monkeypatc
     assert provider.counts['images'] == 1 and provider.counts['responses'] == 0
 
 
-def test_explicit_retry_after_refusal_keeps_original_and_selection(preview, monkeypatch):
+@pytest.mark.parametrize('by_reference', [False, True])
+def test_explicit_retry_after_refusal_keeps_original_and_selection(preview, monkeypatch, by_reference):
     client, provider, _, library = preview
     calls = capture_provider(provider, monkeypatch)
     root, body = example(library)
+    if by_reference:
+        use_parent_reference(root, body)
     body['prompt_text'] = 'preview-fail-once-local'
     failed = submit(client, body)
     assert failed['status'] == 'failed' and len(calls) == 1
+    if by_reference:
+        GenerationJobRepository(library).discard_job(root.id)
     retry = wait_job(client, client.post(BASE + '/' + failed['id'] + '/retry'))
     assert retry['status'] == 'succeeded', retry.get('error')
     assert retry['metadata']['gallery_edit']['parent_id'] == root.id
