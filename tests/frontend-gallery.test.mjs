@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
 import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
+import { Zip, ZipPassThrough, unzipSync } from 'fflate';
 import { clientCode, setReceipt, submissionClient } from './frontend-generation-submission-fixture.mjs';
 
 const modules = new Map();
@@ -1925,7 +1926,7 @@ function workspaceHarness(t, api, overrides = {}, environment = {}) {
   };
   const jsx = (type, props) => ({ type, props });
   const deps = { react: hooks, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' }, 'lucide-react': new Proxy({}, { get: (_, key) => key }),
-    fflate: { zipSync: environment.zipSync || (() => { throw Error('download not part of this test'); }) }, '../../api/client': { api, mediaUrl: path => `/media/${path}` },
+    fflate: { Zip, ZipPassThrough }, '../../api/client': { api, mediaUrl: path => `/media/${path}` },
     '../../utils/galleryRecipe': recipe, './InputBar': { __esModule: true, default: 'InputBar' }, './TaskGrid': { __esModule: true, default: 'TaskGrid' }, './DetailModal': { __esModule: true, default: 'DetailModal' }, './Lightbox': { __esModule: true, default: 'Lightbox' }, './GalleryWorkspace.css': {},
     '../../utils/agentGalleryBridge': agentGalleryBridge,
     '../ToolbarSelect': { __esModule: true, default: 'ToolbarSelect' },
@@ -3084,7 +3085,7 @@ for (const action of ['cleanup', 'download']) for (const change of ['switch', 'r
         actions.push([scope, url]); signals.push(opts?.signal);
         return { ok: true, arrayBuffer: async () => { if (actions.length === 1) await pending.promise; return new Uint8Array([1]).buffer; } };
       },
-      zipSync: () => { archives++; throw Error('obsolete zip'); },
+      URL: { createObjectURL() { archives++; throw Error('obsolete zip'); } },
     });
     if (change !== 'unmount') t.after(() => unmount());
     await h.flush();
@@ -3324,11 +3325,10 @@ test('an old queue batch refreshes outside the global page and uses its current 
     generationSet: async id => { calls.sets.push(id); return { jobs: [{ ...old }], total: 3 }; },
     discardGenerationJob: async id => { calls.discarded.push(id); old = { ...old, status: 'discarded', result_path: undefined }; },
   }, { onQueueChanged: () => calls.changed++ }, {
-    fetch: async url => { calls.fetches.push(url); return { ok: true, arrayBuffer: async () => bytes.buffer }; },
-    zipSync: (files, options) => { calls.archives.push({ files, options }); return bytes; },
+    fetch: async url => { calls.fetches.push(url); return new Response(bytes); },
     document: { createElement: tag => { assert.equal(tag, 'a'); return anchor; } },
     window: { confirm: () => true },
-    URL: { createObjectURL: blob => { assert.equal(blob.type, 'application/zip'); return 'blob:isolated-download'; }, revokeObjectURL: url => calls.revoked.push(url) },
+    URL: { createObjectURL: blob => { assert.equal(blob.type, 'application/zip'); calls.archives.push(blob); return 'blob:isolated-download'; }, revokeObjectURL: url => calls.revoked.push(url) },
     setTimeout: (callback, delay) => { assert.equal(delay, 60000); callback(); return 0; },
   });
   await harness.flush();
@@ -3342,7 +3342,10 @@ test('an old queue batch refreshes outside the global page and uses its current 
   harness.node('TaskGrid').onSelection(new Set(['old-slot'])); await harness.flush();
   harness.node('button', props => Array.isArray(props.children) && props.children.includes('打包原图')).onClick(); await harness.flush();
   assert.deepEqual(calls.fetches, ['/media/generation-results/old-original.webp']);
-  assert.deepEqual(calls.archives[0], { files: { 'old-slot.webp': bytes }, options: { level: 0 } });
+  assert.equal(calls.archives.length, 1);
+  const archive = new Uint8Array(await calls.archives[0].arrayBuffer());
+  assert.equal(new DataView(archive.buffer).getUint16(8, true), 0, 'store without compression');
+  assert.deepEqual(unzipSync(archive), { 'old-slot.webp': bytes });
   assert.equal(calls.clicks, 1); assert.equal(anchor.download, 'generation-results.zip');
   assert.deepEqual(calls.revoked, ['blob:isolated-download']);
 

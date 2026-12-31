@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Search, Trash2, RefreshCw, X } from 'lucide-react';
-import { zipSync } from 'fflate';
+import { Zip, ZipPassThrough } from 'fflate';
 import { api, mediaUrl } from '../../api/client';
 import type { GenerationJobList, GenerationJobRecord } from '../../types';
 import type { Translator } from '../../utils/i18n';
@@ -349,7 +349,14 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
     const operation = beginBulk();
     if (!operation) return;
     try {
-      const files: Record<string, Uint8Array> = {};
+      if (!downloadJobs.length) throw new Error('没有可下载的结果');
+      // Compute CRCs as the originals arrive. Blob parts let the browser
+      // assemble the download without a second archive-sized JS buffer.
+      const parts: BlobPart[] = [];
+      const archive = new Zip((error, chunk) => {
+        if (error) throw error;
+        parts.push(chunk);
+      });
       let bytes = 0;
       for (const job of downloadJobs) {
         if (!operation.current()) return;
@@ -360,11 +367,14 @@ export default function GalleryWorkspace({active,queueOpen,onQueueOpenChange,t,p
         if (!operation.current()) return;
         bytes += data.byteLength;
         if (bytes > 300 * 1024 * 1024) throw new Error('本次下载超过 300 MB，请减少选择后重试');
-        files[`${job.id}.${job.result_path!.split('.').pop()}`] = data;
+        const start = parts.length;
+        const entry = new ZipPassThrough(`${job.id}.${job.result_path!.split('.').pop()}`);
+        archive.add(entry);
+        entry.push(data, true);
+        parts.push(new Blob(parts.splice(start)));
       }
-      if (!Object.keys(files).length) throw new Error('没有可下载的结果');
-      const archive = zipSync(files, { level: 0 });
-      const url = URL.createObjectURL(new Blob([archive as BlobPart], { type: 'application/zip' }));
+      archive.end();
+      const url = URL.createObjectURL(new Blob(parts, { type: 'application/zip' }));
       const link = document.createElement('a');
       link.href = url;
       link.download = 'generation-results.zip';
