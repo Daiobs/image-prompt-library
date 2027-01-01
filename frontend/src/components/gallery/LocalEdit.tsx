@@ -16,7 +16,7 @@ interface Props {
   onCreated: (created: GenerationJobRecord) => void;
   onBack: () => void;
 }
-type Frame = { src: string; width: number; height: number };
+type Frame = { src: string; blob: Blob; sha256: string; width: number; height: number };
 
 async function sourceFrame(parent: GenerationJobRecord, signal: AbortSignal): Promise<Frame> {
   if (!parent.result_path || !parent.result_sha256 || !['succeeded', 'accepted'].includes(parent.status)) {
@@ -24,13 +24,20 @@ async function sourceFrame(parent: GenerationJobRecord, signal: AbortSignal): Pr
   }
   const response = await fetch(mediaUrl(parent.result_path), { cache: 'no-store', signal });
   if (!response.ok) throw new Error('读取原图失败，请检查文件。');
-  const src = await imageDataUrl(await response.blob());
+  if (!globalThis.crypto?.subtle) throw new Error('请使用 localhost 或 HTTPS 打开应用以核对原图。');
+  const blob = await response.blob();
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+  const sha256 = Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+  if (sha256 !== parent.result_sha256) throw new Error('原图与所选版本不一致，无法局部编辑。');
+  signal.throwIfAborted();
+  const src = URL.createObjectURL(blob);
+  signal.addEventListener('abort', () => URL.revokeObjectURL(src), {once:true});
   const image = new Image();
   image.src = src;
   await image.decode();
   const { naturalWidth: width, naturalHeight: height } = image;
   if (width * height > 20_000_000 || Math.max(width, height) > 16384) throw new Error('原图超过局部编辑的像素限制。');
-  return { src, width, height };
+  return { src, blob, sha256, width, height };
 }
 
 export default function LocalEdit({ job, restoring, onBack, onCreated }: Props) {
@@ -71,6 +78,10 @@ export default function LocalEdit({ job, restoring, onBack, onCreated }: Props) 
       const [original, store] = await Promise.all([sourceFrame(parent, controller.signal), api.openAICompatibleProfiles()]);
       if (controller.signal.aborted) return;
       if (restoring) {
+        const binding = sourceJob.metadata?.gallery_edit as {parent_sha256?: string};
+        if (binding.parent_sha256 !== undefined && binding.parent_sha256 !== original.sha256) {
+          throw new Error('选区对应的原图已更改，无法恢复。');
+        }
         const spec = sourceJob.parameters?.local_edit as { version: number; width: number; height: number; strokes: EditStroke[] };
         if (spec?.version !== 1 || spec.width !== original.width || spec.height !== original.height ||
             !Array.isArray(spec.strokes) || !spec.strokes.length || spec.strokes.length > 128 ||
@@ -88,7 +99,11 @@ export default function LocalEdit({ job, restoring, onBack, onCreated }: Props) 
       if (previous) setConnection(previous.id);
       setFrame(original);
     }
-    void load().catch(reason => { if (!controller.signal.aborted) setError(String(reason)); });
+    void load().catch(reason => {
+      if (controller.signal.aborted) return;
+      controller.abort();
+      setError(String(reason));
+    });
     return () => { mounted.current = false; controller.abort(); };
   }, [parentId, restoring, sourceJob]);
 
@@ -103,15 +118,19 @@ export default function LocalEdit({ job, restoring, onBack, onCreated }: Props) 
         result = await api.checkSubmission(pending);
       } else {
         if (!profile || !frame || !strokes.length || !prompt.trim()) return;
-        result = await api.createGenerationJob({
+        const request = {
           provider: 'openai_compatible', mode: 'image_edit', model: profile.model, prompt_text: prompt,
           parameters: {
             compatible_profile_id: profile.id, protocol: 'openai_compatible', service_preset: 'generic',
             output_format: 'png', size: 'auto', quality: 'auto',
-            input_images: [{source:'uploaded', edit_parent_id:parentId, data_url:frame.src}],
+            input_images: [{source:'generated_result', edit_parent_id:parentId, edit_parent_sha256:frame.sha256}],
             local_edit: {version:1, width:frame.width, height:frame.height, strokes},
           },
-        }, composer);
+        };
+        result = await api.createGenerationJob(request, composer, undefined, async () => ({
+          ...request, parameters: {...request.parameters,
+            input_images: [{source:'uploaded', edit_parent_id:parentId, data_url:await imageDataUrl(frame.blob)}]},
+        }));
       }
       if (mounted.current && 'id' in result) onCreated(result);
     } catch (reason) {

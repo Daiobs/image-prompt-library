@@ -33,7 +33,9 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
   const [pendingReceipt,setPendingReceipt]=useState<PendingSubmission | undefined>(()=>api.pendingGeneration('gallery'));
   const [draftId,setDraftId]=useState<string|undefined>(()=>globalThis.crypto?.randomUUID?.());
   const [draftReadFailed,setDraftReadFailed]=useState(false);
+  const [draftCleared,setDraftCleared]=useState(false);
   const [draftWriteError,setDraftWriteError]=useState('');
+  const [configurationError,setConfigurationError]=useState('');
   const [loading,setLoading]=useState(true),[refreshing,setRefreshing]=useState(false),[reading,setReading]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[uncertain,setUncertain]=useState(!!pendingReceipt),[count,setCount]=useState<GenerationSetCount>(pendingReceipt?.setCount??1);
   const [referenceSize,setReferenceSize]=useState<{width:number;height:number}>();
   const [referenceStatus,setReferenceStatus]=useState<'loading'|'ready'|'error'>('loading');
@@ -42,15 +44,17 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
   const [panel,setPanel]=useState(''),[picker,setPicker]=useState(false);
   const [modelQuery,setModelQuery]=useState('');
   useEffect(()=>{if(panel!=='model')setModelQuery('');},[panel]);
-  const fileRef=useRef<HTMLInputElement>(null),textRef=useRef<HTMLTextAreaElement>(null),submitLock=useRef(false),readSequence=useRef(0),initialized=useRef(false),persistSequence=useRef(Promise.resolve());
+  const fileRef=useRef<HTMLInputElement>(null),textRef=useRef<HTMLTextAreaElement>(null),submitLock=useRef(false),readSequence=useRef(0),persistSequence=useRef(Promise.resolve());
   const consumedCommand=useRef<number|undefined>(undefined);
-  const initialDraft=useRef<GalleryDraft|undefined>(undefined);
+  const initialization=useRef<'opening'|'awaiting-defaults'|'ready'>('opening');
+  const openingDraft=useRef<{version:GalleryDraftVersion; read:ReturnType<typeof readGalleryDraft>}|undefined>(undefined);
+  const initialDraft=useRef<GalleryDraft|undefined>(draft);
   const draftVersion=useRef<GalleryDraftVersion>({});
   const unverifiedInputs=useRef(new WeakMap<RecipeInput,RecipeInput>());
   // A card starts its recipe lookup before this component receives the command.
   const localRevision=useRef(0);
   const editRevision=draftRevision??localRevision;
-  const fileReadSequence=useRef(0),pendingFiles=useRef(false);
+  const fileReadSequence=useRef(0),pendingFiles=useRef<Promise<void>|undefined>(undefined);
   const mounted=useRef(true);
   const catalogUpdates=useRef(new Map<string,ModelCatalog>());
   const reportedImageSettings=useRef('');
@@ -58,10 +62,17 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
   const [appliedImageSettings,setAppliedImageSettings]=useState<number>();
   // Every intentional edit owns the draft from this point onward. Pending history,
   // attachment, submission and first-load callbacks may only write to their original epoch.
-  const beginEdit=()=>{editRevision.current++;readSequence.current++;consumedCommand.current=command?.id;setReading(pendingFiles.current);};
+  // Count changes and attempts to read files invalidate late history actions,
+  // but do not replace any content in the opening draft.
+  const unchangedRevision=useRef(0);
+  const canRestore=()=>editRevision.current===unchangedRevision.current;
+  const beginEdit=(changesDraft=true)=>{
+    if(!changesDraft&&canRestore())unchangedRevision.current++;
+    editRevision.current++;readSequence.current++;consumedCommand.current=command?.id;setReading(!!pendingFiles.current);
+  };
   const editDraft=(update:GalleryDraft|((current:GalleryDraft)=>GalleryDraft))=>{beginEdit();setDraft(update);};
   useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;readSequence.current++;fileReadSequence.current++;};},[]);
-  useEffect(()=>{readSequence.current++;fileReadSequence.current++;pendingFiles.current=false;setReading(false);},[active]);
+  useEffect(()=>{readSequence.current++;fileReadSequence.current++;pendingFiles.current=undefined;setReading(false);},[active]);
   useEffect(()=>{let current=true;setReferenceSize(undefined);setReferenceStatus('loading');if(draft.provider==='openai_compatible'&&(draft.recipe.size_mode==='auto4k'||panel==='size')&&draft.inputs[0])void verifiedInput(draft.inputs[0]).then(async data=>{const image=new Image();image.src=data;await image.decode();if(current){referenceSource.current=draft.inputs[0];setReferenceSize({width:image.naturalWidth,height:image.naturalHeight});setReferenceStatus('ready');}}).catch(()=>{if(current)setReferenceStatus('error');});return()=>{current=false;};},[draft.provider,draft.recipe.size_mode,draft.inputs[0],panel]);
   const provider=providers.find(p=>p.provider===draft.provider);
   const profile=profiles.find(p=>p.id===draft.profileId);
@@ -70,57 +81,91 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
   const presetChanged=draft.provider==='openai_compatible'&&(draft.recipe.service_preset||'generic')!==(profile?.service_preset||'generic');
   const limit=museApi?4:provider?.max_input_images||4;
   const nativeApi=draft.provider==='openai_compatible'&&protocol!=='openai_compatible';
-  const draftBlocked=draftReadFailed&&preferences.persistInputOnRestart;
+  const reopening=draftCleared&&preferences.persistInputOnRestart;
+  const draftBlocked=preferences.persistInputOnRestart&&(draftReadFailed||draftCleared);
   const ready=draft.provider==='openai_compatible'?Boolean(profile?.configured):Boolean(provider?.can_generate??provider?.available);
+  function restoreReceipt(id: string | undefined) {
+    const pending=api.pendingGeneration('gallery',id);
+    if(!pending)return false;
+    setPendingReceipt(pending);
+    setUncertain(true);
+    setCount(pending.setCount??1);
+    return true;
+  }
   // Only first initialization gates history restoration. Refreshing configuration
   // must not invalidate an accepted recipe command or an in-flight file read.
   useEffect(()=>{
     let alive=true;
     catalogUpdates.current.clear();
-    if(!initialized.current)setLoading(true);
+    const opening=initialization.current==='opening';
+    if(opening)setLoading(true);
     setRefreshing(true);
-    // Capture the draft version before a slow provider read. Early typing
-    // owns the live input, but still needs this baseline and any paid receipt.
-    const version:GalleryDraftVersion={};
-    const openingDraft=!initialized.current&&preferences.persistInputOnRestart
-      ?readGalleryDraft(version).catch(()=>{if(alive)setDraftReadFailed(true);return undefined;})
-      :undefined;
-    Promise.all([api.generationProviders(),api.openAICompatibleProfiles(),openingDraft]).then(async([available,store,stored])=>{
+    // Once editing starts, a settings refresh must keep the original read,
+    // including its version and receipt identity, even if it is still pending.
+    const restore=opening&&preferences.persistInputOnRestart;
+    if(restore&&(!openingDraft.current||canRestore())){
+      const version:GalleryDraftVersion={};
+      openingDraft.current={version,read:readGalleryDraft(version)};
+    }
+    const snapshot=restore?openingDraft.current:undefined;
+    // A failed metadata request must not disable local draft recovery or saving.
+    Promise.allSettled([api.generationProviders(),api.openAICompatibleProfiles(),snapshot?.read]).then(async([providersResult,profilesResult,read])=>{
       if(!alive)return;
-      setProviders(available.filter(p=>p.provider!=='manual_upload'));
-      setProfiles(store.profiles.map(profile=>catalogUpdates.current.has(profile.id)?{...profile,model_catalog:catalogUpdates.current.get(profile.id)}:profile));
-      if(initialized.current)return;
-      draftVersion.current=version;
-      let restored=stored;
-      if(stored&&editRevision.current===0){
-        try{
-          // Resolve local originals, never arbitrary saved preview URLs. A
-          // failed preview blocks submission, but keeps its original identity
-          // for the next visit. Explicitly missing inputs stay missing.
-          const inputs=await restoreRecipeInputs(stored.inputs,verifiedInput);
-          inputs.forEach((input,i)=>{
-            if(input.missing&&!stored.inputs[i].missing)unverifiedInputs.current.set(input,stored.inputs[i]);
-          });
-          restored={...stored,inputs};
-        }catch{if(alive)setDraftReadFailed(true);}
+      const available=providersResult.status==='fulfilled'?providersResult.value:undefined;
+      const store=profilesResult.status==='fulfilled'?profilesResult.value:undefined;
+      if(available&&store){
+        setConfigurationError('');
+        setProviders(available.filter(p=>p.provider!=='manual_upload'));
+        setProfiles(store.profiles.map(profile=>catalogUpdates.current.has(profile.id)?{...profile,model_catalog:catalogUpdates.current.get(profile.id)}:profile));
+      }else if(providersResult.status==='rejected')setConfigurationError(String(providersResult.reason));
+      else if(profilesResult.status==='rejected')setConfigurationError(String(profilesResult.reason));
+      if(opening){
+        if(read.status==='rejected')setDraftReadFailed(true);
+        const stored=read.status==='fulfilled'?read.value:undefined;
+        let restored=stored;
+        // A batch was selected against the empty composer. Do not merge a
+        // late draft into its slots or let a rejected file erase that draft.
+        while(alive&&canRestore()&&pendingFiles.current)await pendingFiles.current;
+        if(!alive)return;
+        if(stored&&canRestore()){
+          try{
+            // Keep the original identity of an unavailable preview for the next visit.
+            const inputs=await restoreRecipeInputs(stored.inputs,verifiedInput);
+            inputs.forEach((input,i)=>{
+              if(input.missing&&!stored.inputs[i].missing)unverifiedInputs.current.set(input,stored.inputs[i]);
+            });
+            restored={...stored,inputs};
+          }catch{if(alive)setDraftReadFailed(true);}
+        }
+        // A file can also be selected while a saved preview is decoding.
+        while(alive&&canRestore()&&pendingFiles.current)await pendingFiles.current;
+        if(!alive)return;
+        draftVersion.current=snapshot?.version??{};
+        openingDraft.current=undefined;
+        initialization.current='ready';
+        const savedId=restored?.draftId??draftVersion.current.draftId;
+        if(savedId){
+          setDraftId(savedId);
+          restoreReceipt(savedId);
+        }
+        if(!canRestore())return;
+        if(restored){
+          if(restored.inputs.some(input=>input.missing))setError('部分参考图无法恢复，请重新添加或明确移除缺失图片后再生成');
+          // Only an unbound legacy draft needs the composer's new ID.
+          initialDraft.current=restored.draftId?restored:undefined;
+          setDraft(restored);
+          return;
+        }
+        initialDraft.current=draft;
+        initialization.current='awaiting-defaults';
       }
-      if(!alive)return;
-      initialized.current=true;
-      const savedId=restored?.draftId??version.draftId;
-      if(savedId){
-        setDraftId(savedId);
-        const pending=api.pendingGeneration('gallery',savedId);
-        if(pending){setPendingReceipt(pending);setUncertain(true);setCount(pending.setCount??1);}
-      }
-      if(editRevision.current!==0)return;
-      if(restored?.inputs.some(input=>input.missing))setError('部分参考图无法恢复，请重新添加或明确移除缺失图片后再生成');
+      if(!available||!store||initialization.current!=='awaiting-defaults'||!canRestore())return;
+      initialization.current='ready';
       const selected=store.profiles.find(p=>p.id===lastGenerationProfile(localStorage))||store.profiles.find(p=>p.id===store.default_profile_id);
       const preferred=available.find(p=>p.provider===preferredProvider&&p.can_generate);
       const fallback=preferred?.provider||(selected?'openai_compatible':available.find(p=>p.can_generate)?.provider)||'openai_compatible';
-      const initial=restored || {...emptyGalleryDraft(),provider:fallback,profileId:selected?.id||'',recipe:fallback==='openai_compatible'&&selected?readGenerationPreference(localStorage,selected.id,selected.model,selected.protocol,selected.service_preset):{...emptyGalleryDraft().recipe,model:available.find(p=>p.provider===fallback)?.default_image_model||'gpt-image-2',quality:'medium'}};
-      // Only an unbound legacy draft needs the composer's new ID. Normal
-      // IndexedDB reads have already assigned and committed it atomically.
-      initialDraft.current=restored&&!restored.draftId?undefined:initial;
+      const initial={...emptyGalleryDraft(),provider:fallback,profileId:selected?.id||'',recipe:fallback==='openai_compatible'&&selected?readGenerationPreference(localStorage,selected.id,selected.model,selected.protocol,selected.service_preset):{...emptyGalleryDraft().recipe,model:available.find(p=>p.provider===fallback)?.default_image_model||'gpt-image-2',quality:'medium'}};
+      initialDraft.current=initial;
       setDraft(initial);
     }).catch(e=>alive&&setError(String(e))).finally(()=>{
       if(alive){setLoading(false);setRefreshing(false);}
@@ -147,7 +192,27 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
   },[configurationRevision]);
   const draftToSave=preferences.persistInputOnRestart?draft:undefined;
   useEffect(()=>{
-    if(loading||!initialized.current||draftReadFailed)return;
+    if(!reopening||draftReadFailed||uncertain)return;
+    // A successful opt-out removed the old reservation. Rejoin only an empty
+    // buffer and its receipt, never rebase our text on another tab's edits.
+    if(restoreReceipt(draftId))return;
+    let alive=true;
+    const next:GalleryDraftVersion={};
+    readGalleryDraft(next).then(stored=>{
+      if(!alive)return;
+      if(next.draftId){
+        if(!stored){
+          draftVersion.current=next;
+          setDraftId(next.draftId);
+        }
+        restoreReceipt(next.draftId);
+      }
+      setDraftCleared(false);
+    }).catch(()=>{if(alive)setDraftReadFailed(true);});
+    return()=>{alive=false;};
+  },[reopening,draftReadFailed,uncertain,draftId]);
+  useEffect(()=>{
+    if(loading||initialization.current==='opening'||draftReadFailed||reopening)return;
     // Restoring a draft is not an edit. A slower tab must not write back its
     // snapshot over changes saved elsewhere while the images were loading.
     if(draftToSave&&draftToSave===initialDraft.current)return;
@@ -161,7 +226,11 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
           ...draftToSave,draftId,inputs:draftToSave.inputs.map(input=>unverifiedInputs.current.get(input)??input),
         }:undefined,draftVersion.current);
       })
-        .then(()=>{if(mounted.current)setDraftWriteError('');},reason=>{
+        .then(()=>{
+          if(!mounted.current)return;
+          setDraftWriteError('');
+          if(!draftToSave)setDraftCleared(true);
+        },reason=>{
           if(!mounted.current)return;
           setDraftWriteError(reason?.code==='draft_conflict'
             ?'其他页面已修改画廊草稿，本页未覆盖它。请在刷新前保留本页需要的内容。'
@@ -169,7 +238,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
         });
     },300);
     return()=>clearTimeout(timer);
-  },[draftToSave,draftId,loading,draftReadFailed]);
+  },[draftToSave,draftId,loading,draftReadFailed,reopening]);
   useEffect(()=>{if(!loading&&draft.provider==='openai_compatible'&&draft.profileId)writeGenerationPreference(localStorage,draft.profileId,draft.recipe);},[draft.profileId,draft.recipe,loading]);
   useEffect(()=>{
     // Only an explicit default-model save changes the active model. Ordinary
@@ -187,7 +256,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
     window.addEventListener('ipl:generation-preference-reset',reset);
     return()=>window.removeEventListener('ipl:generation-preference-reset',reset);
   },[profiles,draft.provider,draft.profileId]);
-  useEffect(()=>{if(!active||!command||loading||consumedCommand.current===command.id)return;consumedCommand.current=command.id;editRevision.current++;fileReadSequence.current++;pendingFiles.current=false;const sequence=++readSequence.current;const current=()=>mounted.current&&sequence===readSequence.current;setReading(true);setError('');
+  useEffect(()=>{if(!active||!command||loading||consumedCommand.current===command.id)return;consumedCommand.current=command.id;editRevision.current++;fileReadSequence.current++;pendingFiles.current=undefined;const sequence=++readSequence.current;const current=()=>mounted.current&&sequence===readSequence.current;setReading(true);setError('');
     void (async()=>{
       let job=command.job;
       const selected=command.item?libraryRecipeImage(command.item,command.imageId):undefined;
@@ -247,8 +316,22 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
   }
   async function addFiles(files:File[]) {
     if(!canAddReferences(files.length))return;
-    beginEdit();const sequence=++fileReadSequence.current;const current=()=>mounted.current&&sequence===fileReadSequence.current;pendingFiles.current=true;
-    setReading(true);setError('');try{const added=await Promise.all(files.map(async file=>{if(!file.type.startsWith('image/')||file.size>30*1024*1024)throw new Error('请选择 30 MB 内的图片文件');const dataUrl=await imageDataUrl(file);const image=new Image();image.src=dataUrl;await image.decode();return{id:crypto.randomUUID(),name:file.name,source:'uploaded' as const,previewUrl:dataUrl,dataUrl};}));if(current())setDraft(current=>addReferences(current,added));}catch(e){if(current())setError(String(e));}finally{if(current()){pendingFiles.current=false;setReading(false);}}
+    beginEdit(false);const sequence=++fileReadSequence.current;const current=()=>mounted.current&&sequence===fileReadSequence.current;
+    setReading(true);setError('');
+    const batch=Promise.all(files.map(async file=>{
+        if(!file.type.startsWith('image/')||file.size>30*1024*1024)throw new Error('请选择 30 MB 内的图片文件');
+        const dataUrl=await imageDataUrl(file);const image=new Image();image.src=dataUrl;await image.decode();
+        return{id:crypto.randomUUID(),name:file.name,source:'uploaded' as const,previewUrl:dataUrl,dataUrl};
+    }));
+    pendingFiles.current=batch.then(()=>{},()=>{});
+    try{
+      const added=await batch;
+      if(current()){
+        editRevision.current++;
+        setDraft(current=>addReferences(current,added));
+      }
+    }catch(e){if(current())setError(String(e));}
+    finally{if(current()){pendingFiles.current=undefined;setReading(false);}}
   }
   async function submit() {
     if(submitLock.current||busy||reading||loading||refreshing||uncertain||draftBlocked||!ready)return;submitLock.current=true;const submittedRevision=editRevision.current;setBusy(true);setError('');let posted=false;
@@ -328,9 +411,11 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
     {variables.length>0&&<details className="pg-template-fields" open><summary>提示词变量</summary>{variables.map(variable=><label key={variable.key}>{variable.key}<input value={draft.templateValues?.[variable.key]||''} onChange={e=>editDraft(current=>({...current,templateValues:{...current.templateValues,[variable.key]:e.target.value}}))}/></label>)}<pre>{resolvePromptTemplate(draft.prompt,draft.templateValues||{})}</pre></details>}
     {sizePreview&&<p className="pg-note">{'error' in sizePreview?'比例无效或冲突，请先明确本轮比例。':sizePreview.source==='default'&&draft.inputs.length&&!referenceSize?'正在读取参考图比例…':`请求 ${sizePreview.size} · ${sizePreview.ratio} · ${sizePreview.source==='prompt'?'来自提示词':sizePreview.source==='reference'?'来自首张参考图':'默认方形'}，以实际文件尺寸为准。`}</p>}
     {draft.provider==='openai_compatible'&&draft.recipe.transportLegacyDerived&&<p className="pg-note">旧记录未保存传输选项，按旧版默认值恢复</p>}
-    {draftBlocked&&<p className="pg-error" role="status">无法确认本地草稿，已暂停保存和生成。请检查浏览器存储后刷新，或关闭“重启后加载上次的输入框”再开始新任务。</p>}
+    {draftBlocked&&draftReadFailed&&<p className="pg-error" role="status">无法确认本地草稿，已暂停保存和生成。请检查浏览器存储后刷新，或关闭“重启后加载上次的输入框”再开始新任务。</p>}
+    {reopening&&!draftReadFailed&&!uncertain&&<p className="pg-note" role="status">正在核对草稿…</p>}
     {draftWriteError&&<p className="pg-error" role="status">{draftWriteError}</p>}
-    {(error||!ready||reading)&&<p className={error?'pg-error':'pg-note'} role="status">{error|| (reading?'正在读取原始参考图…':loading?'加载供应商…':'请选择已完成配置的接口；图库和收录功能不依赖接口。')}</p>}
+    {configurationError&&<p className="pg-error" role="status">{configurationError}</p>}
+    {(error||reading||(!ready&&!configurationError))&&<p className={error?'pg-error':'pg-note'} role="status">{error|| (reading?'正在读取原始参考图…':loading?'加载供应商…':'请选择已完成配置的接口；图库和收录功能不依赖接口。')}</p>}
     {pendingReceipt&&<><p className="pg-note" role="status">上次提交的 {pendingReceipt.setCount??1} 张图片尚未确认，请先检查原回执。</p><button type="button" disabled={busy} onClick={()=>void checkReceipt()}>检查原回执</button></>}
     {uncertain&&<button type="button" disabled={busy} onClick={()=>{
       if(pendingReceipt)api.releaseSubmission(pendingReceipt);
@@ -386,7 +471,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
         <small>质量、实际尺寸和文件格式由 Muse 决定；最多 4 张参考图，每张 10 MiB、合计 24 MiB。</small>
       </div>}
       {nativeApi&&(panel==='size'||panel==='more'||panel==='quality')&&<NativeImageParameters protocol={protocol} model={draft.recipe.model} params={draft.recipe} disabled={busy} onReset={()=>recipe({...nativeRecipeDefaults(protocol,draft.recipe.model),stream:undefined,partial_images:undefined,response_format:undefined,base_url_mode:undefined,size_mode:undefined,output_compression:undefined,moderation:undefined})} onChange={patch=>recipe({...patch,background:patch.background??draft.recipe.background,moderation:patch.moderation as 'auto'|'low'|undefined,output_compression:patch.output_compression??undefined,provider_options:patch.provider_options??draft.recipe.provider_options})}/>}
-      {panel==='count'&&<div className="pg-option-list">{([1,3,5,10] as GenerationSetCount[]).map(n=><button type="button" key={n} disabled={busy} aria-pressed={count===n} onClick={()=>{if(busy)return;beginEdit();setCount(n);setPanel('');}}>{n} 张</button>)}</div>}
+      {panel==='count'&&<div className="pg-option-list">{([1,3,5,10] as GenerationSetCount[]).map(n=><button type="button" key={n} disabled={busy} aria-pressed={count===n} onClick={()=>{if(busy)return;beginEdit(false);setCount(n);setPanel('');}}>{n} 张</button>)}</div>}
       {panel==='quality'&&!nativeApi&&!museApi&&<div className="pg-option-list">{(draft.provider==='openai_compatible'?IMAGE25_QUALITIES:draft.provider==='xai_grok_oauth'?['low','medium']:['low','medium','high']).map(quality=><button key={quality} aria-pressed={draft.recipe.quality===quality} onClick={()=>{recipe({quality});setPanel('');}}>{({auto:'自动',low:'低',medium:'中',high:'高',xhigh:'超高',max:'最高'} as Record<string,string>)[quality]} · {quality}</button>)}</div>}
       {panel==='more'&&!nativeApi&&!museApi&&(draft.provider==='openai_compatible'?<div className="pg-more-fields"><label><span>格式</span><select aria-label="输出格式" value={draft.recipe.output_format} onChange={e=>recipe({output_format:e.target.value})}>{['png','jpeg','webp'].map(value=><option key={value} value={value}>{value.toUpperCase()}</option>)}</select></label><label><span>透明</span><select aria-label="图片背景" value={draft.recipe.background} onChange={e=>recipe({background:e.target.value})}><option value="auto">auto</option><option value="opaque">false</option><option value="transparent">true</option></select></label><label><span>审核</span><select aria-label="审核强度" value={draft.recipe.moderation||'auto'} onChange={e=>recipe({moderation:e.target.value as 'auto'|'low'})}><option value="auto">auto</option><option value="low">low</option></select></label>{draft.recipe.output_format!=='png'&&<label><span>压缩 <small>0–100</small></span><input aria-label="输出压缩" type="number" min={0} max={100} placeholder="默认" value={draft.recipe.output_compression??''} onChange={e=>recipe({output_compression:e.target.value===''?undefined:Number(e.target.value)})}/></label>}<small>透明 auto 由服务决定；参数按当前接口支持情况发送。</small></div>:<p>此供应商使用其原有输出格式。</p>)}
     </div>}

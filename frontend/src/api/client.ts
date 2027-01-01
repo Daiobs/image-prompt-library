@@ -314,7 +314,7 @@ export const api = isDemoMode ? {
   generationJobForImage: (_id: string) => demoReadOnly(),
   generationJob: (_id: string) => demoReadOnly(),
   generationVersions: (_id: string) => demoReadOnly(),
-  createGenerationJob: (_payload: GenerationJobCreate, _composer?: GenerationComposer, _draftId?: string) => demoReadOnly(),
+  createGenerationJob: (_payload: GenerationJobCreate, _composer?: GenerationComposer, _draftId?: string, _legacyEdit?: () => Promise<GenerationJobCreate>) => demoReadOnly(),
   pendingGeneration: (_composer: GenerationComposer, _draftId?: string) => undefined,
   checkSubmission: (_action: PendingSubmission) => demoReadOnly(),
   releaseSubmission: (_action: PendingSubmission) => {},
@@ -392,7 +392,8 @@ export const api = isDemoMode ? {
   generationJobForImage: (id: string) => json<GenerationJobRecord>(`/api/generation-jobs/for-image/${encodeURIComponent(id)}`),
   generationJob: (id: string, options?: MetadataReadOptions) => readJson<GenerationJobRecord>(`/api/generation-jobs/${id}`, undefined, options),
   generationVersions: (id: string) => readJson<GalleryVersion[]>(`/api/generation-jobs/${encodeURIComponent(id)}/versions`),
-  createGenerationJob: (payload: GenerationJobCreate, composer?: GenerationComposer, draftId?: string) => submitGenerationAction<GenerationJobRecord>('/api/generation-jobs', payload, responseError, composer && { composer, draftId }),
+  createGenerationJob: (payload: GenerationJobCreate, composer?: GenerationComposer, draftId?: string, legacyEdit?: () => Promise<GenerationJobCreate>) =>
+    submitGenerationAction<GenerationJobRecord>('/api/generation-jobs', payload, responseError, composer && { composer, draftId }, legacyEdit),
   createGenerationSet: (payload: GenerationJobSetCreate, composer?: GenerationComposer, draftId?: string) => submitGenerationAction<GenerationJobSetRecord>('/api/generation-jobs/sets', payload, responseError, { composer, draftId, setCount: payload.count }),
   pendingGeneration,
   checkSubmission: (action: PendingSubmission) => readSubmission<GenerationJobRecord | GenerationJobSetRecord>(action),

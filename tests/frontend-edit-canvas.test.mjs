@@ -27,6 +27,103 @@ test('a mismatched local edit receipt stays pending across reload and resolves b
   assert.deepEqual(methods, ['POST','GET','GET','GET']);
 });
 
+test('a lost masked edit remains bound to its parent after the tab closes, even with new strokes', async () => {
+  const shared = new Map(), methods = [];
+  const composer = 'local-edit-gen_original';
+  const body = {mode:'image_edit', parameters:{local_edit:{version:1, strokes:[1]}}, prompt_text:'private'};
+  let offline = true;
+  const fetch = async (url, init) => {
+    methods.push(init.method);
+    if (offline) throw Error('lost response');
+    return Response.json({...body, id:'gen_edited', metadata:{gallery_edit:{parent_id:'gen_original'}}});
+  };
+  const first = submissionClient(fetch, shared);
+  await assert.rejects(first.createGenerationJob(body, composer), e => !!e.pendingSubmission);
+  const original = first.pendingGeneration(composer);
+  const next = submissionClient(fetch, shared);
+  assert.deepEqual(next.pendingGeneration(composer), original);
+  assert.equal(next.pendingGeneration('local-edit-gen_other'), undefined);
+  assert.equal(next.pendingGeneration('gallery'), undefined);
+  assert.ok(!JSON.stringify([...shared]).includes('private'));
+  await assert.rejects(next.createGenerationJob({...body, prompt_text:'changed'}, composer),
+    e => e.pendingSubmission?.id === original.id);
+  offline = false;
+  assert.equal((await next.checkSubmission(original)).id, 'gen_edited');
+  assert.deepEqual(methods, ['POST','GET','GET']);
+  assert.equal(shared.size, 0);
+
+  // A late release from the first tab must not free a newer request.
+  offline = true;
+  await assert.rejects(next.createGenerationJob(body, composer));
+  first.releaseSubmission(original);
+  const pending = submissionClient(fetch, shared).pendingGeneration(composer);
+  assert.ok(pending?.id && pending.id !== original.id);
+  assert.equal(pending.id, next.pendingGeneration(composer).id);
+});
+
+test('an inline edit receipt left by an older tab prevents a new POST after switching to parent references', async () => {
+  const composer = 'local-edit-gen_original';
+  const shared = new Map(), calls = [];
+  const local_edit = {version:1, strokes:[1]};
+  const old = {mode:'image_edit', parameters:{local_edit, input_images:[{
+    source:'uploaded', edit_parent_id:'gen_original', data_url:'data:image/png;base64,AAAA',
+  }]}};
+  const compact = {...old, parameters:{local_edit, input_images:[{
+    source:'generated_result', edit_parent_id:'gen_original', edit_parent_sha256:'a'.repeat(64),
+  }]}};
+  let online = false, conversions = 0;
+  const legacy = async () => { conversions++; return old; };
+  const fetch = async (url, init) => {
+    calls.push([init.method, url]);
+    if (!online) throw Error('offline');
+    return Response.json({...old, id:'edited', metadata:{gallery_edit:{parent_id:'gen_original'}}});
+  };
+  // Pre-upgrade browsers kept only the request hash locally after tab close.
+  await assert.rejects(submissionClient(fetch, shared).createGenerationJob(old));
+  const id = [...shared.values()][0];
+  assert.equal(shared.size, 1);
+  const current = submissionClient(fetch, shared);
+  await assert.rejects(current.createGenerationJob(compact, composer, undefined, legacy),
+    error => error.pendingSubmission?.id === id);
+  assert.equal(conversions, 1);
+  assert.equal(calls.filter(([method]) => method === 'POST').length, 1);
+  online = true;
+  const pending = current.pendingGeneration(composer);
+  assert.equal((await current.checkSubmission(pending)).id, 'edited');
+  assert.deepEqual(calls.at(-1), ['GET', '/api/generation-jobs/submissions/' + id]);
+  assert.equal(shared.size, 0);
+  await current.createGenerationJob(compact, composer, undefined, legacy);
+  assert.equal(conversions, 1, 'the identical edit reuses its compatibility digest');
+  assert.equal(calls.filter(([method]) => method === 'POST').length, 2);
+});
+
+test('an older tab finds the pending masked edit by its inline hash without posting again', async () => {
+  const shared = new Map(), posts = [], reads = [];
+  const composer = 'local-edit-gen_original';
+  const local_edit = {version:1, strokes:[1]};
+  const old = {mode:'image_edit', parameters:{local_edit, input_images:[{
+    source:'uploaded', edit_parent_id:'gen_original', data_url:'data:image/png;base64,AAAA',
+  }]}};
+  const compact = {...old, parameters:{local_edit, input_images:[{
+    source:'generated_result', edit_parent_id:'gen_original', edit_parent_sha256:'a'.repeat(64),
+  }]}};
+  const fetch = async (url, init) => {
+    if (init.method === 'POST') posts.push(init);
+    else reads.push(url);
+    throw Error('unconfirmed');
+  };
+  const current = submissionClient(fetch, shared);
+  await assert.rejects(current.createGenerationJob(compact, composer, undefined, async () => old));
+  const original = current.pendingGeneration(composer);
+  // An old tab knows the inline body hash only, never the new parent scope.
+  await assert.rejects(submissionClient(fetch, shared).createGenerationJob(old));
+  assert.equal(posts.length, 1);
+  assert.deepEqual(JSON.parse(posts[0].body), compact);
+  assert.deepEqual(reads, Array(2).fill('/api/generation-jobs/submissions/' + original.id));
+  current.releaseSubmission(original);
+  assert.equal(shared.size, 0);
+});
+
 const source = await readFile(new URL('../frontend/src/utils/editCanvas.ts', import.meta.url), 'utf8');
 const js = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
