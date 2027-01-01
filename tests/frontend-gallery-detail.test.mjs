@@ -301,7 +301,7 @@ test('attaching loads each page once and never reuses a cancelled destination', 
   const list = async ({offset}) => {
     offsets.push(offset);
     const items = Array.from({length: offset ? 1 : 1000}, (_, i) => ({id: String(offset + i), title: 'Entry ' + (offset + i)}));
-    return {items, total: 1001};
+    return {items, total: 1001, previous: offset ? 'first' : '', through: offset ? 'second' : 'first'};
   };
   const h = harness(t, job, {api: {itemChoices: list}});
   const click = async name => { h.find('button', p => p.children === name).onClick(); await h.flush(); };
@@ -329,7 +329,7 @@ test('a destination page can be retried and overlapping results reset the select
     offsets.push(offset);
     if (offsets.length === 2) throw Error('offline');
     const id = offsets.length === 4 ? 'new' : 'first';
-    return {items: [{id, title: id}], total: 2};
+    return {items: [{id, title: id}], total: 2, previous: 'match', through: 'match'};
   }}});
   h.find('button', p => p.children === '保存到 Library').onClick(); await h.flush();
   h.find('button', p => p.children === '添加到已有条目…').onClick(); await h.flush();
@@ -342,6 +342,23 @@ test('a destination page can be retried and overlapping results reset the select
   assert.equal(h.find('select').value, '');
   assert.equal(h.find('option', p => p.value === 'first'), undefined);
   assert.ok(h.find('option', p => p.value === 'new'));
+});
+
+test('an equal-count replacement on the first page invalidates the stale destination', async t => {
+  const pages = [
+    {items: [{id: 'old', title: 'Old'}], total: 2, through: 'before'},
+    {items: [{id: 'last', title: 'Last'}], total: 2, previous: 'after'},
+    {items: [{id: 'new', title: 'New'}], total: 2, through: 'after'},
+  ];
+  const h = harness(t, job, {api: {itemChoices: async () => pages.shift()}});
+  h.find('button', p => p.children === '保存到 Library').onClick(); await h.flush();
+  h.find('button', p => p.children === '添加到已有条目…').onClick(); await h.flush();
+  h.find('select').onChange({target: {value: 'old'}}); await h.flush();
+  h.find('button', p => p.children[0]?.startsWith?.('加载更多条目')).onClick(); await h.flush();
+  assert.equal(h.find('select').value, '');
+  assert.ok(h.find('option', p => p.value === 'new'));
+  assert.equal(h.find('option', p => p.value === 'old'), undefined);
+  assert.equal(h.find('button', p => p.children === '确认保存').disabled, true);
 });
 
 test('a failed destination refresh cannot attach to the previous invisible selection', async t => {

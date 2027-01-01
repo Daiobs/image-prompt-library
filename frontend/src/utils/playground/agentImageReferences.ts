@@ -15,10 +15,16 @@ export function uniqueReferences(refs: AgentReference[]): AgentReference[] {
 const currentMention = /@图([0-9０-９]+)/g;
 const historyMention = /@(?:第)?([0-9０-９]+)轮图([0-9０-９]+)/g;
 const numberOf = (digits: string) => Number(digits.normalize('NFKC'));
-type ImageRound = { outputTaskIds: string[] };
+type ImageRound = { outputTaskIds: string[]; retryTaskIds?: string[] };
+
+// Mirror all_output_ids: failed attempts still occupy their original slots.
+export function roundImageIds(round: ImageRound) {
+  return round.retryTaskIds?.length ? round.outputTaskIds.concat(round.retryTaskIds) : round.outputTaskIds;
+}
 
 function historyJob(rounds: ImageRound[], match: RegExpMatchArray) {
-  return rounds[numberOf(match[1]) - 1]?.outputTaskIds[numberOf(match[2]) - 1];
+  const round = rounds[numberOf(match[1]) - 1];
+  return round && roundImageIds(round)[numberOf(match[2]) - 1];
 }
 
 // A missing slot can be filled by a later attachment. Never silently turn

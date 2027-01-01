@@ -45,7 +45,18 @@ def test_item_choices_match_visible_library_order_without_prompt_or_media(tmp_pa
     for offset in (0, 2, 4):
         page = client.get("/api/item-choices", params={"limit": 2, "offset": offset})
         assert page.status_code == 200
-        assert page.json() == {"items": expected[offset:offset + 2], "total": 3}
+        data = page.json()
+        assert data["items"] == expected[offset:offset + 2] and data["total"] == 3
+        assert set(data) == {"items", "total", "previous", "through"}
+        if offset:
+            assert data["previous"] == through
+        through = data["through"]
+    first = client.get("/api/item-choices?limit=2").json()
+    repo.set_archived(expected[0]["id"])
+    repo.set_archived(items[3].id, False)
+    last = client.get("/api/item-choices?limit=2&offset=2").json()
+    assert last["total"] == first["total"] and last["items"] == expected[2:]
+    assert last["previous"] != first["through"]
     for params in ({"limit": 0}, {"limit": 1001}, {"offset": -1}, {"offset": 2**63}):
         assert client.get("/api/item-choices", params=params).status_code == 422
 

@@ -57,6 +57,7 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
   const [items, setItems] = useState<Pick<ItemSummary, 'id' | 'title'>[]>([]);
   const [saveOpen, setSaveOpen] = useState(false);
   const [itemPage, setItemPage] = useState({offset: 0});
+  const [loadedPrefix, setLoadedPrefix] = useState('');
   const [itemTotal, setItemTotal] = useState(0);
   const [itemsLoading, setItemsLoading] = useState(false);
   const [copied, setCopied] = useState(0);
@@ -80,6 +81,7 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
     setItems([]);
     setItemTotal(0);
     setItemPage({offset: 0});
+    setLoadedPrefix('');
     setItemsLoading(false);
   }
 
@@ -92,12 +94,13 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
       if (cancelled) return;
       if (itemPage.offset) {
         const seen = new Set(items.map(item => item.id));
-        if (itemTotal !== list.total || list.items.some(item => seen.has(item.id))) {
+        if (list.previous !== loadedPrefix || itemTotal !== list.total || list.items.some(item => seen.has(item.id))) {
           resetDestinations();
           return;
         }
       }
       setItems(previous => previous.concat(list.items));
+      setLoadedPrefix(list.through);
       setItemTotal(list.total);
     }).catch(e => { if (!cancelled) setError(String(e)); })
       .finally(() => { if (!cancelled) setItemsLoading(false); });

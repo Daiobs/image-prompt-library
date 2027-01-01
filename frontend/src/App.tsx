@@ -459,10 +459,10 @@ export default function App() {
       setToast({ title: t('favoriteUnconfirmed'), tone: 'error' });
     } finally {
       pendingFavorites.current.delete(id);
-      // A dropped response can follow a committed toggle. Re-read, never replay.
-      saved();
+      // Reconcile even a dropped response, without invalidating unrelated filters.
+      setItemsReloadKey(key => key + 1);
     }
-  }, [saved, t]);
+  }, [t]);
   const toggleSelectedItem = useCallback((id: string) => {
     setSelectedItemIds(current => {
       const next = new Set(current);

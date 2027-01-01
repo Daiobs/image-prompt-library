@@ -1,7 +1,8 @@
 from __future__ import annotations
-import json, re, uuid
+import hashlib, json, re, uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from contextlib import suppress
 from .db import connect, init_db
@@ -736,11 +737,21 @@ class ItemRepository:
         with connect(self.library_path) as conn:
             conn.execute("BEGIN")
             total = conn.execute(f"SELECT COUNT(*) FROM items i {where}", params).fetchone()[0]
+            # Equal counts can hide a swap on an earlier page. Stream the ordered
+            # prefix in this snapshot and return only the next page of choices.
             rows = conn.execute(
-                f"SELECT i.id, i.title FROM items i {where} ORDER BY i.updated_at DESC, i.id ASC LIMIT ? OFFSET ?",
-                [*params, limit, offset],
+                f"SELECT i.id, i.title FROM items i {where} ORDER BY i.updated_at DESC, i.id ASC LIMIT ?",
+                [*params, min(total, offset + limit)],
             )
-            return {"items": [dict(row) for row in rows], "total": total}
+            digest = hashlib.sha256()
+            for row in islice(rows, min(total, offset)):
+                digest.update(json.dumps(tuple(row), ensure_ascii=False).encode())
+            previous = digest.hexdigest()
+            items = []
+            for row in rows:
+                digest.update(json.dumps(tuple(row), ensure_ascii=False).encode())
+                items.append(dict(row))
+            return {"items": items, "total": total, "previous": previous, "through": digest.hexdigest()}
 
     def list_items(self, q: str | None=None, cluster: str | None=None, tag: str | None=None, favorite: bool | None=None, archived: bool | None=False, sort: str="updated_desc", limit: int=100, offset: int=0, trashed: bool=False) -> ItemList:
         where_sql, params = self.item_filter_sql(

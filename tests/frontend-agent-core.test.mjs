@@ -2102,6 +2102,22 @@ test('removing a referenced image cannot redirect a current mention or silently 
   assert.deepEqual(savedDraft(h).refs, [reference('a')]);
 });
 
+test('history mentions keep the original slots before retry outputs and protect the referenced retry', async t => {
+  const retry = completedJob('retry-result');
+  const snapshot = imageSnapshot({ ...completedJob('first'), status: 'failed', result_path: null });
+  snapshot.conversation.rounds[0].retryTaskIds = [retry.id];
+  snapshot.jobs.push(retry);
+  const ref = { kind: 'job', jobId: retry.id };
+  const h = harness(t, {snapshot, draft: {text: '看看 @第１轮图２', refs: [{reference: ref, label: 'retry', url: retry.result_path}]}});
+  await h.flush();
+  h.find('button', p => p['aria-label'] === '移除参考图 1')[0].onClick(); await h.flush();
+  assert.equal(savedDraft(h).refs[0]?.reference.jobId, retry.id);
+  h.find('textarea')[0].onKeyDown(keyEvent()); await h.flush();
+  assert.equal(h.submissions.length, 1);
+  assert.deepEqual(h.submissions[0].payload.refs, [ref]);
+  assert.equal(h.submissions[0].payload.prompt, '看看 @第１轮图２');
+});
+
 test('image mentions show thumbnails and failure status, then attach a deduplicated visual reference without losing draft', async t => {
   const job = completedJob('mention-result'); const snapshot = imageSnapshot(job);
   snapshot.jobs.push({ ...completedJob('failed-result'), status: 'failed', result_path: null });

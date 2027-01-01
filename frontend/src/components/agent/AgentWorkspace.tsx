@@ -15,7 +15,7 @@ import { AgentApiError, agentApi, getAgentConfig, type AgentConfigResponse, type
 import type { GenerationJobRecord } from '../../types';
 import { getActiveAgentRounds, getAgentBranchLeafId, getAgentRoundPath, getAgentSiblingRounds } from '../../utils/playground/agentConversationState';
 import { agentPhaseLabels, getAgentAssistantBlocks, getAgentImageProgress, getAgentJobFailure, getAgentRequestFailure, getAgentRoundStatus, getAgentRoundSummary, getAgentToolLabel, getAgentInternalToolStatus, isAgentInternalTool, isAgentImageTool, isAgentRequestActive } from '../../utils/playground/agentAssistantBlocks';
-import { insertMention, referenceKey, removeDraftReference, resolveAgentPromptImageReferences, type ReferenceChoice } from '../../utils/playground/agentImageReferences';
+import { insertMention, referenceKey, removeDraftReference, resolveAgentPromptImageReferences, roundImageIds, type ReferenceChoice } from '../../utils/playground/agentImageReferences';
 import { AGENT_DRAFT_KEY, AGENT_IMAGE_MODE_PREFIX, AGENT_PROMPT_EXECUTIONS_KEY, acknowledgeAgentDraft, clearPendingPromptExecution, draftFromPendingAgentSubmission, loadedAgentDrafts, readAgentDrafts, readAgentImageMode, readPendingAgentSubmissions, readPendingPromptExecutions, saveAgentDraftChanges, saveAgentImageMode, savePendingPromptExecution, shouldSubmitAgentOnKey, type AgentDraft, type PendingAgentSubmission, type PendingPromptExecution } from '../../utils/playground/agentSubmission';
 import { resolveAuto4k } from '../../utils/compatibleRecipe';
 import { agentTextProfileIssue } from '../../utils/profileSettings';
@@ -1197,7 +1197,7 @@ function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, on
         {sameOriginImage(choice.url) ? <img src={sameOriginImage(choice.url)} alt={choice.label} loading="lazy" /> : <span className="agent-mention-placeholder">无图片</span>}
         <span><strong>当前图 {i + 1}</strong><small>{choice.missing ? '图片已不可用' : choice.label}</small></span>
       </button>)}
-      {priorRounds.flatMap((round, r) => round.outputTaskIds.map((jobId, i) => {
+      {priorRounds.flatMap((round, r) => roundImageIds(round).map((jobId, i) => {
         const job = current?.jobs.find(value => value.id === jobId);
         const url = job?.result_path ? sameOriginImage(mediaUrl(job.result_path)) : '';
         const available = Boolean(url && job && ['succeeded', 'accepted'].includes(job.status));
@@ -1221,7 +1221,7 @@ function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, on
           <span><strong>{label}</strong><small>{available ? '沿用已保存的任务图片' : '图片已不可用'}</small></span>
         </button>;
       }))}
-      {!draft.refs.length && !priorRounds.some(round => round.outputTaskIds.length || round.taskImageIds?.length) && <span>先添加图片，或等待生成结果。</span>}
+      {!draft.refs.length && !priorRounds.some(round => roundImageIds(round).length || round.taskImageIds?.length) && <span>先添加图片，或等待生成结果。</span>}
     </>;
   }
   const conversationId = current?.conversation.id;

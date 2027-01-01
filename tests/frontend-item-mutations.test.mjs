@@ -111,6 +111,25 @@ async function mount(code, api, props = {}, environment = {}) {
   return { flush, all, find: name => all(name)[0], unmount: () => slots.forEach(slot => slot?.cleanup?.()) };
 }
 
+test('an unconfirmed card favorite keeps the selected collection visible while offline', async () => {
+  const collection = { id: 'c', name: 'Current' };
+  let reads = 0;
+  const h = await mount(app, {
+    clusters: async () => {
+      if (reads++) throw Error('offline');
+      return [collection];
+    },
+    favorite: async () => { throw Error('offline'); },
+  });
+  h.find('FiltersPanel').onSelect(collection); await h.flush();
+  assert.equal(h.find('TopBar').collectionName, 'Current');
+  await h.find('CardsView').onFavorite('A'); await h.flush();
+  assert.equal(h.find('TopBar').collectionName, 'Current');
+  assert.equal(h.find('TopBar').hasActiveFilter, true);
+  assert.equal(reads, 1);
+  h.unmount();
+});
+
 test('a card favorite ignores repeated clicks while pending and reports failure before a manual retry', async () => {
   const pending = deferred(), calls = [];
   const h = await mount(app, { favorite: id => {
