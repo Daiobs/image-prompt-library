@@ -136,13 +136,24 @@ def test_manual_gallery_target_freezes_pixels_after_source_cleanup(repo):
     assert created.prompt_text == 'Actual tool prompt'
 
 
-def test_new_image_with_explicit_older_lighting_keeps_roles_and_pixels(repo):
+def test_mixed_width_mentions_do_not_bind_the_other_attachment(repo):
+    inputs = [upload(repo, color) for color in ('blue', 'green')]
+    prompt = '修改 @图２ 的背景，@图1 不要改'
+    request = turn(repo, 'mixed', prompt, [{'kind': 'upload', 'uploadId': aid} for aid in inputs])
+    task = request['round']['editingTask']
+    assert task['needsTargetSelection'] and not task['target']
+    assert {entry['assetId'] for entry in task['candidates']} == set(inputs)
+    assert request['round']['prompt'] == prompt
+
+
+@pytest.mark.parametrize('mention', ['@第1轮图1', '@第１轮图０１'])
+def test_new_image_with_explicit_older_lighting_keeps_roles_and_pixels(repo, mention):
     first = turn(repo, 'first', 'Generate synthetic scene')
     source = execution.create_image_job(repo, 'first', 1, 'light', 'one', 'Blue scene', {})
     repo.jobs.stage_result(source.id, image_bytes('blue'), 'blue.png')
     done(repo, 'first')
     new = upload(repo, 'green')
-    request = turn(repo, 'current', '帮她修改衣服，参考 @第1轮图1 的光线', [{'kind': 'upload', 'uploadId': new}], first['round']['id'])
+    request = turn(repo, 'current', f'帮她修改衣服，参考 {mention} 的光线', [{'kind': 'upload', 'uploadId': new}], first['round']['id'])
     task = request['round']['editingTask']
     assert task['target']['assetId'] == new
     assert task['auxiliaries'][0]['source'] == {'kind': 'job', 'jobId': source.id}
@@ -150,6 +161,9 @@ def test_new_image_with_explicit_older_lighting_keeps_roles_and_pixels(repo):
     sent = execution.build_input(repo, request, execution.refs_for_request(repo, request))
     pixels = [part['image_url'] for item in sent for part in item.get('content', []) if part['type'] == 'input_image']
     assert pixels == [repo.data_url(task['auxiliaries'][0]['assetId']), repo.data_url(new)]
+    assert any('参考 <ref id="round-1-image-1" /> 的光线' in part.get('text', '')
+               for item in sent for part in item.get('content', []))
+    assert mention in request['round']['prompt']
 
 
 def test_exact_reference_keeps_manual_required_auxiliary_pixels(repo):

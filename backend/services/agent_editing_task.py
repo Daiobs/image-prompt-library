@@ -131,8 +131,8 @@ def infer_task(repo, previous, *, conversation_id, parent_id, prompt, inputs, hi
             return None
     available = references(history, inputs, len(history) + 1)
     selector_matches = [(m, m[1]) for m in _TAG.finditer(prompt)]
-    selector_matches += [(m, f'round-{m[1]}-image-{m[2]}') for m in _ROUND.finditer(prompt)]
-    selector_matches += [(m, f'round-{len(history) + 1}-reference-{m[1]}') for m in _CURRENT.finditer(prompt)]
+    selector_matches += [(m, f'round-{int(m[1])}-image-{int(m[2])}') for m in _ROUND.finditer(prompt)]
+    selector_matches += [(m, f'round-{len(history) + 1}-reference-{int(m[1])}') for m in _CURRENT.finditer(prompt)]
     explicit_auxiliary = []
     selectors = []
     for match, ref in selector_matches:

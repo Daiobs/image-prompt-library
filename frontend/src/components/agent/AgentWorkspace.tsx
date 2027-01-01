@@ -15,7 +15,7 @@ import { AgentApiError, agentApi, getAgentConfig, type AgentConfigResponse, type
 import type { GenerationJobRecord } from '../../types';
 import { getActiveAgentRounds, getAgentBranchLeafId, getAgentRoundPath, getAgentSiblingRounds } from '../../utils/playground/agentConversationState';
 import { agentPhaseLabels, getAgentAssistantBlocks, getAgentImageProgress, getAgentJobFailure, getAgentRequestFailure, getAgentRoundStatus, getAgentRoundSummary, getAgentToolLabel, getAgentInternalToolStatus, isAgentInternalTool, isAgentImageTool, isAgentRequestActive } from '../../utils/playground/agentAssistantBlocks';
-import { insertMention, referenceKey, resolveAgentPromptImageReferences, type ReferenceChoice } from '../../utils/playground/agentImageReferences';
+import { insertMention, referenceKey, removeDraftReference, resolveAgentPromptImageReferences, roundImageIds, type ReferenceChoice } from '../../utils/playground/agentImageReferences';
 import { AGENT_DRAFT_KEY, AGENT_IMAGE_MODE_PREFIX, AGENT_PROMPT_EXECUTIONS_KEY, acknowledgeAgentDraft, clearPendingPromptExecution, draftFromPendingAgentSubmission, loadedAgentDrafts, readAgentDrafts, readAgentImageMode, readPendingAgentSubmissions, readPendingPromptExecutions, saveAgentDraftChanges, saveAgentImageMode, savePendingPromptExecution, shouldSubmitAgentOnKey, type AgentDraft, type PendingAgentSubmission, type PendingPromptExecution } from '../../utils/playground/agentSubmission';
 import { resolveAuto4k } from '../../utils/compatibleRecipe';
 import { agentTextProfileIssue } from '../../utils/profileSettings';
@@ -1115,7 +1115,7 @@ function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, on
     if (draft.refs.some(ref => ref.missing)) { setError('存在缺失参考图，请明确替换或移除后再发送。'); return; }
     const derived = draft.editId ? current?.conversation.rounds.find(round => round.id === draft.editId) : null;
     if (draft.editId && !derived) { setError('原分支已不存在，请重新选择。'); return; }
-    const branch = derived && current ? getAgentRoundPath(current.conversation, derived.parentRoundId) : rounds;
+    const branch = mentionRounds(derived);
     if (contextScope === 'selected' && (!selectedHistory.length || selectedHistory.some(id => !branch.some(round => round.id === id)))) { setError('请选择当前分支中需要带入的历史轮次；草稿和附件保留。'); return; }
     const resolved = resolveAgentPromptImageReferences(draft.text, branch, new Set((current?.jobs || []).filter(job => job.result_path && ['succeeded', 'accepted'].includes(job.status)).map(job => job.id)), draft.refs.map(choice => choice.reference));
     if (resolved.missing.length) { setError(`引用不存在或图片尚未完成：${resolved.missing.join('、')}`); return; }
@@ -1174,16 +1174,30 @@ function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, on
     updateDraft({ text: result.text, refs }); setPanel(null); setInlineMentions(false);
     requestAnimationFrame(() => { element?.focus(); element?.setSelectionRange(result.caret, result.caret); });
   }
+  function mentionRounds(source = draft.editId ? current?.conversation.rounds.find(round => round.id === draft.editId) : null) {
+    return source && current ? getAgentRoundPath(current.conversation, source.parentRoundId) : rounds;
+  }
+  function removeReference(index: number) {
+    const change = removeDraftReference(draft.text, draft.refs, index, mentionRounds());
+    if (change.blocked) {
+      const token = change.blocked[0], start = change.blocked.index ?? 0;
+      setNotice('正文仍在引用这张图，请先修改或删除 ' + token + '。');
+      textarea.current?.focus();
+      textarea.current?.setSelectionRange(start, start + token.length);
+      return;
+    }
+    setNotice('');
+    updateDraft(change);
+  }
   function mentionChoices() {
     const disabled = draftLocked || uploading || draft.origin === 'regenerate';
-    const source = draft.editId ? current?.conversation.rounds.find(round => round.id === draft.editId) : null;
-    const priorRounds = source && current ? getAgentRoundPath(current.conversation, source.parentRoundId) : rounds;
+    const priorRounds = mentionRounds();
     return <>
       {draft.refs.map((choice, i) => <button className="agent-mention-choice" key={referenceKey(choice.reference)} aria-label={`引用当前图 ${i + 1}`} disabled={disabled || choice.missing} onClick={() => mention(`@图${i + 1}`)}>
         {sameOriginImage(choice.url) ? <img src={sameOriginImage(choice.url)} alt={choice.label} loading="lazy" /> : <span className="agent-mention-placeholder">无图片</span>}
         <span><strong>当前图 {i + 1}</strong><small>{choice.missing ? '图片已不可用' : choice.label}</small></span>
       </button>)}
-      {priorRounds.flatMap((round, r) => round.outputTaskIds.map((jobId, i) => {
+      {priorRounds.flatMap((round, r) => roundImageIds(round).map((jobId, i) => {
         const job = current?.jobs.find(value => value.id === jobId);
         const url = job?.result_path ? sameOriginImage(mediaUrl(job.result_path)) : '';
         const available = Boolean(url && job && ['succeeded', 'accepted'].includes(job.status));
@@ -1207,7 +1221,7 @@ function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, on
           <span><strong>{label}</strong><small>{available ? '沿用已保存的任务图片' : '图片已不可用'}</small></span>
         </button>;
       }))}
-      {!draft.refs.length && !priorRounds.some(round => round.outputTaskIds.length || round.taskImageIds?.length) && <span>先添加图片，或等待生成结果。</span>}
+      {!draft.refs.length && !priorRounds.some(round => roundImageIds(round).length || round.taskImageIds?.length) && <span>先添加图片，或等待生成结果。</span>}
     </>;
   }
   const conversationId = current?.conversation.id;
@@ -1371,7 +1385,7 @@ function AgentWorkspace({ active, onOpenSettings, onProfileChange, onOpenJob, on
         </p>}
         {draft.editId && <div className="agent-edit-notice">{draft.origin === 'regenerate' ? '重新生成' : '编辑重发'}会建立新分支，原记录保留。<button aria-label="取消分支编辑" disabled={draftLocked} onClick={() => updateDraft({ editId: null, origin: 'send' })}>取消分支编辑</button></div>}
         <div className="agent-composer" onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }} onDrop={event => { if (!event.dataTransfer.files.length) return; event.preventDefault(); void addFiles(Array.from(event.dataTransfer.files)); }}>
-          {draft.refs.length > 0 && <div className="agent-reference-strip">{draft.refs.map((choice, index) => <div key={referenceKey(choice.reference)} className={choice.missing ? 'missing' : ''}>{choice.url ? <img src={sameOriginImage(choice.url)} alt={choice.label} /> : <span>{choice.missing ? '图片缺失' : '已选择图片'}</span>}<button title="插入图片引用" aria-label={`插入图片 ${index + 1} 引用`} disabled={draftLocked} onClick={() => mention(`@图${index + 1}`)}>{index + 1}</button><button className="agent-remove-ref" title="移除参考图" aria-label={`移除参考图 ${index + 1}`} disabled={draftLocked} onClick={() => updateDraft({ refs: draft.refs.filter((_, i) => i !== index) })}><X size={12} /></button></div>)}</div>}
+          {draft.refs.length > 0 && <div className="agent-reference-strip">{draft.refs.map((choice, index) => <div key={referenceKey(choice.reference)} className={choice.missing ? 'missing' : ''}>{choice.url ? <img src={sameOriginImage(choice.url)} alt={choice.label} /> : <span>{choice.missing ? '图片缺失' : '已选择图片'}</span>}<button title="插入图片引用" aria-label={`插入图片 ${index + 1} 引用`} disabled={draftLocked} onClick={() => mention(`@图${index + 1}`)}>{index + 1}</button><button className="agent-remove-ref" title="移除参考图" aria-label={`移除参考图 ${index + 1}`} disabled={draftLocked} onClick={() => removeReference(index)}><X size={12} /></button></div>)}</div>}
           <textarea ref={textarea} aria-label="Agent 消息" placeholder="输入想法、提示词或修改要求；输入 @ 引用图片" value={draft.text} disabled={draftLocked} aria-busy={busy} readOnly={draft.origin === 'regenerate'} rows={1} onChange={event => { updateDraft({ text: event.target.value }); setInlineMentions(event.target.value.slice(0, event.target.selectionStart).endsWith('@')); }} onKeyDown={event => { if (event.key === 'Escape' && inlineMentions && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); event.stopPropagation(); setInlineMentions(false); return; } if (shouldSubmitAgentOnKey({ ...event, isComposing: event.nativeEvent.isComposing, keyCode: event.nativeEvent.keyCode }, readAgentInputPreferences().enterSubmit)) { event.preventDefault(); void submit(); } }} onPaste={event => { const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/')); if (files.length) { event.preventDefault(); void addFiles(files); } }} />
           {inlineMentions && <div className="agent-inline-mentions" aria-label="图片引用建议" onMouseDown={event => event.preventDefault()}>{mentionChoices()}</div>}
           <div className="agent-composer-toolbar">

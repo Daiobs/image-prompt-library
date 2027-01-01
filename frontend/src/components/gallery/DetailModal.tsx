@@ -54,9 +54,10 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
   const [autoTitle, setAutoTitle] = useState(readAutoTitlePreference);
   const [attachMode, setAttachMode] = useState(false);
   const [target, setTarget] = useState('');
-  const [items, setItems] = useState<ItemSummary[]>([]);
+  const [items, setItems] = useState<Pick<ItemSummary, 'id' | 'title'>[]>([]);
   const [saveOpen, setSaveOpen] = useState(false);
-  const [itemLimit, setItemLimit] = useState(1000);
+  const [itemPage, setItemPage] = useState({offset: 0});
+  const [loadedPrefix, setLoadedPrefix] = useState('');
   const [itemTotal, setItemTotal] = useState(0);
   const [itemsLoading, setItemsLoading] = useState(false);
   const [copied, setCopied] = useState(0);
@@ -75,26 +76,36 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
   }, [job.id, job.status, Boolean(onVersion)]);
   const numbers = new Map(versions.map((row, index) => [row.id, index + 1]));
 
+  function resetDestinations() {
+    setTarget('');
+    setItems([]);
+    setItemTotal(0);
+    setItemPage({offset: 0});
+    setLoadedPrefix('');
+    setItemsLoading(false);
+  }
+
   useEffect(() => {
     if (!saveOpen || !attachMode) return;
     let cancelled = false;
     setItemsLoading(true);
-    void (async () => {
-      const rows: ItemSummary[] = [];
-      let total = 0;
-      for (let offset = 0; offset < itemLimit; offset += 1000) {
-        const list = await api.items({ limit: 1000, offset });
-        if (cancelled) return;
-        rows.push(...list.items);
-        total = list.total;
-        if (rows.length >= total || list.items.length === 0) break;
+    setError('');
+    api.itemChoices(itemPage).then(list => {
+      if (cancelled) return;
+      if (itemPage.offset) {
+        const seen = new Set(items.map(item => item.id));
+        if (list.previous !== loadedPrefix || itemTotal !== list.total || list.items.some(item => seen.has(item.id))) {
+          resetDestinations();
+          return;
+        }
       }
-      setItems(rows);
-      setItemTotal(total);
-    })().catch(e => { if (!cancelled) setError(String(e)); })
+      setItems(previous => previous.concat(list.items));
+      setLoadedPrefix(list.through);
+      setItemTotal(list.total);
+    }).catch(e => { if (!cancelled) setError(String(e)); })
       .finally(() => { if (!cancelled) setItemsLoading(false); });
     return () => { cancelled = true; };
-  }, [saveOpen, attachMode, itemLimit]);
+  }, [saveOpen, attachMode, itemPage]);
 
   useEffect(() => {
     if (!copied) return;
@@ -140,8 +151,9 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
     }
   }
 
+  const canSave = !busy && (!attachMode || (!itemsLoading && items.some(item => item.id === target)));
   async function accept() {
-    if (busy || (attachMode && !target)) return;
+    if (!canSave) return;
     // The confirmation button becomes disabled while saving. Keep Escape
     // and Tab inside this dialog instead of dropping focus onto the page.
     containerRef.current?.querySelector<HTMLButtonElement>('[data-modal-initial-focus]')?.focus({preventScroll: true});
@@ -229,7 +241,7 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
               {attachMode ? <>
                 <p className="pg-save-title-help">将这张图添加到一个已有条目中，沿用该条目的名称，不改变其他图片。</p>
                 <label>已有条目<select disabled={busy || itemsLoading} value={target} onChange={e => setTarget(e.target.value)}><option value="">请选择条目</option>{items.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>
-                {itemsLoading ? <span role="status">正在加载已有条目…</span> : items.length < itemTotal && <button disabled={busy} onClick={() => setItemLimit(value => value + 1000)}>加载更多条目（{items.length} / {itemTotal}）</button>}
+                {itemsLoading ? <span role="status">正在加载已有条目…</span> : items.length < itemTotal && <button disabled={busy} onClick={() => setItemPage({offset: items.length})}>加载更多条目（{items.length} / {itemTotal}）</button>}
               </> : <>
                 <p className="pg-save-title-help">单独保存为一个新条目，保留原图与原始提示词。</p>
                 <label>名称（可选）<input disabled={busy} value={title} onChange={e => setTitle(e.target.value)} placeholder="留空使用默认名称"/></label>
@@ -242,8 +254,8 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
                 </label>
                 <p className="pg-save-title-help">{title.trim() ? '将保留你填写的名称，不调用命名模型。' : '记住本浏览器的选择；开启后可能产生模型费用。先保存，再后台命名；失败不影响收录。排队较久时可刷新 Library 查看。'}</p>
               </>}
-              <button type="button" className="pg-save-mode" disabled={busy} onClick={() => { setAttachMode(!attachMode); setTarget(''); setError(''); }}>{attachMode ? '改为单独收录' : '添加到已有条目…'}</button>
-              <button className="pg-detail-save-confirm" disabled={busy || (attachMode && !target)} onClick={() => void accept()}>{busy ? '保存中…' : '确认保存'}</button>
+              <button type="button" className="pg-save-mode" disabled={busy} onClick={() => { setAttachMode(!attachMode); resetDestinations(); setError(''); }}>{attachMode ? '改为单独收录' : '添加到已有条目…'}</button>
+              <button className="pg-detail-save-confirm" disabled={!canSave} onClick={() => void accept()}>{busy ? '保存中…' : '确认保存'}</button>
             </div>}
             <div className="pg-detail-actions">
               {!recovery && (!local || (onEdited && !unknown && !['queued','running'].includes(job.status))) &&
@@ -251,7 +263,7 @@ export default function DetailModal({ job, t, onClose, onChange, onAccepted, onR
               {canUse && !recovery && onEdited && <button disabled={busy || saveOpen} onClick={() => beginEdit('new')}>局部编辑</button>}
               <button disabled={!canUse} onClick={() => onReuse(job, true)}><ImagePlus size={16}/>继续编辑</button>
               {canUse && onSendToAgent && <button onClick={() => onSendToAgent(job, 'reference')}><MessageSquare size={16}/>带到 Agent 继续</button>}
-              {canUse && !job.accepted_image_id && <button className="pg-detail-save" aria-expanded={saveOpen} onClick={() => setSaveOpen(!saveOpen)}>{saveOpen ? '取消收录' : '保存到 Library'}</button>}
+              {canUse && !job.accepted_image_id && <button className="pg-detail-save" disabled={busy} aria-expanded={saveOpen} onClick={() => { resetDestinations(); setSaveOpen(!saveOpen); }}>{saveOpen ? '取消收录' : '保存到 Library'}</button>}
               {!recovery && ['queued', 'running'].includes(job.status) && <button disabled={busy} onClick={() => { setBusy(true); void api.cancelGenerationJob(job.id).then(onChange).catch(e => setError(String(e))).finally(() => setBusy(false)); }}><Square size={14}/>停止任务</button>}
             </div>
           </div>

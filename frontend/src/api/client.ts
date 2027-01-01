@@ -223,6 +223,8 @@ export const api = isDemoMode ? {
   cleanupPreview: () => Promise.resolve<CleanupPreview>({ broken_image_records: [], unreferenced_files: [], total_bytes: 0, preview_token: 'demo' }),
   applyCleanup: (_payload: CleanupApplyRequest) => demoReadOnly(),
   items: demoItemList,
+  itemChoices: async ({offset}: {offset: number}) =>
+    ({...await demoItemList({limit: 1000, offset}), previous: 'demo', through: 'demo'}),
   referenceImages: demoReferenceImages,
   item: demoItem,
   createItem: (_payload: ItemCreate) => demoReadOnly(),
@@ -342,6 +344,8 @@ export const api = isDemoMode ? {
   cleanupPreview: () => json<CleanupPreview>('/api/cleanup/preview'),
   applyCleanup: (payload: CleanupApplyRequest) => json<CleanupApplyResult>('/api/cleanup/apply', { method: 'POST', body: JSON.stringify(payload) }),
   items: (params: Record<string, string | number | boolean | undefined>) => { const qs = new URLSearchParams(); Object.entries(params).forEach(([k,v]) => { if (v !== undefined && v !== '') qs.set(k, String(v)); }); return json<ItemList>(`/api/items?${qs}`); },
+  itemChoices: ({offset}: {offset: number}) =>
+    json<{items: Pick<ItemSummary, 'id' | 'title'>[]; total: number; previous: string; through: string}>(`/api/item-choices?offset=${offset}`),
   item: (id: string) => json<ItemDetail>(`/api/items/${id}`),
   referenceImages: ({source, q, limit, offset}: ReferenceQuery) => {
     const params = new URLSearchParams({source, q, limit: String(limit), offset: String(offset)});

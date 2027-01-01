@@ -449,7 +449,20 @@ export default function App() {
     setDetailId(undefined);
     setFocusedGenerationJobId(undefined);
   };
-  const favorite = useCallback((id: string) => { api.favorite(id).then(saved).catch(() => undefined); }, [saved]);
+  const pendingFavorites = useRef(new Set<string>());
+  const favorite = useCallback(async (id: string) => {
+    if (pendingFavorites.current.has(id)) return;
+    pendingFavorites.current.add(id);
+    try {
+      await api.favorite(id);
+    } catch {
+      setToast({ title: t('favoriteUnconfirmed'), tone: 'error' });
+    } finally {
+      pendingFavorites.current.delete(id);
+      // Reconcile even a dropped response, without invalidating unrelated filters.
+      setItemsReloadKey(key => key + 1);
+    }
+  }, [t]);
   const toggleSelectedItem = useCallback((id: string) => {
     setSelectedItemIds(current => {
       const next = new Set(current);
