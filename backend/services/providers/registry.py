@@ -73,13 +73,13 @@ _DESCRIPTORS = MappingProxyType({
         catalog_factory=_seedream_catalog, mapper_factory=_seedream_mapper),
     'openai_codex_oauth_native': ProviderDescriptor(
         'openai_codex_oauth_native', 'ChatGPT / Codex OAuth', 'codex_oauth_native',
-        executor_factory=_codex_executor, legacy_executor=True),
+        executor_factory=_codex_executor),
     'xai_grok_oauth': ProviderDescriptor(
         'xai_grok_oauth', 'Grok OAuth', 'grok_oauth_device',
-        executor_factory=_grok_executor, legacy_executor=True),
+        executor_factory=_grok_executor),
     'agent_native_batch': ProviderDescriptor(
         'agent_native_batch', 'Agent native image tool', 'inherited_profile',
-        executor_factory=_native_batch_executor, legacy_executor=True),
+        executor_factory=_native_batch_executor),
 })
 
 

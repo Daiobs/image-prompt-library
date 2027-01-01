@@ -83,19 +83,6 @@ test('the actual API adapter uses only the original-job recovery endpoint, while
   await assert.rejects(()=>demo.api.recoverGenerationJob('job/id'));assert.equal(calls.length,1);
 });
 
-test('legacy Library generation callbacks cannot turn pending local evidence into either paid retry path', async()=>{
-  const source = await readFile(new URL('../frontend/src/components/GenerationPanel.tsx',import.meta.url),'utf8');
-  const parsed=ts.createSourceFile('GenerationPanel.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
-  const callbacks=new Map();
-  const walk=node=>{if(ts.isVariableDeclaration(node)&&['retryFailedJob','discardAndRetryJob'].includes(node.name.getText(parsed)))callbacks.set(node.name.getText(parsed),node.initializer.getText(parsed));ts.forEachChild(node,walk);};walk(parsed);
-  let paid=0;const messages=[];
-  for(const name of ['retryFailedJob','discardAndRetryJob']){
-    const action=evaluate(`export const action = ${callbacks.get(name)};`,{}, {setMessage:value=>messages.push(value),api:{retryGenerationJob:()=>paid++,discardAndRetryGenerationJob:()=>paid++}}).action;
-    await action(job());
-  }
-  assert.equal(paid,0);assert.equal(messages.length,2);assert.ok(messages.every(value=>value.includes('恢复本地结果')));
-});
-
 test('the actual Agent adapter recovers the original request without calling resume or round submission',async()=>{
   const source=await readFile(new URL('../frontend/src/api/agentClient.ts',import.meta.url),'utf8');
   const calls=[];const client=evaluate(source,{'./agentProgress':{}},{fetch:async(url,init)=>{calls.push({url,init});return{ok:true,json:async()=>({request:{id:'original/request'}})};}});

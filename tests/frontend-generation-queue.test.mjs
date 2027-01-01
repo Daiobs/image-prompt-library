@@ -191,6 +191,41 @@ test('unknown paid outcomes and Agent jobs never offer the generic retry action'
   assert.equal(h.button('queueRetry'), undefined);
 });
 
+test('opening a partial batch passes the refreshed retry slots to Gallery and ignores late reads after close', async t => {
+  const group = { generation_group_id: 'group', generation_group_size: 2 };
+  const first = job('first', { ...group, generation_group_index: 1, status: 'failed' });
+  const retry = job('retry', { status: 'succeeded', metadata: { retry_of_generation_job_id: first.id } });
+  const other = job('second', { ...group, generation_group_index: 2, status: 'accepted' });
+  for (const close of [false, true]) {
+    const read = deferred(), opened = [], ids = [];
+    const h = harness(t, { generationSet(id) { ids.push(id); return read.promise; } }, {
+      open: true, onOpenBatch: (...args) => opened.push(args), onOpenJob: () => assert.fail('expected batch'),
+    });
+    h.calls[0].resolve(result([first])); await h.flush();
+    const request = h.button('queueOpenBatch').onClick(); await h.flush();
+    assert.deepEqual(ids, ['group']);
+    if (close) h.close();
+    read.resolve({ jobs: [first, retry, other] }); await request; await h.flush();
+    const mapped = { ...retry, ...group, generation_group_index: 1 };
+    assert.deepEqual(opened, close ? [] : [[[mapped, other], 2, 'group']]);
+  }
+});
+
+test('history can clear only uncollected results in the original job directory', async t => {
+  const owned = 'generation-results/own/result.png';
+  for (const [overrides, allowed] of [
+    [{}, true], [{ result_path: 'items/saved/image.png' }, false],
+    [{ result_path: 'generation-results/other/result.png' }, false],
+    [{ accepted_image_id: 'saved' }, false], [{ status: 'accepted' }, false],
+    [{ result_path: null }, false],
+  ]) {
+    const h = harness(t, {}, { open: true });
+    h.calls[0].resolve(result([job('own', { status: 'succeeded', result_path: owned, ...overrides })]));
+    await h.flush();
+    assert.equal(Boolean(h.button('queueDiscardResult')), allowed);
+  }
+});
+
 test('actual queue shows local registration recovery and refreshes the same job without offering paid failure retry', async t => {
   let paid = 0;
   const pending = job('paid-retained', { status: 'failed', metadata: { local_result_recovery: {
@@ -199,6 +234,8 @@ test('actual queue shows local registration recovery and refreshes the same job 
   h.calls[0].resolve(result([pending])); await h.flush(); h.open(); await h.flush();
   h.calls.at(-1).resolve(result([pending])); await h.flush();
   assert.equal(h.button('queueRetryFailed'), undefined);
+  assert.equal(h.button('queueRetry'), undefined);
+  assert.equal(h.button('queueDiscardResult'), undefined);
   const control = h.node((props, type) => type === 'local-result-recovery'); assert.ok(control);
   const restored = { ...pending, status: 'succeeded', result_path: 'generation-results/paid-retained/final.png', metadata: {} };
   control.onRecovered(restored); await h.flush();

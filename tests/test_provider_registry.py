@@ -9,7 +9,7 @@ import json
 import httpx
 import pytest
 
-from backend.services.providers.base import ImageResult, ModelCapabilities
+from backend.services.providers.base import ImageResult
 from backend.services.providers.errors import ProviderError
 from backend.services.providers.params import CanonicalImageRequest, OpenAIImageParamMapper
 from backend.services.providers import registry
@@ -46,16 +46,16 @@ def test_registered_executors_preserve_oauth_and_native_types():
     assert AUTOMATED_PROVIDER_IDS == frozenset(expected)
     for identity, cls in expected.items():
         assert type(_provider_for(identity)) is cls
+        if identity != 'openai_compatible':
+            assert registry.get_provider(identity).image_factory is None
     assert {'gemini_native','seedream_native'}.isdisjoint(AUTOMATED_PROVIDER_IDS)
-    assert registry.get_provider('xai_grok_oauth').image_factory is None
-    assert registry.get_provider('openai_codex_oauth_native').legacy_executor
 
 
-@pytest.mark.parametrize('profile', [{'protocol': 'unsupported'}, {'protocol': ''},
-    {'protocol': None}, {'protocol': 'xai_grok_oauth'}])
-def test_unknown_or_non_api_protocol_is_not_inferred_or_replayed(profile):
+@pytest.mark.parametrize('protocol', ['unsupported', '', None, 'xai_grok_oauth',
+                                      'openai_codex_oauth_native', 'agent_native_batch'])
+def test_unknown_or_non_api_protocol_is_not_inferred_or_replayed(protocol):
     with pytest.raises(ProviderError) as caught:
-        registry.image_provider_for_profile({**profile, 'model': 'gpt-image-custom'})
+        registry.image_provider_for_profile({'protocol': protocol, 'model': 'gpt-image-custom'})
     assert caught.value.outcome == 'not_sent'
 
 
@@ -71,7 +71,6 @@ def test_profile_without_protocol_has_original_provider_and_no_write(config):
     assert config.path.read_bytes() == before
     assert settings.get('protocol', 'openai_compatible') == 'openai_compatible'
     assert 'protocol' not in json.loads(config.path.read_text(encoding='utf-8'))['profiles']['test']
-    assert ModelCapabilities().image_generation is None
     assert ImageResult(b'image', 'image.png', {}) == (b'image', 'image.png', {})
 
 
@@ -155,9 +154,11 @@ def test_registry_catalog_keeps_manual_model_and_separate_output_claims(config):
     before = config.path.read_bytes()
     with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={'data': [
         {'id': 'vision', 'input_modalities': ['image']}, {'id': 'output', 'output_modalities': ['image']},
+        {'id': 'text', 'output_modalities': ['text']},
     ]}))) as client:
         models = registry.catalog_for_profile(settings).discover_models(settings['base_url'], settings['api_key'], client)
-    assert models == [{'id': 'vision', 'image_generation': None}, {'id': 'output', 'image_generation': True}]
+    assert models == [{'id': 'vision', 'image_generation': None}, {'id': 'output', 'image_generation': True},
+                      {'id': 'text', 'image_generation': False}]
     assert config.path.read_bytes() == before
 
 

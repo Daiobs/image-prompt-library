@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Plus, Trash2, Copy, ArrowUp, ArrowDown, RefreshCw, KeyRound, Check, ChevronLeft } from 'lucide-react';
 import { apiConnections as connections, confirmProfileList } from '../api/client';
 import { copyApiProfile, reorderApiProfiles } from '../api/profileActions';
-import type { ApiConnectionProfile, ApiConnectionProfiles, ApiProtocol, CatalogModel, ConnectionModelDiscovery, ModelCatalog, UiLanguage } from '../types';
+import type { ApiConnectionProfile, ApiConnectionProfiles, CatalogModel, ConnectionModelDiscovery, ModelCatalog, UiLanguage } from '../types';
 import { connectionEndpointPreview, parseProfileModels, profileValidation } from '../utils/profileSettings';
 import { CONNECTION_TYPES, API_PROTOCOLS, applyConnectionType, connectionModels, connectionProtocolLabel, connectionTargetChanged, connectionUsage, connectionVersionLabel, discoveryMessage, canUseAsImageDefault, modelCapabilityLabel, newConnectionProfile, type ConnectionType, type ModelFilter } from '../utils/connectionSettings';
 import { readGenerationPreference, resetGenerationPreference, updateRememberedModel } from '../utils/generationPreferences';

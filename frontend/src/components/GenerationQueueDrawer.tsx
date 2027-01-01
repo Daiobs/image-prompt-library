@@ -5,7 +5,7 @@ import { api, mediaUrl } from '../api/client';
 import type { GenerationJobRecord, GenerationJobSetRecord, GenerationJobStatusCounts, GenerationProviderQueueState } from '../types';
 import { canRetryFailedJob, generationFailure, generationModerationGuidance } from '../utils/generationFailures';
 import { providerPauseSeconds } from '../utils/generationSets';
-import { mapGenerationRetryJob, rememberGenerationReviewOpenContext, resolveGenerationRetryGroup } from '../utils/generationSiblings';
+import { mapGenerationRetryJob, resolveGenerationRetryGroup } from '../utils/generationSiblings';
 import { readGenerationQueueHistory, saveGenerationQueueHistory, clearGenerationQueueHistory, beginGenerationQueueMutation, generationQueueMutationPending, subscribeGenerationQueueMutation } from '../utils/generationQueueHistory';
 import type { Translator } from '../utils/i18n';
 import LocalResultRecovery from './LocalResultRecovery';
@@ -64,7 +64,7 @@ export function groupGenerationQueueJobs(jobs: GenerationJobRecord[], previewLim
   );
   const retryResolutions = new Map<string, ReturnType<typeof resolveGenerationRetryGroup>>();
   jobs.forEach(job => {
-    const resolution = resolveGenerationRetryGroup(job, jobs);
+    const resolution = resolveGenerationRetryGroup(job, jobsById);
     if (!resolution) return;
     retryResolutions.set(job.id, resolution);
     resolution.ancestorIds.forEach(ancestorId => {
@@ -690,31 +690,28 @@ export default function GenerationQueueDrawer({
         try {
           const expanded = await api.generationSet(group.generationGroupId);
           if (openSetRequestRef.current !== requestId) return;
-          const mergedJobs = mergeGenerationJobs(group.jobs, expanded.jobs.map(mapGenerationRetryJob));
+          const expandedJobs = expanded.jobs.map(mapGenerationRetryJob);
+          const mergedJobs = mergeGenerationJobs(group.jobs, expandedJobs);
           const mergedGroup = groupGenerationQueueJobs(mergedJobs).find(candidate => candidate.generationGroupId === group.generationGroupId);
           groupJobs = mergedGroup?.jobs || mergedJobs;
-          setJobs(current => mergeGenerationJobs(current, expanded.jobs.map(mapGenerationRetryJob)));
+          setJobs(current => mergeGenerationJobs(current, expandedJobs));
         } catch (error) {
           expansionError = error;
         }
       }
       if (openSetRequestRef.current !== requestId) return;
-      const openableJobs = groupJobs;
-      const job = openableJobs.find(candidate => candidate.status === 'succeeded')
-        || openableJobs.find(candidate => candidate.status === 'failed')
-        || openableJobs.find(candidate => candidate.status === 'running')
-        || openableJobs.find(candidate => candidate.status === 'queued')
-        || openableJobs[0]
-        || groupJobs[0];
-      if (!job) throw new Error(t('queueOpenBatchFailed'));
-      rememberGenerationReviewOpenContext(job.id, {
-        generationGroupId: group.generationGroupId,
-        generationGroupSize: Math.max(group.total, ...groupJobs.map(candidate => candidate.generation_group_size || 0)),
-        jobs: groupJobs,
-      });
+      if (!groupJobs.length) throw new Error(t('queueOpenBatchFailed'));
       setLoadError(expansionError instanceof Error ? expansionError.message : '');
-      if (onOpenBatch) onOpenBatch(groupJobs, group.total, group.generationGroupId);
-      else onOpenJob(job);
+      if (onOpenBatch) {
+        onOpenBatch(groupJobs, group.total, group.generationGroupId);
+      } else {
+        const job = groupJobs.find(candidate => candidate.status === 'succeeded')
+          || groupJobs.find(candidate => candidate.status === 'failed')
+          || groupJobs.find(candidate => candidate.status === 'running')
+          || groupJobs.find(candidate => candidate.status === 'queued')
+          || groupJobs[0];
+        onOpenJob(job);
+      }
     } catch (error) {
       if (openSetRequestRef.current === requestId) setLoadError(error instanceof Error ? error.message : t('queueOpenBatchFailed'));
     } finally {

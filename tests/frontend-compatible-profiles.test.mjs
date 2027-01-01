@@ -2,9 +2,16 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
-const source = await readFile(new URL('../frontend/src/utils/compatibleProfiles.ts', import.meta.url), 'utf8');
-const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { recipeProfileId, generationProviderChoices } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+
+async function loadUtility(path, dependencies = {}) {
+  const module = { exports: {} };
+  new Function('require', 'module', 'exports', await componentJs(path))(name => {
+    assert.ok(name in dependencies, name);
+    return dependencies[name];
+  }, module, module.exports);
+  return module.exports;
+}
+const { recipeProfileId, generationProviderChoices } = await loadUtility('../frontend/src/utils/compatibleProfiles.ts');
 
 test('restore pins request profile; old recipes never follow a new default', () => {
   assert.equal(recipeProfileId({ parameters: { compatible_profile_id: 'alpha' } }), 'alpha');
@@ -30,9 +37,8 @@ test('each endpoint has independent readiness and default model; OAuth remains u
   assert.equal(choices[3].features.image_edit, false);
   assert.equal(generationProviderChoices([base], [])[0].can_generate, false);
 });
-const preferenceSource = await readFile(new URL('../frontend/src/utils/generationPreferences.ts', import.meta.url), 'utf8');
-const preferenceJs = ts.transpileModule(preferenceSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { readGenerationPreference, writeGenerationPreference, lastGenerationProfile, resetGenerationPreference, updateRememberedModel } = await import(`data:text/javascript;base64,${Buffer.from(preferenceJs).toString('base64')}`);
+const { readGenerationPreference, writeGenerationPreference, lastGenerationProfile, resetGenerationPreference, updateRememberedModel } =
+  await loadUtility('../frontend/src/utils/generationPreferences.ts', { './compatibleRecipe': await loadUtility('../frontend/src/utils/compatibleRecipe.ts') });
 test('generation choices survive reopening and stay isolated by endpoint', () => {
   const values = new Map();
   const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
@@ -72,9 +78,7 @@ test('saving a profile model updates only its remembered model and preserves the
   assert.equal(updateRememberedModel(denied, 'a', 'new-model'), false);
 });
 
-const localSource = await readFile(new URL('../frontend/src/utils/localPreferences.ts', import.meta.url), 'utf8');
-const localJs = ts.transpileModule(localSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { readLocalPreferences, saveLocalPreferences, LOCAL_PREFERENCES_DEFAULTS } = await import(`data:text/javascript;base64,${Buffer.from(localJs).toString('base64')}`);
+const { readLocalPreferences, saveLocalPreferences, LOCAL_PREFERENCES_DEFAULTS } = await loadUtility('../frontend/src/utils/localPreferences.ts');
 test('local workflow preferences validate booleans and persist no prompts, keys or extra fields', t => {
   const values = new Map();
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
@@ -113,9 +117,7 @@ test('local workflow preferences validate booleans and persist no prompts, keys 
   assert.equal(changes, 1, 'failed persistence must not announce a successful settings change');
 });
 
-const actionSource = await readFile(new URL('../frontend/src/api/profileActions.ts', import.meta.url), 'utf8');
-const actionJs = ts.transpileModule(actionSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { copyApiProfile, reorderApiProfiles } = await import(`data:text/javascript;base64,${Buffer.from(actionJs).toString('base64')}`);
+const { copyApiProfile, reorderApiProfiles } = await loadUtility('../frontend/src/api/profileActions.ts');
 test('profile copy and order send only identities to local routes and never retry a failed mutation', async t => {
   const calls = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -138,9 +140,7 @@ test('profile copy and order send only identities to local routes and never retr
   assert.equal(calls.length, 3);
 });
 
-const settingsSource = await readFile(new URL('../frontend/src/utils/profileSettings.ts', import.meta.url), 'utf8');
-const settingsJs = ts.transpileModule(settingsSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { compatibleEndpointPreview, profileValidation, parseProfileModels, profileModelChoices, profileModelInfo } = await import(`data:text/javascript;base64,${Buffer.from(settingsJs).toString('base64')}`);
+const { compatibleEndpointPreview, profileValidation, parseProfileModels, profileModelChoices, profileModelInfo } = await loadUtility('../frontend/src/utils/profileSettings.ts');
 test('connection previews match the existing v1 contract and never expose credentials or accept image endpoints', () => {
   for (const base of ['https://api.example.test', 'https://api.example.test/', 'https://api.example.test/v1/', 'https://api.example.test/v1/v1']) {
     assert.deepEqual(compatibleEndpointPreview(base), { base: 'https://api.example.test/v1', generate: 'https://api.example.test/v1/images/generations', edit: 'https://api.example.test/v1/images/edits', responses: 'https://api.example.test/v1/responses' });
@@ -205,9 +205,7 @@ async function componentJs(path) {
 }
 const generalComponent = await componentJs('../frontend/src/components/settings/GeneralSettings.tsx');
 const networkComponent = await componentJs('../frontend/src/components/ApiNetworkSettings.tsx');
-const networkSource = await readFile(new URL('../frontend/src/utils/apiNetwork.ts', import.meta.url), 'utf8');
-const networkJs = ts.transpileModule(networkSource, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const network = await import(`data:text/javascript;base64,${Buffer.from(networkJs).toString('base64')}`);
+const network = await loadUtility('../frontend/src/utils/apiNetwork.ts');
 function walk(node) { return !node || typeof node !== 'object' ? [] : [node, ...(Array.isArray(node.props?.children) ? node.props.children.flat(Infinity) : [node.props?.children]).flatMap(walk)]; }
 // Connection-editor scenarios moved to frontend-api-connections.test.mjs.
 // The new suite exercises explicit draft discovery instead of the removed save-time fetch.

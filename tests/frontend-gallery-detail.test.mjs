@@ -93,6 +93,23 @@ test('actual Gallery detail gives retained results a local action without suppli
   assert.equal(h.events.updated.result_path, job.result_path);
 });
 
+test('collected results remain editable without a second save, stale terminal paths never offer an image', async t => {
+  for (const status of ['accepted', 'succeeded', 'cancelled', 'failed', 'discarded', 'queued', 'running']) {
+    const usable = ['accepted', 'succeeded'].includes(status);
+    const original = { ...job, status, accepted_image_id: usable ? 'library-image' : null };
+    const h = harness(t, original);
+    assert.equal(Boolean(h.find('a', p => p.download !== undefined)), usable, status);
+    assert.equal(h.find('button', p => p.className === 'pg-detail-save'), undefined);
+    const edit = h.find('button', p => p.children?.includes?.('继续编辑'));
+    assert.equal(edit.disabled, !usable);
+    if (usable) {
+      edit.onClick();
+      assert.deepEqual(h.events.reused, [[original, true]]);
+    }
+    assert.deepEqual(h.events.writes, []);
+  }
+});
+
 test('detail copy preserves exact text and changes only local copy feedback with an original-file download', async t => {
   const h = harness(t, job);
   assert.equal(h.find('p', props => props.className === 'pg-full-prompt').children, prompt);

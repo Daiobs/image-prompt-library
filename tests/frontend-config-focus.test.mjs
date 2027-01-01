@@ -3,8 +3,13 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
 
-const source = await readFile(new URL('../frontend/src/components/ConfigPanel.tsx', import.meta.url), 'utf8');
-const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+async function compile(path) {
+  return ts.transpileModule(await readFile(new URL('../frontend/src/' + path, import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+}
+const compiled = await compile('components/ConfigPanel.tsx');
+const focusJs = await compile('hooks/useModalFocus.ts');
 
 // Run the production component effects and keyboard callback. The DOM fixture
 // rejects focus during hidden motion, as browsers do, without model/API calls.
@@ -21,6 +26,8 @@ function harness(t, options = {}) {
     contains(element) { return element === this || element?.owner === this; }
     closest() { return this.owner || null; }
     getAttribute(name) { return name === 'aria-hidden' ? 'false' : null; }
+    hasAttribute() { return false; }
+    getClientRects() { return [{}]; }
     scrollIntoView() {}
   }
   const drawer = new Element('drawer'); drawer.visible = false;
@@ -43,12 +50,16 @@ function harness(t, options = {}) {
   const deps = {
     react: hooks, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' },
     'lucide-react': new Proxy({}, { get: (_, key) => key }),
-    '../api/client': { api, isDemoMode: false }, '../hooks/useModalFocus': { restoreFocusAfterMotion: () => () => {} },
+    '../api/client': { api, isDemoMode: false },
     '../utils/i18n': { UI_LANGUAGE_LABELS: {} }, '../utils/prompts': { getPromptCopyLanguageLabel: value => value },
     '../utils/localPreferences': { readLocalPreferences: () => ({}), saveLocalPreferences: () => true }, './ConfigPanel.css': {},
   };
   for (const path of ['./ApiConnectionsSettings', './BrowserCaptureSettings', './CaptureOrganizerSettings', './settings/GeneralSettings', './settings/AgentSettings']) deps[path] = { default: 'stub' };
   const win = { requestAnimationFrame: cb => { frames.set(++frameId, cb); return frameId; }, cancelAnimationFrame: id => frames.delete(id), matchMedia: () => ({ matches: false }) };
+  Object.assign(win, { getComputedStyle: () => ({}), setTimeout, clearTimeout });
+  const focus = {};
+  new Function('require', 'exports', 'window', 'document', focusJs)(name => deps[name], focus, win, doc);
+  deps['../hooks/useModalFocus'] = focus;
   const module = { exports: {} };
   new Function('require', 'module', 'exports', 'window', 'document', 'location', 'HTMLElement', 'confirm', compiled)(name => { assert.ok(name in deps, name); return deps[name]; }, module, module.exports, win, doc, { search: '' }, Element, options.confirm);
   const Component = module.exports.default;
@@ -126,4 +137,18 @@ test('provider shortcut focuses its section and opening motion does not steal fo
   const otherModal = new h.Element('other dialog'), otherField = new h.Element('other input'); otherField.owner = otherModal;
   h.doc.activeElement = otherField; h.drawer.emit('animationend');
   assert.equal(h.doc.activeElement, otherField);
+});
+
+for (const connected of [true, false]) test(`settings exit restores focus after motion (opener connected=${connected})`, async t => {
+  const h = harness(t); await h.flush();
+  const opener = new h.Element('opener'), fallback = new h.Element('settings');
+  h.doc.activeElement = opener;
+  h.doc.querySelectorAll = selector => selector.includes('.config-button') ? [fallback] : [];
+  h.show(); await h.flush(); h.drawer.visible = true; h.runFrames();
+  opener.isConnected = connected;
+  h.key({ key: 'Escape', preventDefault() {} }); h.hide();
+  h.drawer.emit('transitionend', h.editor);
+  assert.equal(h.doc.activeElement, h.closeButton);
+  h.drawer.emit('transitionend');
+  assert.equal(h.doc.activeElement, connected ? opener : fallback);
 });

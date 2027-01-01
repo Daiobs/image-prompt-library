@@ -441,7 +441,6 @@ test('work queue batch cards use the loaded jobs page for capped previews and pe
   assert.match(queueDrawer, /generationQueueBatchCounts\(group, set\)/);
   assert.match(queueDrawer, /if \(group\.total > group\.jobs\.length\)[\s\S]*?api\.generationSet\(group\.generationGroupId\)[\s\S]*?groupGenerationQueueJobs\(mergedJobs\)/);
   assert.match(queueDrawer, /let expansionError: unknown[\s\S]*?catch \(error\) \{[\s\S]*?expansionError = error/);
-  assert.match(queueDrawer, /rememberGenerationReviewOpenContext\(job\.id/);
   assert.match(queueDrawer, /open \?[\s\S]*?group\.previews\.map/);
   assert.match(queueDrawer, /queueSaved/);
   assert.match(queueDrawer, /queueDiscarded/);
@@ -748,39 +747,6 @@ test('work queue keeps malformed cross-group retry ancestors visible', () => {
   ]);
 });
 
-test('generation review rehydrates a queue-opened batch context and mapped retry chain', async () => {
-  const [generation, siblings] = await Promise.all([
-    readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8'),
-    readFile(`${ROOT}/frontend/src/utils/generationSiblings.ts`, 'utf8'),
-  ]);
-  assert.match(generation, /generationReviewOpenContext\(initialJobId\)/);
-  assert.match(generation, /mapGenerationRetryJobs\(item \? result\.jobs/);
-  assert.match(generation, /hydratedContextJobs/);
-  assert.match(generation, /generation_group_id: freshJob\.generation_group_id \|\| contextJob\.generation_group_id/);
-  assert.match(generation, /mapGenerationRetryJobs\(refreshed\.jobs\)/);
-  assert.match(siblings, /resolveGenerationRetryGroup/);
-  assert.match(siblings, /ancestorIds/);
-  assert.match(siblings, /generationReviewOpenContexts/);
-});
-
-test('generation review never resurrects deleted results or stale active context status', async () => {
-  const [generation, siblings] = await Promise.all([
-    readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8'),
-    readFile(`${ROOT}/frontend/src/utils/generationSiblings.ts`, 'utf8'),
-  ]);
-  assert.match(generation, /!\['discarded', 'cancelled', 'failed'\]\.includes\(candidate\.status\)/);
-  assert.match(generation, /job\.result_path && !\['discarded', 'cancelled', 'failed'\]\.includes\(job\.status\)/);
-  assert.match(generation, /selectedStageJob\?\.result_path && !\['discarded', 'cancelled', 'failed'\]\.includes\(selectedStageJob\.status\)/);
-  assert.match(generation, /MAX_OPEN_CONTEXT_ACTIVE_FETCHES/);
-  assert.match(generation, /activeContextJobsMissingFromPage/);
-  assert.match(generation, /api\.generationJob\(contextJob\.id\)/);
-  assert.match(generation, /contextHydrationFailedIds/);
-  assert.match(generation, /activeContextFetchIds\.has\(contextJob\.id\)/);
-  assert.match(generation, /preservedIds\.has\(job\.id\) && !contextHydrationFailedIds\.has\(job\.id\)/);
-  assert.match(siblings, /\['discarded', 'cancelled', 'failed'\]\.includes\(currentJob\.status\)/);
-  assert.match(siblings, /\['discarded', 'cancelled', 'failed'\]\.includes\(job\.status\)/);
-});
-
 test('detail gallery thumbnails prefer display images and contain them in the rail box', async () => {
   const [detail, styles] = await Promise.all([
     readFile(`${ROOT}/frontend/src/components/ItemDetailModal.tsx`, 'utf8'),
@@ -791,48 +757,6 @@ test('detail gallery thumbnails prefer display images and contain them in the ra
   assert.match(styles, /\.image-gallery-thumb img\{[^}]*width:100%;[^}]*height:100%;[^}]*min-width:0;[^}]*min-height:0;[^}]*max-width:100%;[^}]*max-height:100%;[^}]*object-fit:contain/);
   assert.match(styles, /\.image-gallery-thumb img\{[^}]*border:0;[^}]*border-radius:0/);
   assert.doesNotMatch(styles, /\.image-gallery-thumb img\{[^}]*border:2px solid white/);
-});
-
-test('batch review leaves a resolved stage and exposes session-only item targets', async () => {
-  const generation = await readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8');
-  assert.match(generation, /setHistoryReviewJobId\(job\.id\);[\s\S]*?setActiveJobId\(job\.id\)/);
-  assert.match(generation, /targetItemId: result\.item\?\.id/);
-  assert.match(generation, /generation-stage-outcome status-discarded/);
-  assert.match(generation, /pendingRetryJobIds\.includes\(selectedStageJob\.id\) \? t\('reviewRetrying'\)/);
-  assert.match(generation, /retainPendingRetryJobIds\(current, jobs\)/);
-  assert.match(generation, /openReviewTarget\(reviewTargetId, reviewTargetTitle\)/);
-});
-
-test('generation composer keeps output controls without a ChatGPT orchestrator selector', async () => {
-  const [generation, translations, styles] = await Promise.all([
-    readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8'),
-    readFile(`${ROOT}/frontend/src/utils/i18n.ts`, 'utf8'),
-    readFile(`${ROOT}/frontend/src/styles.css`, 'utf8'),
-  ]);
-
-  assert.doesNotMatch(generation, /setOrchestratorModel|orchestratorModels/);
-  assert.match(generation, /provider === 'xai_grok_oauth' && \([\s\S]*?generation-model-control/);
-  assert.match(generation, /generation-compatible-model-popover[\s\S]*?compatibleModels\.map\(model[\s\S]*?role="menuitemradio"[\s\S]*?generation-control-option-label">\{model\}/);
-  assert.match(generation, /role="menuitemradio" aria-checked=\{selected\}[\s\S]*?generation-control-option-label/);
-
-  assert.match(generation, /GROK_QUALITY_OPTIONS[\s\S]*?generationResolution[\s\S]*?GROK_RESOLUTION_OPTIONS/);
-  assert.match(generation, /job\.provider === 'xai_grok_oauth' && <span className="generation-history-cell"><b>\{t\('generationResolution'\)\}<\/b><em>\{optionLabel\(GROK_RESOLUTION_OPTIONS, jobResolution\(job\), t\)\}<\/em><\/span>/);
-  assert.match(generation, /max_input_images \|\| MAX_EDIT_ATTACHMENTS/);
-  assert.match(styles, /\.generation-model-option-copy\{display:grid;gap:2px/);
-  assert.match(styles, /\.generation-control-popover\{[^}]*gap:2px;padding:6px/);
-  assert.match(styles, /\.generation-control-popover button\{[^}]*min-height:40px;[^}]*font-size:13px;[^}]*font-weight:700/);
-  assert.match(styles, /@media\(max-width:760px\)\{[\s\S]*?\.generation-control-popover button\{min-height:44px\}/);
-  assert.doesNotMatch(styles, /\.generation-model-control \.generation-control-popover button\{/);
-  assert.match(styles, /\.generation-control-popover button\.is-selected\{background:rgb\(var\(--studio-accent-rgb\) \/ \.1\);color:var\(--studio-ink\);font-weight:750;box-shadow:none/);
-  assert.doesNotMatch(styles, /box-shadow:inset 3px 0 0 var\(--studio-accent\)/);
-  assert.equal((translations.match(/generationRecommended:/g) || []).length, 3);
-});
-
-test('generation cancel action keeps its text inside a readable pill', async () => {
-  const styles = await readFile(`${ROOT}/frontend/src/styles.css`, 'utf8');
-
-  assert.match(styles, /\.generation-stage-actions\.generation-cancel-actions\{[^}]*flex-wrap:nowrap/);
-  assert.match(styles, /\.generation-cancel-actions \.stage-action\.danger\{width:auto;min-width:78px;[^}]*padding:0 15px/);
 });
 
 test('Library card keeps desktop actions and exposes a compact mobile More trigger', () => {
@@ -915,7 +839,7 @@ test('Config serializes OAuth actions across provider cards', async () => {
 });
 
 test('Explore wiring preserves Library management, semantic appearance, and restrained motion', async () => {
-  const [app, cards, explore, config, styles, translations, toggle, topBar, generationPanel, queueDrawer, editorModal, suggestedTitleField, modalFocus, appearance, itemCard, galleryWorkspace] = await Promise.all([
+  const [app, cards, explore, config, styles, translations, toggle, topBar, queueDrawer, editorModal, suggestedTitleField, modalFocus, appearance, itemCard, galleryWorkspace] = await Promise.all([
     readFile(`${ROOT}/frontend/src/App.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/CardsView.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/ExploreView.tsx`, 'utf8'),
@@ -924,7 +848,6 @@ test('Explore wiring preserves Library management, semantic appearance, and rest
     readFile(`${ROOT}/frontend/src/utils/i18n.ts`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/ViewToggle.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/TopBar.tsx`, 'utf8'),
-    readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/GenerationQueueDrawer.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/ItemEditorModal.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/SuggestedTitleField.tsx`, 'utf8'),
@@ -986,7 +909,6 @@ test('Explore wiring preserves Library management, semantic appearance, and rest
   assert.match(itemCard, /document\.addEventListener\('pointerdown', closeOutside\)/);
   assert.match(styles, /\.app-command-dock\{[\s\S]*?position:fixed/);
   assert.match(styles, /\.sr-only\{position:absolute;width:1px;height:1px/);
-  assert.match(styles, /@media\(min-width:761px\) and \(max-width:900px\)/);
   assert.doesNotMatch(styles, /\.app-main\.is-refreshing[^\n]*filter:/);
   assert.match(styles, /--studio-accent:#a84532/);
   assert.match(styles, /html\[data-appearance="pine_archive"\]/);
@@ -996,15 +918,12 @@ test('Explore wiring preserves Library management, semantic appearance, and rest
   assert.match(styles, /\.app-command-dock[\s\S]*?var\(--studio-ink\)/);
   assert.match(styles, /bottom:calc\(10px \+ env\(safe-area-inset-bottom\)\)/);
   assert.match(styles, /padding:10px calc\(14px \+ env\(safe-area-inset-right\)\) calc\(112px \+ env\(safe-area-inset-bottom\)\)/);
-  assert.match(styles, /\.generation-count-menu\{[^}]*bottom:100%/);
-  assert.match(styles, /\.generation-compose-card\.generation-composer-card\{height:auto;min-height:calc\(100dvh - 96px - env\(safe-area-inset-top\)\);overflow:visible;overscroll-behavior:auto\}/);
   assert.match(styles, /\.card-select-action\{[^}]*pointer-events:auto/);
   assert.doesNotMatch(styles, /\.generation-queue-row>span:first-of-type/);
   assert.match(styles, /@keyframes modal-panel-in\{from\{opacity:0;transform:translateY\(6px\)\}/);
   assert.doesNotMatch(styles, /studio-scope-in/);
-  assert.match(styles, /\.generation-generating-block::after,.generation-shimmer,.content-loading-state span,.spin\{animation:none!important;transition:none!important\}/);
+  assert.match(styles, /\.content-loading-state span,\.spin\{animation:none!important;transition:none!important\}/);
   assert.doesNotMatch(styles, /prefers-reduced-motion[\s\S]*?transform:none!important/);
-  assert.match(styles, /\.generation-result-fade-in\{animation:none!important;transition:none!important;opacity:1!important\}/);
   assert.equal((translations.match(/cards: 'Library'/g) || []).length, 3);
   assert.match(toggle, /onView\('cards'\)/);
   assert.match(topBar, /className=\{`vista-button filter-button[\s\S]*?aria-label=\{t\('filters'\)\}/);
@@ -1014,8 +933,6 @@ test('Explore wiring preserves Library management, semantic appearance, and rest
   assert.match(app, /allowDelete=\{showManagementActions\}/);
   assert.match(editorModal, /allowDelete && persistedItem/);
   assert.match(editorModal, /if \(!allowDelete \|\| !persistedItem \|\| deleting \|\| saving\) return;/);
-  assert.match(generationPanel, /aria-labelledby="generation-workspace-title"/);
-  assert.match(generationPanel, /window\.matchMedia\('\(prefers-reduced-motion: reduce\)'\)/);
   assert.match(queueDrawer, /const visibleSections = sections\.filter/);
   assert.match(queueDrawer, /inert=\{!open\}/);
   assert.match(queueDrawer, /aria-expanded=\{open\}/);
@@ -1027,27 +944,14 @@ test('Explore wiring preserves Library management, semantic appearance, and rest
   assert.doesNotMatch(queueDrawer, /role=\{canOpenJob\(job\) \? 'button'/);
   assert.match(editorModal, /aria-labelledby="reference-editor-title"/);
   assert.match(suggestedTitleField, /data-modal-initial-focus/);
-  assert.match(generationPanel, /data-modal-initial-focus/);
-  assert.match(generationPanel, /handleModalKeyDown/);
-  assert.match(generationPanel, /fullscreenCloseRef\.current/);
-  assert.match(generationPanel, /fullscreenTriggerRef\.current/);
-  assert.match(generationPanel, /role="dialog" aria-modal="true" aria-label=\{t\('recentGenerations'\)\}/);
-  assert.match(generationPanel, /className=\{`generation-history-scrim/);
-  assert.match(generationPanel, /className="generation-layout" inert=\{showHistoryDrawer\}/);
-  assert.match(generationPanel, /className="generation-workspace-head" inert=\{showHistoryDrawer\}/);
   assert.match(itemCard, /if \(event\.key === 'Tab'\) \{[\s\S]*?setMoreOpen\(false\)/);
   assert.doesNotMatch(app, /const openProviders = \(\) => \{[^}]*setStandaloneGenerationOpen\(false\)/);
-  assert.match(generationPanel, /referencePickerDialogRef/);
-  assert.match(generationPanel, /libraryItemBackRef/);
-  assert.match(generationPanel, /libraryItemRequestRef/);
-  assert.match(generationPanel, /disabled=\{pickerBusy\}/);
-  assert.match(generationPanel, /closeGenerationControl/);
   assert.match(modalFocus, /event\.stopPropagation\(\)/);
   assert.match(modalFocus, /isAvailableFocusTarget/);
   assert.match(modalFocus, /element === document\.body/);
   assert.match(modalFocus, /element\.getClientRects\(\)\.length > 0/);
   assert.match(modalFocus, /\.toolbar-search input/);
-  assert.match(config, /focusFirstAvailable\(\[opener, \.\.\.fallbacks\]\)/);
+  assert.match(app, /!isDemoMode && showFloatingActions && \(view === 'explore' \|\| view === 'cards'\)/);
   assert.match(config, /cleanupPrecheck/);
   assert.match(config, /const cleanupInFlightRef = useRef\(false\)/);
   assert.match(config, /if \(cleanupRequestRef\.current === requestId\)/);
@@ -1058,8 +962,6 @@ test('Explore wiring preserves Library management, semantic appearance, and rest
   assert.match(config, /const pollProviderAuth = async \(providerId: string\) => \{[\s\S]*?if \(providerActionRequestRef\.current !== requestId\) return;[\s\S]*?if \(providerActionRequestRef\.current === requestId\) setProviderBusy\(undefined\)/);
   assert.doesNotMatch(styles, /search-query-chip/);
   assert.match(styles, /\.item-card \.hover-action\{width:34px;height:34px;min-width:34px;min-height:34px/);
-  assert.match(generationPanel, /\.generate-variant-button, \.mobile-generate-variant-button/);
-  assert.match(generationPanel, /secondaryFallbackFocusSelector: item \? '\.detail\.modal'/);
   assert.match(modalFocus, /\.\.\.fallbacks, \.\.\.secondaryFallbacks, appFallback/);
   assert.match(appearance, /image-prompt-library\.appearance\.v1/);
   assert.match(appearance, /DEFAULT_APPEARANCE: AppearancePreset = 'pure_white'/);
@@ -1090,8 +992,6 @@ test('Explore wiring preserves Library management, semantic appearance, and rest
   assert.equal((config.match(/cfg\?\.library_path/g) || []).length, 1);
   assert.equal((config.match(/cfg\?\.database_path/g) || []).length, 1);
   assert.match(config, /filter\(provider => provider\.provider !== 'manual_upload'\)/);
-  assert.match(generationPanel, /filter\(nextProvider => nextProvider\.provider !== 'manual_upload'\)/);
-  assert.match(generationPanel, /\.catch\(\(\) => \{\s*if \(cancelled\) return;\s*setProviders/);
   assert.match(queueDrawer, /api\.generationSet\(group\.generationGroupId\)/);
   assert.match(queueDrawer, /queueLoadOlder/);
   assert.doesNotMatch(queueDrawer, /\.slice\(0,\s*8\)/);
@@ -1121,15 +1021,6 @@ test('Explore wiring preserves Library management, semantic appearance, and rest
   assert.match(editorModal, /uploadedResultId = \(await api\.uploadImage\(saved\.id, resultFile, 'result_image'\)\)\.id/);
   assert.match(editorModal, /if \(uploadedResultId\) setResultFile\(undefined\)/);
   assert.match(editorModal, /if \(reconciled\) setImageDrafts\(reconciled\.images\)/);
-  assert.match(generationPanel, /const generationSetRequestRef = useRef\(0\)/);
-  assert.match(generationPanel, /if \(generationSetRequestRef\.current !== requestId\) return undefined;/);
-  assert.match(generationPanel, /localizedGenerationSetProgressText\(activeGenerationSet, t\)/);
-  assert.match(generationPanel, /if \(busy && !force\) return;/);
-  assert.match(generationPanel, /handleClose\(true\)/);
-  assert.match(generationPanel, /handleReferenceSourceMenuKeyDown/);
-  assert.match(generationPanel, /\['ArrowDown', 'ArrowUp', 'Home', 'End'\]/);
-  assert.match(generationPanel, /saveAsNewDialogRef/);
-  assert.match(generationPanel, /queueQueuedCancelNote/);
   assert.doesNotMatch(styles, /--card-min/);
   assert.doesNotMatch(styles, /\.tabs \.active/);
   assert.doesNotMatch(styles, /^\.prompt-panel\{/m);
@@ -1173,13 +1064,11 @@ test('Explore detail boundary keeps local mutation actions while gating manageme
   assert.doesNotMatch(styles, /\.image-generation-provenance\{[^}]*(?:background|border|box-shadow):/);
 });
 
-test('multi-image Library management and grouped batch save reuse existing modals', async () => {
-  const [editor, generation, client, styles, i18n] = await Promise.all([
+test('multi-image Library management keeps the existing edit contract', async () => {
+  const [editor, client, styles] = await Promise.all([
     readFile(`${ROOT}/frontend/src/components/ItemEditorModal.tsx`, 'utf8'),
-    readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/api/client.ts`, 'utf8'),
     readFile(`${ROOT}/frontend/src/styles.css`, 'utf8'),
-    readFile(`${ROOT}/frontend/src/utils/i18n.ts`, 'utf8'),
   ]);
 
   assert.match(client, /updateImages: async \(id: string, edit: ItemImageEdit\)/);
@@ -1191,44 +1080,18 @@ test('multi-image Library management and grouped batch save reuse existing modal
   assert.match(editor, /makePrimaryImage\(image\.id\)/);
   assert.match(editor, /updateImageRole\(image\.id/);
   assert.match(editor, /removeImage\(image\.id\)/);
-  assert.match(generation, /const groupedBatchTarget = useMemo/);
-  assert.match(generation, /api\.acceptGenerationJobIntoItem\(job\.id, groupedBatchTarget\.id\)/);
-  assert.match(generation, /t\('addToGroupedItem'\)/);
   assert.match(styles, /\.item-image-manager-list\{[^}]*grid-template-columns:repeat\(auto-fit,minmax\(300px,1fr\)\)/);
   assert.match(styles, /@media\(max-width:760px\)\{[\s\S]*?\.item-image-manager-list\{grid-template-columns:minmax\(0,1fr\)\}/);
-  assert.match(i18n, /addToGroupedItem: 'Add to “\$\{item\}”'/);
 });
 
-test('batch review closure keeps save, provenance, references, and mobile actions compact', async () => {
-  const [generation, itemCard, styles] = await Promise.all([
-    readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8'),
+test('Library card menu and Gallery queue retain compact mobile actions', async () => {
+  const [itemCard, styles, gallery] = await Promise.all([
     readFile(`${ROOT}/frontend/src/components/ItemCard.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/styles.css`, 'utf8'),
+    readFile(`${ROOT}/frontend/src/components/gallery/DetailModal.css`, 'utf8'),
   ]);
-
-  assert.match(generation, /if \(readOnly && attachments\.length === 0\) return null;/);
-  assert.match(generation, /generation-history-prompt-preview\$\{jobAttachments\(historyReviewJob\)\.length \? ' has-references' : ''\}/);
-  assert.match(generation, /className="generation-history-prompt-primary-actions"/);
-  assert.match(generation, /className=\{`generation-save-view\$\{isSavePanelClosing/);
-  assert.match(generation, /generation-locked-record[\s\S]*?t\('providers'\)[\s\S]*?t\('queueModel'\)[\s\S]*?t\('originalItem'\)[\s\S]*?t\('batchPosition'\)/);
-  assert.match(generation, /onAcceptedRef\.current\(undefined, t\('newVariantCreated'\)\)/);
-  assert.match(generation, /t\('saveAndContinue'\)/);
-  assert.match(generation, /t\('continueReview'\)\.replace\('\$\{count\}'/);
-  assert.match(generation, /const preservePausedReview = Boolean\(batchReviewSession && batchReviewPaused\)/);
-  assert.match(generation, /reconcileGenerationReviewSession\(batchReviewSession, jobs\)/);
-  assert.match(generation, /const invalidateGenerationRefreshRequests = \(\) => \{[\s\S]*?jobsRequestRef\.current \+= 1;[\s\S]*?generationSetRequestRef\.current \+= 1;/);
-  assert.match(generation, /const jobsRef = useRef<GenerationJobRecord\[\]>\(jobs\)/);
-  assert.match(generation, /const nextJobs = updateGenerationJobs\(current => current\.map/);
-  assert.match(generation, /const fetchedJob = await api\.generationJob\(initialJobId\)/);
-  assert.match(generation, /if \(options\.preserveActive\)[\s\S]*?preservedIds[\s\S]*?mergeGenerationJobs\(preservedJobs, nextJobs\)/);
-  assert.match(generation, /const batchReviewCursorJobIdRef = useRef<string \| undefined>\(initialJobId\)/);
-  assert.match(generation, /const nextReady = generationReviewNext\(jobs, batchReviewSession, batchReviewCursorJobIdRef\.current\)/);
-  assert.match(generation, /const reviewSession = ensureBatchReviewSession\(job\);[\s\S]*?api\.cancelGenerationJob\(job\.id\)[\s\S]*?const resolvedSession = resolveGenerationReviewSlot\(reviewSession, updated, 'cancelled'\)[\s\S]*?advanceBatchReview\(updated, resolvedSession, nextJobs\)/);
-  assert.match(generation, /const fetchedRetryJob = await api\.generationJob\(retryId\)/);
-  assert.match(generation, /t\(language\.labelKey\)\.replace\(\/ prompt\$\/i, ''\)/);
-  assert.doesNotMatch(generation, /save-new-metadata-panel|readonly-provenance/);
-  assert.doesNotMatch(generation, /<dd>\{reviewJob\.(?:id|source_item_id|provider)\}<\/dd>/);
-
+  assert.match(gallery, /@media\(max-width:900px\)\s*\{\s*\.pg-detail-scroll\s*\{[^}]*padding-left:22px;padding-right:22px/);
+  assert.match(gallery, /@media\(max-width:760px\)\s*\{[\s\S]*?\.pg-detail-refined \.pg-detail-body\s*\{\s*grid-template-columns:1fr/);
   assert.match(itemCard, /card-action-copy/);
   assert.match(itemCard, /card-action-more/);
   assert.match(itemCard, /className="card-action-menu" role="menu"/);
@@ -1237,31 +1100,20 @@ test('batch review closure keeps save, provenance, references, and mobile action
   assert.match(itemCard, /setMoreOpen\(false\);[\s\S]*?onFavorite/);
   assert.match(itemCard, /setMoreOpen\(false\);[\s\S]*?onEdit/);
 
-  assert.match(styles, /\.generation-save-view \.save-new-metadata-grid\{[\s\S]*?grid-template-columns:minmax\(320px,\.9fr\) minmax\(420px,1\.1fr\)[\s\S]*?overflow:hidden/);
-  assert.match(styles, /\.generation-save-view \.save-new-fields\{[\s\S]*?overflow-y:auto/);
-  assert.match(styles, /@media\(min-width:761px\) and \(max-width:900px\)\{[\s\S]*?grid-template-columns:minmax\(240px,\.8fr\) minmax\(0,1\.2fr\)/);
-  assert.match(styles, /@media\(max-width:760px\)\{[\s\S]*?\.generation-save-view \.save-new-metadata-grid\{grid-template-columns:minmax\(0,1fr\);grid-template-rows:minmax\(140px,30dvh\) minmax\(0,1fr\)/);
   assert.match(styles, /\.item-card \.card-action-secondary\{display:none\}/);
   assert.match(styles, /\.item-card \.card-more-shell\{display:inline-flex;width:34px;height:34px\}/);
   assert.match(styles, /\.card-more-shell\{position:relative;display:none\}/);
-  assert.match(styles, /\.generation-history-prompt-preview\{[^}]*grid-template-rows:minmax\(180px,1fr\) auto;[^}]*gap:12px/);
-  assert.match(styles, /\.generation-history-prompt-preview\.has-references\{grid-template-rows:minmax\(180px,1fr\) auto auto\}/);
-  assert.match(styles, /\.generation-history-prompt-actions button\{[^}]*height:44px;[^}]*min-height:44px;[^}]*border-radius:10px/);
   assert.match(styles, /\.generation-queue-quick-expand,\.generation-queue-quick-discard\{[^}]*width:44px;[^}]*height:44px/);
-  assert.match(styles, /\.generation-download-overlay,\.generation-fullscreen-overlay\{position:absolute/);
-  assert.match(styles, /\.generation-fullscreen-close,\.detail-fullscreen-close\{display:none;position:fixed/);
+  assert.match(styles, /\.detail-fullscreen-close\{display:none;position:fixed/);
   assert.match(styles, /\.detail\.modal \.detail-side-actions \.modal-icon-button,\s*\.detail\.modal \.detail-side-actions > \.close\{[^}]*position:relative;[^}]*top:auto;[^}]*right:auto/);
-  assert.match(styles, /\.generation-stage-result \.generation-fullscreen-close\{[^}]*width:44px;[^}]*height:44px/);
-  assert.match(styles, /@media\(max-width:420px\)\{[\s\S]*?\.generation-history-prompt-actions\{display:grid;grid-template-columns:minmax\(0,1fr\);gap:8px\}[\s\S]*?\.generation-history-prompt-primary-actions\{display:grid;grid-template-columns:repeat\(2,minmax\(0,1fr\)\);width:100%;gap:8px\}/);
 });
 
 test('redesign interaction guards keep overlays mutually exclusive and focus-safe', async () => {
-  const [app, filters, config, detail, generation, focus, styles, galleryWorkspace, galleryDetail] = await Promise.all([
+  const [app, filters, config, detail, focus, styles, galleryWorkspace, galleryDetail] = await Promise.all([
     readFile(`${ROOT}/frontend/src/App.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/FiltersPanel.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/ConfigPanel.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/ItemDetailModal.tsx`, 'utf8'),
-    readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/hooks/useModalFocus.ts`, 'utf8'),
     readFile(`${ROOT}/frontend/src/styles.css`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/gallery/GalleryWorkspace.tsx`, 'utf8'),
@@ -1288,16 +1140,8 @@ test('redesign interaction guards keep overlays mutually exclusive and focus-saf
   assert.match(config, /className="drawer-scrim"[\s\S]*?onClick=\{closePanel\}/);
   assert.doesNotMatch(config, />verification_url<|user_code:\s*\{/);
   assert.doesNotMatch(config, /This app is running from Terminal/);
-  assert.match(generation, /pendingAcceptedRef/);
-  assert.match(generation, /generationFailure\(selectedStageJob, t\)/);
-  assert.match(generation, /generation-history-drawer open/);
-  assert.match(generation, /provider === 'xai_grok_oauth'[\s\S]*?generation-provider-popover-help[\s\S]*?grokCapabilityGap/);
-  assert.match(generation, /historyTriggerRef\.current\?\.focus/);
-  assert.doesNotMatch(generation, /setGenerationCountMenuOpen\(open => !open\)/);
-  assert.match(generation, /if \(generationCountMenuOpen\) \{[\s\S]*?\[role="menuitem"\][\s\S]*?return;[\s\S]*?setGenerationCountMenuOpen\(true\);/);
-  assert.doesNotMatch(generation, /Could not (?:create|run|accept|read|load|save|cancel|discard|retry|mark)/);
   assert.doesNotMatch(detail, /aria-label="(?:Confirm|Cancel) edit"/);
-  assert.doesNotMatch(detail, /import GenerationPanel|<GenerationPanel/);
+  assert.match(app, /<ItemDetailModal [^>]*onGenerate=\{openGenerationFromDetail\}/);
   assert.match(focus, /hasActiveModalOutside\([\s\S]*?restoreCandidates/);
   assert.match(focus, /dialog\.contains\(candidate\)/);
   assert.match(styles, /\.card-actions\{[\s\S]*?position:absolute;[\s\S]*?display:flex;[\s\S]*?width:max-content/);
@@ -1335,9 +1179,6 @@ test('redesign interaction guards keep overlays mutually exclusive and focus-saf
   assert.match(styles, /\.view-dock \.toggle\{width:100%;grid-auto-columns:minmax\(0,1fr\);min-height:44px/, 'mobile navigation divides its available width among the actual two or four items');
   assert.match(styles, /@media\(max-width:760px\)\{\s*:root\{--app-header-height:calc\(115px \+ env\(safe-area-inset-top\)\)\}[\s\S]*?\.nav-row\{[^}]*grid-template-rows:44px 44px;gap:8px\}[\s\S]*?\.view-dock\{grid-column:1\/-1;grid-row:2;justify-self:stretch;width:100%\}[\s\S]*?\.view-dock \.toggle button\{flex:1 1 0;min-width:0;min-height:36px;padding:0 8px\}/);
   assert.match(styles, /@media\(max-width:760px\)\{[\s\S]*?\.scope-sort-control\{height:40px;max-width:min\(190px,48vw\);min-height:40px\}[\s\S]*?\.scope-sort-select\{height:38px;min-height:38px/);
-  assert.match(styles, /\.generation-generating-block::after\{[\s\S]*?opacity:0[\s\S]*?transform:translateX\(-130%\)[\s\S]*?animation:generation-exposure-sweep 1\.45s/);
-  assert.match(styles, /@keyframes generation-exposure-sweep/);
-  assert.match(styles, /\.generation-download-overlay,\.generation-fullscreen-overlay\{[^}]*position:absolute;[^}]*top:12px;[^}]*z-index:9/);
   assert.match(styles, /\.content-plane\{min-width:0\}/);
   assert.match(styles, /button,input,textarea,select\{font:inherit\}/);
   assert.match(styles, /@font-face\{\s*font-family:"IPL YaHei Balanced";\s*src:local\("Microsoft YaHei UI Light"\),local\("Microsoft YaHei Light"\);\s*font-style:normal;\s*font-weight:100 500/);
@@ -1348,27 +1189,8 @@ test('redesign interaction guards keep overlays mutually exclusive and focus-saf
   assert.match(styles, /\.copy-toast\.elegant-toast\.is-closing/);
   assert.match(detail, /<div className="detail-modal-content">/);
   assert.doesNotMatch(detail, /modal-content-enter/);
-  assert.match(generation, /\{\(!selectedStageJob \|\| !jobResultUrl\(selectedStageJob\)\) && renderSiblingNavigation\(\)\}/);
-  assert.match(generation, /className="generation-sibling-previous"/);
-  assert.match(generation, /className="generation-sibling-next"/);
-  assert.match(generation, /const openLibraryPicker = async \(\) => \{[\s\S]*?const requestId = \+\+libraryItemRequestRef\.current;[\s\S]*?if \(requestId === libraryItemRequestRef\.current\) \{[\s\S]*?setLibraryItems/);
-  assert.match(generation, /const openRecentPicker = async \(\) => \{[\s\S]*?const requestId = \+\+libraryItemRequestRef\.current;[\s\S]*?if \(requestId === libraryItemRequestRef\.current\) \{[\s\S]*?setRecentJobs/);
   assert.match(focus, /element\.hasAttribute\('disabled'\)/);
   assert.match(focus, /element\.getAttribute\('aria-disabled'\) === 'true'/);
-  assert.match(styles, /\.generation-sibling-navigation\{position:absolute;inset:0/);
-  assert.match(styles, /\.generation-sibling-navigation button\{[^}]*width:44px;[^}]*height:44px;[^}]*border:0;[^}]*background:transparent;[^}]*box-shadow:none;[^}]*backdrop-filter:none/);
-  assert.match(styles, /\.generation-sibling-navigation button:disabled\{[^}]*visibility:hidden;[^}]*pointer-events:none/);
-  assert.match(styles, /\.generation-sibling-count\{[^}]*border:1px solid var\(--studio-glass-border\);[^}]*background:var\(--studio-glass-fill\);[^}]*box-shadow:var\(--studio-glass-shadow-compact\)/);
-  assert.match(styles, /\.generation-sibling-previous\{left:12px\}/);
-  assert.match(styles, /\.generation-sibling-next\{right:12px\}/);
-  assert.match(generation, /className="generation-control-wrap generation-provider-control"/);
-  assert.match(generation, /className="generation-control-popover generation-provider-popover" role="menu"/);
-  assert.match(generation, /className="generation-provider-popover-help"/);
-  assert.match(generation, /<span>\{compactProviderLabel\(selectedProvider\)\}<\/span>/);
-  assert.doesNotMatch(generation, /return 'GPT'/);
-  assert.doesNotMatch(generation, /className="generation-provider-select"/);
-  assert.match(styles, /\.generation-provider-trigger\{[^}]*width:92px;[^}]*justify-content:flex-start;[^}]*font-weight:800/);
-  assert.match(styles, /@media\(max-width:760px\)\{[\s\S]*?\.generation-provider-control,\.generation-provider-trigger\{width:72px;min-width:72px/);
   assert.doesNotMatch(styles, /\.scope-sort-control>span/);
   assert.doesNotMatch(styles, /\.card-template-badge\{font-size:11px\}/);
 });
@@ -1384,7 +1206,7 @@ test('Explore/detail CSS keeps responsive grids, token controls, CJK hierarchy, 
   assert.match(previewImgRule, /(?:^|;)margin-inline:auto(?:;|$)/);
   assert.doesNotMatch(previewImgRule, /(?:^|;)width:100%;/);
   assert.match(styles, /\.detail-side-actions\{[^}]*min-height:44px/);
-  assert.match(styles, /\.generation-queue-quick-expand,[\s\S]*?\.generation-stage-result \.stage-action\{[\s\S]*?width:44px;[\s\S]*?min-width:44px;[\s\S]*?height:44px;[\s\S]*?min-height:44px/);
+  assert.match(styles, /\.generation-queue-quick-expand,\s*\.generation-queue-quick-discard\{[\s\S]*?width:44px;[\s\S]*?min-width:44px;[\s\S]*?height:44px;[\s\S]*?min-height:44px/);
   assert.doesNotMatch(styles, /\.hover-action::before/);
   assert.doesNotMatch(styles, /\.detail\.modal \.detail-side-actions \.modal-icon-button::before/);
   assert.doesNotMatch(styles, /\.detail\.modal \.modal-hero \.modal-icon-button::before/);
@@ -1394,13 +1216,11 @@ test('Explore/detail CSS keeps responsive grids, token controls, CJK hierarchy, 
   assert.match(styles, /\.detail\.modal \.generate-variant-button\{[\s\S]*?height:44px;[\s\S]*?min-height:44px;[\s\S]*?border-radius:10px[\s\S]*?flex:0 0 auto;[\s\S]*?background:var\(--studio-accent-soft\)[\s\S]*?white-space:nowrap/);
   assert.match(styles, /--studio-glass-filter:saturate\(1\.16\) blur\(14px\)/);
   assert.match(styles, /--studio-glass-fill:var\(--studio-surface\);[\s\S]*?--studio-glass-fill-strong:var\(--studio-surface\);[\s\S]*?--studio-glass-dark-fill:rgb\(16 16 18\)/);
-  assert.match(styles, /\.generation-queue-quick-expand,[\s\S]*?\.generation-stage-result \.stage-action\{[\s\S]*?background:var\(--studio-glass-fill\);[\s\S]*?box-shadow:var\(--studio-glass-shadow-compact\)/);
+  assert.match(styles, /\.generation-queue-quick-expand,\s*\.generation-queue-quick-discard\{[\s\S]*?background:var\(--studio-glass-fill\);[\s\S]*?box-shadow:var\(--studio-glass-shadow-compact\)/);
   assert.match(styles, /\.scope-sort-control:focus-within\{[^}]*background:rgb\(var\(--studio-accent-rgb\) \/ \.06\);outline:0/);
   assert.match(styles, /@media\(max-width:760px\)\{[\s\S]*?\.item-card \.hover-action\{[^}]*background:rgb\(var\(--studio-surface-rgb\) \/ \.92\)/);
   assert.match(styles, /html:lang\(zh-Hant\) \.detail\.modal \.generate-variant-button,[\s\S]*?width:44px;[\s\S]*?min-width:44px;[\s\S]*?flex-basis:44px/);
   assert.match(styles, /@supports \(\(-webkit-backdrop-filter:blur\(1px\)\) or \(backdrop-filter:blur\(1px\)\)\)\{[\s\S]*?\.item-card \.hover-action\{[\s\S]*?backdrop-filter:var\(--studio-glass-filter\)/);
-  assert.match(styles, /\.generation-stage-result \.stage-action:disabled\{opacity:\.45;cursor:not-allowed\}/);
-  assert.doesNotMatch(styles, /(?:^|\n)\.stage-action\{[^}]*background:var\(--studio-glass-fill\)/);
   assert.match(styles, /@supports \(\(-webkit-backdrop-filter:blur\(1px\)\) or \(backdrop-filter:blur\(1px\)\)\)\{[\s\S]*?\.app-command-dock,[\s\S]*?backdrop-filter:var\(--studio-glass-filter\)/);
   assert.match(styles, /@media\(prefers-reduced-transparency:reduce\)\{[\s\S]*?--studio-glass-fill:var\(--studio-surface\)[\s\S]*?--studio-glass-dark-fill:rgb\(16 16 18\)[\s\S]*?backdrop-filter:none!important/);
   assert.match(styles, /\.detail\.modal \.modal-hero \.mobile-generate-variant-button\{[^}]*width:auto;[^}]*white-space:nowrap/);
@@ -1421,49 +1241,14 @@ test('Explore/detail CSS keeps responsive grids, token controls, CJK hierarchy, 
   assert.match(styles, /@media\(max-width:760px\)\{[\s\S]*?\.app-command-dock \.floating-action-rail \.fab\{[^}]*font-size:14px/);
   assert.match(styles, /@media\(max-width:340px\)\{[\s\S]*?\.app-command-dock \.floating-action-rail \.fab\{padding:0 5px;font-size:14px\}/);
   assert.match(styles, /html:lang\(zh-Hant\) \.app-command-dock \.fab,[\s\S]*?font-weight:700/);
-  assert.match(styles, /@media\(prefers-reduced-motion:reduce\)\{[\s\S]*?\.generation-sibling-navigation button\{transition:none!important\}[\s\S]*?transform:translateY\(-50%\)/);
   assert.doesNotMatch(styles, /html:lang\(zh-Hant\) \.metadata-inline-edit/);
 });
 
-test('compatible image providers retain the existing batch count menu and queue-set submission', async () => {
-  const generation = await readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8');
-  const countTrigger = generation.slice(generation.indexOf('ref={generationCountTriggerRef}'), generation.indexOf('><ChevronDown size={17}', generation.indexOf('ref={generationCountTriggerRef}')));
-  assert.match(countTrigger, /disabled=\{busy \|\| !!pendingSubmission \|\| recipeBlocked \|\| Boolean\(compatibleError\) \|\| !selectedProviderCanGenerateDraft \|\| !promptText\.trim\(\) \|\| hasMissingTemplateValues\}/);
-  assert.doesNotMatch(countTrigger, /openai_compatible/);
-  assert.match(generation, /GENERATION_SET_OPTIONS: Exclude<GenerationSetCount, 1>\[\] = \[3, 5, 10\]/);
-  assert.match(generation, /onClick=\{\(\) => createJob\(count\)\}/);
-  assert.match(generation, /api\.createGenerationJob\(jobPayload, 'panel'\)/);
-  assert.match(generation, /api\.createGenerationSet\(\{ job: jobPayload, count \}, 'panel'\)/);
-  assert.doesNotMatch(generation, /provider === 'openai_compatible'[^\n]*count !== 1/);
-});
-
-test('pending recipe references lock every composer edit until restoration finishes', async () => {
-  const generation = await readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8');
-  const start = generation.indexOf("<fieldset disabled={recipeLoading || providersState !== 'ready'}");
-  assert.ok(start >= 0, 'native fieldset must guard edits while asynchronous references load');
-  const end = generation.indexOf('</fieldset>', start);
-  assert.ok(end > start);
-  const guarded = generation.slice(start, end);
-  // Guard the whole edit surface: guarding only selectors still lets prompt changes
-  // and attachment edits cancel restoration via onChangeCapture.
-  for (const control of [
-    'ref={promptInputRef}', 'renderReferenceTray(editAttachments)',
-    'generation-template-variable-fields', 'generation-provider-control',
-    'generation-compatible-model-popover', 'generation-size-control',
-    'generation-quality-popover', 'generation-output-options-popover',
-    'ref={attachmentInputRef}', 'ref={generationCountTriggerRef}',
-  ]) assert.ok(guarded.includes(control), `${control} must stay within the pending-restore guard`);
-  assert.doesNotMatch(guarded, /<legend[\s>]/, 'legend controls bypass fieldset disabled semantics');
-  assert.match(guarded, /aria-busy=\{recipeLoading \|\| providersState === 'loading'\}/);
-  assert.match(guarded, /recipeLoading \? t\('recipeRestoreLoading'\)/);
-});
-
-test('title suggestions are explicit, provider-aware, prompt-only, and shared by both save flows', async () => {
-  const [field, client, editor, generation, app, config, defaultProvider, styles] = await Promise.all([
+test('Library editor title suggestions are explicit, provider-aware and prompt-only', async () => {
+  const [field, client, editor, app, config, defaultProvider, styles] = await Promise.all([
     readFile(`${ROOT}/frontend/src/components/SuggestedTitleField.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/api/client.ts`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/ItemEditorModal.tsx`, 'utf8'),
-    readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/App.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/components/ConfigPanel.tsx`, 'utf8'),
     readFile(`${ROOT}/frontend/src/utils/defaultAiProvider.ts`, 'utf8'),
@@ -1484,7 +1269,6 @@ test('title suggestions are explicit, provider-aware, prompt-only, and shared by
   assert.match(client, /suggestTitle: \(_provider: TitleSuggestionProvider, _payload: TitleSuggestionRequest\) => demoReadOnly\(\)/);
   assert.match(client, /generation-providers\/\$\{encodeURIComponent\(provider\)\}\/suggest-title/);
   assert.match(editor, /<SuggestedTitleField[^>]*promptText=\{titleSuggestionPrompt\}[^>]*provider=\{defaultAiProvider\}/);
-  assert.match(generation, /<SuggestedTitleField[^>]*promptText=\{metadataDraft\.prompts\?\.\[0\]\?\.text \|\| ''\}[^>]*provider=\{isAiProvider\(reviewJob\.provider\) \? reviewJob\.provider : defaultAiProvider\}/);
   assert.match(defaultProvider, /image-prompt-library\.default_ai_provider/);
   assert.match(app, /readyProviders\.length !== 1/);
   assert.match(app, /window\.localStorage\.setItem\(DEFAULT_AI_PROVIDER_STORAGE_KEY, provider\)/);
@@ -1497,7 +1281,6 @@ test('title suggestions are explicit, provider-aware, prompt-only, and shared by
   assert.match(config, /onClick=\{\(\) => onDefaultAiProvider\(provider\.provider as AiProvider\)\}/);
   assert.match(styles, /\.title-suggestion-meta\{[^}]*display:flex;[^}]*gap:6px/);
 });
-
 
 test('new references default to simplified Chinese while editing preserves original languages and prompt text', async () => {
   const { default: ItemEditorModal } = await vite.ssrLoadModule('/src/components/ItemEditorModal.tsx');
@@ -1515,30 +1298,8 @@ test('new references default to simplified Chinese while editing preserves origi
   }
 });
 
-
-test('generation loading and failed GETs cannot masquerade as empty history or a default provider', async () => {
-  const generation = await readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8');
-  assert.match(generation, /providersState === 'ready' && providerCanGenerate/);
-  assert.match(generation, /providersState === 'ready' && <>/);
-  assert.match(generation, /jobsState === 'ready' && visibleJobs.length === 0/);
-  assert.match(generation, /jobsState === 'error'[\s\S]*?onClick=\{retryJobs\}/);
-  assert.doesNotMatch(generation, /setProviders\(\[\{/);
-  assert.doesNotMatch(generation, /openAICompatibleProfiles\(\)\.catch/);
-  const retryControl = generation.indexOf('onClick={() => setProviderReload');
-  const fieldset = generation.indexOf('<fieldset disabled=');
-  assert.ok(retryControl >= 0 && retryControl < fieldset, 'failed GET retry must remain outside disabled composer');
-  assert.match(generation, /jobsRequestRef.current !== requestId\) return undefined;\s*replaceGenerationJobs\(nextJobs\)/);
-  assert.match(generation, /src=\{jobResultUrl\(job\)\} alt="" loading="lazy" decoding="async"/);
-});
-
-
-test('generation loading stays in the header and metadata polling waits for completion', async () => {
-  const panel = await readFile(`${ROOT}/frontend/src/components/GenerationPanel.tsx`, 'utf8');
+test('queue metadata polling waits for completion', async () => {
   const queue = await readFile(`${ROOT}/frontend/src/components/GenerationQueueDrawer.tsx`, 'utf8');
-  const header = panel.slice(panel.indexOf('<header className="generation-workspace-head"'), panel.indexOf('</header>', panel.indexOf('<header className="generation-workspace-head"')));
-  assert.match(header, /generation-provider-status/);
-  assert.doesNotMatch(panel, /setInterval\(.*refreshActiveWork/);
   assert.doesNotMatch(queue, /setInterval\(.*refresh\(/);
-  assert.match(panel, /if \(!cancelled\) timer = window.setTimeout\(refreshActiveWork, 2500\)/);
   assert.match(queue, /await refresh\(\).*\r?\n.*if \(!cancelled/);
 });

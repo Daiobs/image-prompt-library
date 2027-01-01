@@ -10,7 +10,7 @@ import { copyTextToClipboard } from '../utils/clipboard';
 import { localizedDemoTitle } from '../utils/demoTitles';
 import { downloadFileName, imageDisplayPath, imageHeroPath, imageOriginalPath, imageThumbnailPath, selectPrimaryImage } from '../utils/images';
 import type { Translator } from '../utils/i18n';
-import { PROMPT_LANGUAGE_LABELS, resolveOriginalPrompt, resolvePromptText, type PromptCopyLanguage, type PromptLanguage } from '../utils/prompts';
+import { PROMPT_LANGUAGE_LABELS, resolveOriginalPrompt, resolvePromptText, type PromptCopyLanguage } from '../utils/prompts';
 
 const LANG_LABELS: Record<string, string> = {
   ...PROMPT_LANGUAGE_LABELS,
@@ -191,7 +191,6 @@ export default function ItemDetailModal({
   onEdit,
   onChanged,
   onDelete,
-  onOpenItem,
   onGenerate,
   showMutations = true,
   showManagementActions = true,
@@ -209,7 +208,6 @@ export default function ItemDetailModal({
   onEdit: (item: ItemDetail) => void;
   onChanged: () => void;
   onDelete?: (item: ItemDetail) => void | Promise<void>;
-  onOpenItem?: (id: string) => void;
   onGenerate: (item: ItemDetail, imageId?: string) => void;
   showMutations?: boolean;
   showManagementActions?: boolean;
