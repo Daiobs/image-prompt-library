@@ -1823,6 +1823,78 @@ test('a delayed double click and a failed page do not advance the gallery limit 
   assert.equal(h.node('div', props => props.role === 'alert'), undefined);
 });
 
+async function galleryReadClient() {
+  const metadata = await loadTs('../frontend/src/api/readJson.ts'), client = {};
+  new Function('exports', 'require', 'testEnv', clientCode)(client,
+    name => name === './readJson' ? metadata : {}, { VITE_DEMO_MODE: 'false', BASE_URL: '/' });
+  return client.api;
+}
+
+for (const action of ['load more', 'refresh', 'return to Gallery']) test(`${action} supersedes a slow history poll without sharing its pending GET`, async t => {
+  historyStorage(t);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const api = await galleryReadClient();
+  const rows = Array.from({ length: 120 }, (_, i) => historicalJob({ id: String(i), status: i ? 'succeeded' : 'running' }));
+  const poll = deferred(), user = deferred(), calls = [];
+  t.after(() => { poll.resolve(); user.resolve(); });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.method ?? 'GET', 'GET');
+    const params = new URL(url, 'http://localhost').searchParams;
+    const limit = Number(params.get('limit')), revision = params.get('gallery_revision');
+    const request = calls.push({ limit, revision });
+    if (request === 2) await poll.promise;
+    if (request === 3) await user.promise;
+    const page = rows.slice(0, limit);
+    page[0] = { ...page[0], metadata: { preview: { revision: request } } };
+    return Response.json({
+      jobs: revision ? [page[0], ...page.slice(48)] : page, total: rows.length,
+      gallery_revision: action === 'refresh' ? undefined : 'page-' + limit,
+      gallery_order: revision ? page.map(job => job.id) : [],
+    });
+  });
+  const document = { visibilityState: 'hidden' };
+  const h = workspaceHarness(t, api, { libraryScope: 'library' }, { document });
+  const more = () => h.node('button', p => p.className === 'pg-load-more');
+  const tick = async () => { t.mock.timers.tick(4000); await h.flush(); };
+  await h.flush(); await tick();
+  assert.equal(calls.length, 1, 'a hidden tab does not poll');
+  document.visibilityState = 'visible';
+  await tick(); await tick();
+  assert.equal(calls.length, 2, 'polls do not overlap');
+  const draft = h.node('InputBar').draftRevision, initialRevision = draft.current;
+  if (action === 'return to Gallery') {
+    h.update({ active: false }); await tick();
+    h.update({ active: true });
+  } else {
+    const button = action === 'load more' ? more() : h.node('button', p => p['aria-label'] === '刷新生成历史');
+    assert.notEqual(button.disabled, true, 'a background poll must not disable paging');
+    button.onClick(); button.onClick();
+  }
+  await h.flush();
+  const limit = action === 'load more' ? 96 : 48;
+  assert.deepEqual(calls.slice(2), [{ limit, revision: action === 'load more' ? 'page-48' : null }]);
+  if (action === 'load more') {
+    poll.reject(Error('obsolete poll failed')); await h.flush();
+    assert.equal(h.node('div', p => p.role === 'alert'), undefined);
+  }
+  assert.equal(more().disabled, true);
+  await tick();
+  assert.equal(calls.length, 3, 'no additional poll while the foreground request is pending');
+  user.resolve(); await h.flush();
+  const grid = () => h.node('TaskGrid').jobs;
+  assert.equal(grid().length, limit);
+  assert.equal(grid()[0].metadata.preview.revision, 3);
+  assert.equal(more().disabled, false);
+  await tick();
+  assert.equal(calls.length, 4, 'returning to the same delta URL must not revive a superseded GET');
+  poll.resolve(); await h.flush();
+  assert.equal(grid()[0].metadata.preview.revision, 4);
+  assert.equal(history.readGalleryHistory('library', '').jobs.length, limit);
+  assert.equal(h.node('InputBar').draftRevision, draft);
+  assert.equal(draft.current, initialRevision);
+  assert.equal(h.node('div', p => p.role === 'alert'), undefined);
+});
+
 test('large gallery pages reuse only server-confirmed history across offsets and refresh all ten running jobs', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   historyStorage(t);
@@ -2212,6 +2284,96 @@ test('selected running versions outside the page refresh until terminal without 
   h.node('DetailModal').onVersion(root.id); await h.flush();
   late.resolve(done); await h.flush();
   assert.equal(h.node('DetailModal').job.id, root.id);
+});
+
+for (const fromBatch of [false, true]) test(`pending detail reconciles a completed ${fromBatch ? 'batch' : 'page'} job before opening its full recipe`, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const pending = deferred(), job = historicalJob({ id: 'A', status: 'running', generation_group_id: 'group' });
+  const done = { ...job, status: 'succeeded', result_path: 'generation-results/A/result.png' };
+  let server = job, reads = 0;
+  const page = () => ({ jobs: [{ ...server, parameters: {} }], total: 1 });
+  const h = workspaceHarness(t, {
+    generationJobs: async () => fromBatch ? { jobs: [], total: 0 } : page(),
+    generationSet: async () => page(),
+    generationJob: async (id, options) => {
+      assert.equal(id, job.id);
+      if (++reads === 1) return pending.promise;
+      assert.equal(options.fresh, true);
+      return server;
+    },
+  }, {}, { document: { visibilityState: 'visible' } });
+  await h.flush();
+  if (fromBatch) { h.node('GenerationQueueDrawer').onOpenBatch([job], 1, 'group'); await h.flush(); }
+  const opened = h.node('TaskGrid').onOpen(job);
+  server = done;
+  h.node('button', p => p['aria-label'] === '刷新生成历史').onClick(); await h.flush();
+  assert.equal(h.node('TaskGrid').jobs[0].status, 'succeeded');
+  pending.resolve(job); await opened; await h.flush();
+  assert.deepEqual(h.node('DetailModal').job, done);
+  for (let i = 0; i < 3; i++) { t.mock.timers.tick(4000); await h.flush(); }
+  assert.deepEqual(h.node('DetailModal').job, done);
+  assert.equal(reads, 2, 'only one full recheck, never periodic recipe reads');
+});
+
+for (const interrupt of ['close', 'switch']) test(`a late full recipe recheck cannot reopen a selection after ${interrupt}`, async t => {
+  const root = historicalJob({ id: 'root' }), other = historicalJob({ id: 'other' });
+  const running = historicalJob({ id: 'A', status: 'running' }), done = { ...running, status: 'succeeded' };
+  const initial = deferred(), recheck = deferred();
+  let job = running, reads = 0;
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({ jobs: [root, job], total: 2 }),
+    generationJob: async id => id === root.id ? root : id === other.id ? other : ++reads === 1 ? initial.promise : recheck.promise,
+  });
+  await h.flush();
+  await h.node('TaskGrid').onOpen(root); await h.flush();
+  h.node('DetailModal').onVersion(job.id);
+  job = done;
+  h.node('button', p => p['aria-label'] === '刷新生成历史').onClick(); await h.flush();
+  initial.resolve(running); await h.flush();
+  assert.equal(reads, 2);
+  if (interrupt === 'close') h.node('DetailModal').onClose();
+  else h.node('DetailModal').onVersion(other.id);
+  await h.flush();
+  recheck.resolve(done); await h.flush();
+  assert.deepEqual(h.node('DetailModal')?.job, interrupt === 'close' ? undefined : other);
+});
+
+for (const via of ['bulk', 'queue', 'reopen', 'unrelated', 'reuse']) test(`pending detail respects a confirmed image discard via ${via}`, async t => {
+  historyStorage(t);
+  const job = historicalJob({ id: 'A', result_path: 'generation-results/A/result.png' });
+  const discarded = { ...job, status: 'discarded', result_path: null };
+  const other = historicalJob({ id: 'outside-page' });
+  const delay = deferred(), api = await galleryReadClient(), reads = [];
+  t.after(() => delay.resolve());
+  let removed = false;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.method ?? 'GET', 'GET');
+    if (url.startsWith('/api/generation-jobs?')) return Response.json({ jobs: removed ? [] : [job], total: removed ? 0 : 1 });
+    const snapshot = url.endsWith(other.id) ? other : removed ? discarded : job;
+    if (reads.push(snapshot.id) === 1) await delay.promise;
+    return Response.json(snapshot);
+  });
+  api.discardGenerationJob = async () => { removed = true; return discarded; };
+  const h = workspaceHarness(t, api, { libraryScope: 'test' }, { window: { confirm: () => true } });
+  await h.flush();
+  const grid = h.node('TaskGrid');
+  const opened = via === 'reuse' ? grid.onReuse(job, true) : grid.onOpen(via === 'unrelated' ? other : job);
+  if (via === 'bulk') {
+    h.node('TaskGrid').onSelection(new Set([job.id])); await h.flush();
+    h.node('button', p => p.className === 'pg-cleanup-action').onClick();
+  } else {
+    h.node('GenerationQueueDrawer').onChanged(await api.discardGenerationJob(job.id));
+  }
+  await h.flush();
+  assert.equal(h.node('TaskGrid'), undefined);
+  if (via === 'reopen') {
+    h.node('GenerationQueueDrawer').onOpenJob(discarded); await h.flush();
+    assert.equal(h.node('DetailModal')?.job.status, 'discarded');
+  }
+  delay.resolve(); await opened; await h.flush();
+  assert.deepEqual(h.node('DetailModal')?.job, via === 'unrelated' ? other : via === 'reopen' ? discarded : undefined);
+  assert.equal(reads.length, via === 'reopen' ? 2 : 1);
+  assert.equal(h.node('InputBar').command, undefined);
 });
 
 test('actual late detail responses cannot replace a newer selection or reopen a closed detail', async t => {

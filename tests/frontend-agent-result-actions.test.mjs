@@ -232,6 +232,34 @@ test('aggregate presentation keeps partial counts, missing tasks, extra calls an
   const duplicate = imageRound(['failed']); duplicate.responseOutput.push({ ...duplicate.responseOutput[0] });
   assert.equal(imageProgressView(duplicate, jobs(['failed'])), null, 'duplicate receipt is not a second image request');
 });
+test('local recovery distinguishes a verified image from an unknown request, including earlier rounds', () => {
+  const round = imageRound(['succeeded'], {
+    status: 'error', responseOutput: [],
+    localRecovery: { state: 'recovered', requestId: 'request', canRecover: false },
+    resultSummary: { requestState: 'unknown', outcomeUnknown: true, imageJobsCreated: 1, imageJobsSucceeded: 1 },
+  });
+  const job = { ...jobs(['succeeded'])[0], result_path: 'result.png', metadata: { agent: { requestId: 'request' } } };
+  for (const own of [{ id: 'request', state: 'unknown' }, { id: 'later', state: 'completed' }]) {
+    const view = imageProgressView(round, [job], own);
+    assert.equal(view.props.className, 'agent-image-progress agent-image-progress-warning');
+    assert.match(view.props.children, /图片已恢复.*请求.*未知.*不会自动重发/);
+    assert.doesNotMatch(view.props.children, /图片结果未知/);
+  }
+  for (const [changes, records, request] of [
+    [{ localRecovery: { state: 'recovered', requestId: 'other' } }, [job]],
+    [{ localRecovery: { state: 'blocked', requestId: 'request' } }, [job]],
+    [{}, [{ ...job, metadata: { agent: { requestId: 'other' } } }]],
+    [{}, [{ ...job, result_path: null }]], [{}, []],
+    [{}, [{ ...job, metadata: { ...job.metadata, failure: { outcomeUnknown: true } } }]],
+    [{}, [job], { id: 'request', state: 'stopped', stopRequested: true }],
+    [{ resultSummary: { ...round.resultSummary, imageJobsCreated: 2 } }, [job]],
+    [{ responseOutput: [{ type: 'image_generation_call', id: 'unresolved' }] }, [job]],
+  ]) {
+    const view = imageProgressView({ ...round, ...changes }, records, request);
+    assert.match(view.props.children, /图片结果未知.*不会自动重发/);
+  }
+});
+
 test('image progress counts actual tasks once and completed image tools have no visible technical bar', () => {
   assert.equal(typeof response.getAgentImageProgress, 'function');
   const statuses = ['succeeded', 'running'];

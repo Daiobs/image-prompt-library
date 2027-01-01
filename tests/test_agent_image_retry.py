@@ -620,6 +620,31 @@ def mock_native_client(monkeypatch, handler):
         **{**kwargs, 'transport': httpx.MockTransport(handler)}))
 
 
+@pytest.mark.parametrize('source', ['native'], indirect=True)
+def test_native_retry_deleted_owner_during_delivery_keeps_bytes_without_reviving_or_replaying(source, monkeypatch):
+    from backend.services.generation_result_recovery import validate_receipt
+    _, repo, _, _, image_calls = source
+    created = post(source).json()['job']
+    calls = []
+
+    def deliver(request):
+        calls.append(request.url.path)
+        repo.delete('conv', repo.request('req_1')['round_id'])
+        return httpx.Response(200, json={'id': 'reply', 'status': 'completed', 'output': [
+            {'id': 'call', 'type': 'image_generation_call', 'status': 'completed',
+             'result': base64.b64encode(image_bytes('green')).decode()}]})
+
+    mock_native_client(monkeypatch, deliver)
+    _run_provider_job(repo.library, created['id'], created['provider'])
+    job = repo.jobs.get_job(created['id'])
+    assert (repo.library / validate_receipt(repo.library, job)['result']['path']).read_bytes() == image_bytes('green')
+    assert not job.result_path and job.status == 'cancelled'
+    assert job.metadata['local_result_recovery']['state'] == 'blocked'
+    with pytest.raises(GenerationJobConflict):
+        _run_provider_job(repo.library, created['id'], created['provider'])
+    assert calls == ['/v1/responses'] and not image_calls
+
+
 @pytest.mark.parametrize('source', ['native', 'native_batch', 'native_mask'], indirect=True)
 @pytest.mark.parametrize('successful_source', [False, True])
 def test_retry_native_single_forced_tool_preserves_prompt_references_and_current_config(source, monkeypatch, successful_source):

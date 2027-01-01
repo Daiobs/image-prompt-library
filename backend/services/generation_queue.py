@@ -5,7 +5,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 from threading import BoundedSemaphore, RLock, Timer
+from typing import NamedTuple
 
+from backend.schemas import GenerationProviderQueueState
 from backend.services.agent_diagnostics import INTERRUPTED_BY_BACKEND_RESTART_ERROR
 from backend.services.generation_jobs import GenerationJobConflict, GenerationJobRepository, require_oauth_prompt
 from backend.services.openai_codex_native import (
@@ -32,6 +34,23 @@ _direct_futures: dict[str, set[Future]] = {}
 _closing: set[str] = set()
 _pause_timers: dict[tuple[str, str], Timer] = {}
 _provider_slots = BoundedSemaphore(MAX_CONCURRENT_GENERATION_JOBS)
+
+
+class _QueueSweep(NamedTuple):
+    repo: GenerationJobRepository
+    states: dict[str, GenerationProviderQueueState]
+    ready: dict[str, list[sqlite3.Row]]
+
+
+def _read_queues(library: Path, providers: list[str]) -> _QueueSweep:
+    """Select one set of eligible heads for this wake, while the queue lock is held."""
+    repo = GenerationJobRepository(library)
+    states = {state.provider: state for state in repo.list_provider_queue_states(providers)}
+    eligible = [provider for provider in providers if not states[provider].paused]
+    ready = repo.queued_provider_candidates(
+        eligible, limit=MAX_CONCURRENT_GENERATION_JOBS - len(_active), active_ids=_active
+    )
+    return _QueueSweep(repo, states, ready)
 
 
 def open_generation_queue(library_path: Path | str) -> None:
@@ -105,7 +124,7 @@ def enqueue_generation_jobs(library_path: Path | str, *, provider: str = CODEX_P
         _schedule_pause_wake(library, provider, QUEUE_RESUME_RETRY_SECONDS)
 
 
-def _start_queued_jobs(library: Path, provider: str) -> None:
+def _start_queued_jobs(library: Path, provider: str, *, sweep: _QueueSweep | None = None) -> None:
     """Start queued provider jobs up to the local concurrency cap.
 
     This is intentionally in-process/local-first. Queued jobs persist in SQLite; the
@@ -116,31 +135,35 @@ def _start_queued_jobs(library: Path, provider: str) -> None:
     with _lock:
         if key in _closing:
             return
-        repo = GenerationJobRepository(library)
-        state = repo.get_provider_queue_state(provider)
+        repo, states, ready = sweep or _read_queues(library, [provider])
+        available = MAX_CONCURRENT_GENERATION_JOBS - len(_active)
+        queued = ready.get(provider, [])
+        # A sibling can report a rate limit while we inspect candidates.
+        state = repo.get_provider_queue_state(provider) if queued and available > 0 else states[provider]
         if state.paused:
             _schedule_pause_wake(library, provider, state.retry_after_seconds)
             return
-        available = MAX_CONCURRENT_GENERATION_JOBS - len(_active)
+        if not queued:
+            # A different provider taking the final slot must not carry an
+            # already drained wave into this provider's next rate limit.
+            if state.backoff_seconds:
+                active_count = sum(active_provider == provider for active_provider in _active_providers.values())
+                repo.clear_provider_backoff_if_drained(provider, active_count=active_count)
+            return
         if available <= 0:
             return
-        queued = [job for job in repo.next_queued_provider_jobs(provider, limit=available + len(_active))
-                  if job.id not in _active and not job.metadata.get('local_result_recovery')][:available]
-        if not queued:
-            active_count = sum(active_provider == provider for active_provider in _active_providers.values())
-            repo.clear_provider_backoff_if_drained(provider, active_count=active_count)
-            return
         repo.mark_provider_wave_started(provider)
-        for job in queued:
-            _active.add(job.id)
-            _active_providers[job.id] = provider
+        for row in queued[:available]:
+            job_id = row["id"]
+            _active.add(job_id)
+            _active_providers[job_id] = provider
             try:
-                future = _executor.submit(_run_job_and_continue, library, job.id, provider)
+                future = _executor.submit(_run_job_and_continue, library, job_id, provider)
             except Exception:
-                _active.discard(job.id)
-                _active_providers.pop(job.id, None)
+                _active.discard(job_id)
+                _active_providers.pop(job_id, None)
                 raise
-            job_key = (key, job.id)
+            job_key = (key, job_id)
             _futures[job_key] = future
             future.add_done_callback(lambda done, key=job_key: _discard_cancelled_job(key, done))
 
@@ -252,16 +275,34 @@ def _schedule_pause_wake(library_path: Path, provider: str, delay_seconds: int) 
         timer.start()
 
 
-def _continue_generation_queue(library_path: Path, provider: str) -> None:
+def _continue_generation_queue(library_path: Path, provider: str, *, sweep: _QueueSweep | None = None) -> None:
     try:
-        enqueue_generation_jobs(library_path, provider=provider)
+        if sweep is None:
+            enqueue_generation_jobs(library_path, provider=provider)
+        else:
+            _start_queued_jobs(library_path, provider, sweep=sweep)
     except (OSError, sqlite3.Error):
         _schedule_pause_wake(library_path, provider, QUEUE_RESUME_RETRY_SECONDS)
 
 
 def _continue_automated_generation_queues(library_path: Path, *, completed_provider: str) -> None:
-    providers = sorted(AUTOMATED_PROVIDER_IDS - {completed_provider})
+    try:
+        sweep = _read_queues(library_path, sorted(AUTOMATED_PROVIDER_IDS))
+    except (OSError, sqlite3.Error):
+        for provider in AUTOMATED_PROVIDER_IDS:
+            _schedule_pause_wake(library_path, provider, QUEUE_RESUME_RETRY_SECONDS)
+        return
+    # A fixed alphabetical order starves a third provider if the first two
+    # keep feeding each other. Prefer fewer occupied slots, then older work.
+    occupied = list(_active_providers.values())
+
+    def priority(provider):
+        jobs = sweep.ready.get(provider)
+        return (occupied.count(provider), jobs[0]["created_at"] if jobs else "",
+                jobs[0]["rowid"] if jobs else 0, provider)
+
+    providers = sorted(AUTOMATED_PROVIDER_IDS - {completed_provider}, key=priority)
     if completed_provider in AUTOMATED_PROVIDER_IDS:
         providers.append(completed_provider)
     for provider in providers:
-        _continue_generation_queue(library_path, provider)
+        _continue_generation_queue(library_path, provider, sweep=sweep)

@@ -92,44 +92,86 @@ test('closing or switching away detaches an active stream and does not mutate th
   assert.equal(h.timers.size, 0);
 });
 
+const compileHook = async path => ts.transpileModule(await readFile(new URL(path, import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+const hookCode = await compileHook('../frontend/src/components/agent/useAgentRunState.ts');
+const submissionCode = await compileHook('../frontend/src/utils/playground/agentSubmission.ts');
+const blocksCode = await compileHook('../frontend/src/utils/playground/agentAssistantBlocks.ts');
+const evaluate = (code, deps, globals = {}) => { const module = { exports: {} }; new Function('require', 'module', 'exports', ...Object.keys(globals), code)(name => { assert.ok(name in deps, `unmocked dependency ${name}`); return deps[name]; }, module, module.exports, ...Object.values(globals)); return module.exports; };
+class AgentApiError extends Error { constructor(status, code, message) { super(message); this.status = status; this.code = code; } }
+function runStateHarness({ api, storage, watchAgentRequest, onAccepted, onJobsChanged, timers = {} }) {
+  const slots = [], effects = [];
+  const globals = { ...timers, localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) }, window: { addEventListener() {}, removeEventListener() {} } };
+  let cursor = 0, dirty = false, current;
+  const hooks = {
+    useState(value) { const index = cursor++; if (!(index in slots)) slots[index] = typeof value === 'function' ? value() : value; return [slots[index], next => { slots[index] = typeof next === 'function' ? next(slots[index]) : next; dirty = true; }]; },
+    useRef(value) { const index = cursor++; return slots[index] ||= { current: value }; },
+    useEffect(effect, deps) { const index = cursor++, old = slots[index]; if (!old || deps.some((value, offset) => !Object.is(value, old.deps[offset]))) { slots[index] = { deps }; effects.push(() => { old?.cleanup?.(); slots[index].cleanup = effect(); }); } },
+    useMemo(fn, deps) { const index = cursor++, old = slots[index]; if (!old || deps.some((value, offset) => !Object.is(value, old.deps[offset]))) slots[index] = { value: fn(), deps }; return slots[index].value; },
+    useCallback(fn, deps) { return hooks.useMemo(() => fn, deps); },
+  };
+  const submission = evaluate(submissionCode, {}, globals), blocks = evaluate(blocksCode, {});
+  const { useAgentRunState } = evaluate(hookCode, { react: hooks, '../../api/agentClient': { AgentApiError, agentApi: api, watchAgentRequest }, '../../utils/playground/agentAssistantBlocks': blocks, '../../utils/playground/agentSubmission': submission, '../../utils/localPreferences': { readLocalPreferences: () => ({}) } }, globals);
+  const render = () => { cursor = 0; dirty = false; current = useAgentRunState({ active: true, useStream: false, onSummary() {}, onAccepted, onSelection() {}, onJobsChanged }); effects.splice(0).forEach(effect => effect()); };
+  const flush = async () => { for (let index = 0; index < 25; index++) { if (dirty) render(); await Promise.resolve(); } };
+  return { render, flush, get state() { return current; }, close() { slots.forEach(slot => slot?.cleanup?.()); } };
+}
+
 test('production run-state refreshes task and branch conflicts with GET only while preserving draft and unknown-result journaling', async () => {
-  const compileHook = async path => ts.transpileModule(await readFile(new URL(path, import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-  const hookCode = await compileHook('../frontend/src/components/agent/useAgentRunState.ts');
-  const submissionCode = await compileHook('../frontend/src/utils/playground/agentSubmission.ts');
-  const blocksCode = await compileHook('../frontend/src/utils/playground/agentAssistantBlocks.ts');
-  const evaluate = (code, deps, globals = {}) => { const module = { exports: {} }; new Function('require', 'module', 'exports', ...Object.keys(globals), code)(name => { assert.ok(name in deps, `unmocked dependency ${name}`); return deps[name]; }, module, module.exports, ...Object.values(globals)); return module.exports; };
   for (const failure of ['revision_conflict', 'task_revision_conflict', 'task_branch_conflict', 'unknown_network']) {
-    const slots = [], effects = [], posts = [], reads = [], accepted = [];
+    const posts = [], reads = [], accepted = [];
     const rawDraft = JSON.stringify({ conversation: { text: '  保留新草稿\r\n', refs: [{ reference: { kind: 'upload', uploadId: 'draft-image' }, label: '图', url: '/image.png' }] } });
     const storage = new Map([['ipl.agent.active-conversation', 'conversation'], ['ipl.agent.drafts.v1', rawDraft]]);
-    const globals = { localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) }, window: { addEventListener() {}, removeEventListener() {} } };
-    let cursor = 0, dirty = false, current;
-    const hooks = {
-      useState(value) { const index = cursor++; if (!(index in slots)) slots[index] = typeof value === 'function' ? value() : value; return [slots[index], next => { slots[index] = typeof next === 'function' ? next(slots[index]) : next; dirty = true; }]; },
-      useRef(value) { const index = cursor++; return slots[index] ||= { current: value }; },
-      useEffect(effect, deps) { const index = cursor++, old = slots[index]; if (!old || deps.some((value, offset) => !Object.is(value, old.deps[offset]))) { slots[index] = { deps }; effects.push(() => { old?.cleanup?.(); slots[index].cleanup = effect(); }); } },
-      useCallback(fn, deps) { const index = cursor++, old = slots[index]; if (!old || deps.some((value, offset) => !Object.is(value, old.deps[offset]))) slots[index] = { value: fn, deps }; return slots[index].value; },
-    };
-    class AgentApiError extends Error { constructor(status, code, message) { super(message); this.status = status; this.code = code; } }
     const initial = snapshot(1, 'completed'), latest = { ...snapshot(20, 'completed'), taskContext: { taskId: 'updated-task', revision: 7 } };
     const api = { conversation: async id => { reads.push(id); return reads.length === 1 ? initial : latest; }, submit: async (id, payload) => { posts.push({ id, payload }); if (failure === 'unknown_network') throw new TypeError('lost response'); throw new AgentApiError(409, failure, 'internal revision 19: 重新读取任务状态'); } };
-    const submission = evaluate(submissionCode, {}, globals), blocks = evaluate(blocksCode, {});
-    const { useAgentRunState } = evaluate(hookCode, { react: hooks, '../../api/agentClient': { AgentApiError, agentApi: api, watchAgentRequest: () => { throw Error('completed requests must not attach a stream'); } }, '../../utils/playground/agentAssistantBlocks': blocks, '../../utils/playground/agentSubmission': submission, '../../utils/localPreferences': { readLocalPreferences: () => ({}) } }, globals);
-    const render = () => { cursor = 0; dirty = false; current = useAgentRunState({ active: true, useStream: false, onSummary() {}, onAccepted: entry => accepted.push(entry), onSelection() {} }); effects.splice(0).forEach(effect => effect()); };
-    const flush = async () => { for (let index = 0; index < 25; index++) { if (dirty) render(); await Promise.resolve(); } };
-    render(); await flush(); assert.equal(current.current.revision, 1);
+    const h = runStateHarness({ api, storage, onAccepted: entry => accepted.push(entry),
+      watchAgentRequest: () => { throw Error('completed requests must not attach a stream'); } });
+    h.render(); await h.flush(); assert.equal(h.state.current.revision, 1);
     const payload = { requestId: `frozen-${failure}`, expectedRevision: 1, parentRoundId: 'round', prompt: '  Exact request\r\n', refs: [{ kind: 'upload', uploadId: 'request-image' }], params: { size: 'auto', quality: 'auto' }, origin: 'send', authorization: { scope: 'this_request', allowImageGeneration: false, allowWebSearch: false, maxImageJobs: 0, maxToolRounds: 5 } };
-    await current.submitPrepared(async () => ({ entry: { conversationId: 'conversation', payload }, boundary: { conversationId: 'conversation', draft: 0, authorization: { images: 0, search: 0 } } })); await flush();
+    await h.state.submitPrepared(async () => ({ entry: { conversationId: 'conversation', payload }, boundary: { conversationId: 'conversation', draft: 0, authorization: { images: 0, search: 0 } } })); await h.flush();
     assert.equal(posts.length, 1); assert.deepEqual(posts[0], { id: 'conversation', payload }); assert.deepEqual(accepted, []); assert.equal(storage.get('ipl.agent.drafts.v1'), rawDraft);
     if (failure === 'unknown_network') {
-      assert.equal(reads.length, 1); assert.equal(current.current.revision, 1); assert.equal(current.pending.length, 1);
-      assert.deepEqual(current.pending[0].payload, payload); assert.match(current.error, /提交结果不确定/);
+      assert.equal(reads.length, 1); assert.equal(h.state.current.revision, 1); assert.equal(h.state.pending.length, 1);
+      assert.deepEqual(h.state.pending[0].payload, payload); assert.match(h.state.error, /提交结果不确定/);
     } else {
-      assert.equal(reads.length, 2); assert.deepEqual(reads, ['conversation', 'conversation']); assert.equal(current.current.revision, 20); assert.equal(current.current.taskContext.taskId, 'updated-task'); assert.equal(current.pending.length, 0);
-      assert.match(current.error, /已尝试读取最新状态/); assert.match(current.error, /草稿与附件保留/); assert.doesNotMatch(current.error, /revision|重新读取任务状态|task_branch|task_revision/);
+      assert.equal(reads.length, 2); assert.deepEqual(reads, ['conversation', 'conversation']); assert.equal(h.state.current.revision, 20); assert.equal(h.state.current.taskContext.taskId, 'updated-task'); assert.equal(h.state.pending.length, 0);
+      assert.match(h.state.error, /已尝试读取最新状态/); assert.match(h.state.error, /草稿与附件保留/); assert.doesNotMatch(h.state.error, /revision|重新读取任务状态|task_branch|task_revision/);
     }
-    slots.forEach(slot => slot?.cleanup?.());
+    h.close();
   }
+});
+
+test('text updates skip historical retry scans while terminal requests still poll eligible retries', async t => {
+  let emit, changes = 0, statusReads = 0, roundReads = 0;
+  const timers = new Map();
+  const start = snapshot(1);
+  start.jobs = [{ id: 'legacy', get status() { statusReads++; return 'running'; } }];
+  start.conversation.rounds[0] = { ...start.conversation.rounds[0], get retryTaskIds() { roundReads++; return ['legacy']; } };
+  const h = runStateHarness({
+    api: { conversation: async () => start }, storage: new Map([['ipl.agent.active-conversation', 'conversation']]),
+    watchAgentRequest: (_, next) => { emit = next; return () => {}; },
+    onJobsChanged: () => changes++,
+    timers: { setTimeout(fn, delay) { timers.set(fn, delay); return fn; }, clearTimeout(fn) { timers.delete(fn); } },
+  });
+  t.after(h.close);
+  h.render(); await h.flush();
+  statusReads = roundReads = 0;
+  emit({ ...start, revision: 2 }); await h.flush();
+  h.render();
+  assert.deepEqual({ statusReads, roundReads, changes }, { statusReads: 0, roundReads: 0, changes: 0 });
+  assert.equal(timers.size, 0);
+  const terminal = { ...start, revision: 3, request: { ...start.request, state: 'completed' } };
+  emit(terminal); await h.flush();
+  assert.deepEqual([...timers.values()], [1500]);
+  const prior = [statusReads, roundReads];
+  h.render();
+  assert.deepEqual([statusReads, roundReads], prior);
+  const applyJobs = async jobs => { h.state.applySnapshot({ ...terminal, jobs }); await h.flush(); };
+  await applyJobs([{ id: 'legacy', status: 'running', metadata: { retry_lineage_blocked: true } }]);
+  assert.equal(timers.size, 0);
+  await applyJobs([{ id: 'recent', status: 'queued', metadata: { agentRetry: {} } }]);
+  assert.deepEqual([...timers.values()], [1500]);
+  await applyJobs([{ id: 'recent', status: 'succeeded', metadata: { agentRetry: {} } }]);
+  assert.equal(timers.size, 0);
 });
 
 
@@ -209,6 +251,43 @@ test('oversized initial views omit a baseline and accept fallback without an SSE
   assert.equal(h.updates.length, 1); assert.equal(h.reads.length, 1); assert.equal(h.streams.length, 1);
   assert.equal([...h.timers.values()].some(timer => timer.ms === 100), false);
   h.reads[0].resolve(snapshot(2, 'completed')); await h.flush(); assert.equal(h.updates.length, 2); h.close();
+});
+
+test('text patches keep full media arrays and changed rows merge by ID across different stream order', () => {
+  const h = harness(), value = initial();
+  value.jobs = ['old', 'z', 'a'].map(id => ({ id, status: 'running', result_path: null }));
+  value.images = value.jobs.map(job => ({ id: 'output_' + job.id, status: 'pending' }));
+  // The snapshot uses first reference order. The stream contains just this round, sorted by ID.
+  value.stream.view.jobs = [value.jobs[2], value.jobs[1]];
+  value.stream.view.images = [value.images[2], value.images[1]];
+  const stream = h.streams[0];
+  stream.emit('snapshot', value);
+  stream.emit('patch', patch(1, [append(0, '一')]));
+  const [before, text] = h.updates;
+  assert.equal(text.jobs, before.jobs);
+  assert.equal(text.images, before.images);
+  assert.equal(text.conversation.rounds, before.conversation.rounds);
+  assert.equal(text.conversation.messages[0].content, '一');
+  stream.emit('patch', patch(2, [{ op: 'replace', path: ['jobs', 0, 'status'], value: 'succeeded' }]));
+  const job = h.updates[2];
+  assert.equal(job.conversation.messages, text.conversation.messages);
+  assert.deepEqual(job.jobs.map(row => row.id), ['old', 'z', 'a']);
+  assert.equal(job.jobs[1], before.jobs[1]);
+  assert.equal(job.jobs[2].status, 'succeeded');
+  assert.equal(before.jobs[2].status, 'running');
+  assert.equal(job.images, before.images);
+  stream.emit('patch', patch(3, [{ op: 'replace', path: ['images', 0, 'status'], value: 'available' }]));
+  const image = h.updates[3];
+  assert.equal(image.jobs, job.jobs);
+  assert.equal(image.images[1], before.images[1]);
+  assert.equal(image.images[2].id, 'output_a');
+  assert.equal(image.images[2].status, 'available');
+  assert.equal(before.images[2].status, 'pending');
+  stream.emit('patch', patch(4, [append(1, '二')]));
+  assert.equal(h.updates[4].jobs, job.jobs);
+  assert.equal(h.updates[4].images, image.images);
+  assert.equal(h.reads.length, 0);
+  h.close();
 });
 
 test('preview replacement releases obsolete metadata while retaining historical image evidence', () => {

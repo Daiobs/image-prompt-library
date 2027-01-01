@@ -35,10 +35,16 @@ function viewValid(value: unknown, owner: Identity): value is AgentProgressView 
   if (!value.messages.every(message => record(message) && typeof message.id === 'string' && message.roundId === owner.roundId && typeof message.content === 'string')) return false;
   return [value.messages, value.images, value.jobs].every(rows => rows.every(row => record(row) && typeof row.id === 'string') && new Set(rows.map(row => row.id)).size === rows.length);
 }
-function mergeRows<T extends { id: string }>(previous: T[], changed: T[]): T[] {
-  const byId = new Map(changed.map(value => [value.id, value]));
+function mergeRows<T extends { id: string }>(previous: T[], changed: T[], baseline?: T[]): T[] {
+  // Patches copy only their path. Compare references within the stream, then
+  // match by ID because the full snapshot can have a different order.
+  if (changed === baseline) return previous;
+  const byId = new Map<string, T>();
+  changed.forEach((value, index) => { if (value !== baseline?.[index]) byId.set(value.id, value); });
+  if (!byId.size) return previous;
   const output = previous.map(value => { const next = byId.get(value.id); byId.delete(value.id); return next || value; });
-  return [...output, ...byId.values()];
+  for (const row of byId.values()) output.push(row);
+  return output;
 }
 function mergeView(snapshot: AgentSnapshot, view: AgentProgressView, previous: AgentProgressView): AgentSnapshot {
   const nextImages = new Set(view.images.map(image => image.id));
@@ -56,13 +62,14 @@ function mergeView(snapshot: AgentSnapshot, view: AgentProgressView, previous: A
   }
   const retainedImages = expiredPreviews.size ? snapshot.images.filter(image => !expiredPreviews.has(image.id) || protectedImages.has(image.id)) : snapshot.images;
   return { ...snapshot, revision: view.revision, conversation: { ...snapshot.conversation, ...view.conversation,
-    rounds: mergeRows(snapshot.conversation.rounds, [view.round]), messages: mergeRows(snapshot.conversation.messages, view.messages) },
+    rounds: view.round === previous.round ? snapshot.conversation.rounds : mergeRows(snapshot.conversation.rounds, [view.round]),
+    messages: mergeRows(snapshot.conversation.messages, view.messages, previous.messages) },
   request: view.request, editingTask: view.editingTask,
   // New streams carry the active task explicitly. An older bounded view may
   // omit these fields; omission must not erase a task from its full snapshot.
   ...(Object.hasOwn(view, 'taskContext') ? { taskContext: view.taskContext } : {}),
   ...(Object.hasOwn(view, 'contextMode') ? { contextMode: view.contextMode } : {}),
-  images: mergeRows(retainedImages, view.images), jobs: mergeRows(snapshot.jobs, view.jobs) };
+  images: mergeRows(retainedImages, view.images, previous.images), jobs: mergeRows(snapshot.jobs, view.jobs, previous.jobs) };
 }
 function patchValue(root: unknown, operation: Operation): unknown {
   if (!record(operation) || !Array.isArray(operation.path) || operation.path.length > 20 || !['replace', 'append'].includes(operation.op)) throw Error('Invalid patch');

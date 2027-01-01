@@ -67,9 +67,19 @@ export function getAgentImageProgress(round: AgentRound, tasks: GenerationJobRec
   const count = (statuses: string[]) => jobs.filter(job => job && statuses.includes(job.status)).length;
   const succeeded = count(['succeeded', 'accepted']), failed = count(['failed']), stopped = count(['cancelled']);
   const missing = jobs.some(job => !job);
-  const unknown = jobs.some(job => job?.status === 'unknown' || (job?.metadata?.failure as { outcomeUnknown?: boolean } | undefined)?.outcomeUnknown)
-    || own?.state === 'unknown' || round.resultSummary?.outcomeUnknown;
-  if (unknown) return { text: '图片结果未知；请先检查原请求状态，不会自动重发。', kind: 'warning' };
+  const jobUnknown = jobs.some(job => job?.status === 'unknown' || (job?.metadata?.failure as { outcomeUnknown?: boolean } | undefined)?.outcomeUnknown);
+  const summary = round.resultSummary;
+  if (jobUnknown || own?.state === 'unknown' || summary?.outcomeUnknown) {
+    // A local recovery proves the image, but cannot finish the original response.
+    const recovered = !jobUnknown && !own?.stopRequested && (!own || own.state === 'unknown')
+      && round.localRecovery?.state === 'recovered' && round.localRecovery.requestId === round.requestId
+      && summary?.requestState === 'unknown' && summary.imageJobsCreated === ids.length && summary.imageJobsSucceeded === ids.length
+      && succeeded > 0 && succeeded === ids.length
+      && jobs.every(job => job?.result_path && (job.metadata?.agent as { requestId?: string } | undefined)?.requestId === round.requestId)
+      && calls.every(call => jobs.some(job => job && matchesCall(job, call)));
+    return { text: recovered ? '图片已恢复，整轮请求的最终状态仍未知。请先核对原请求，不会自动重发。'
+      : '图片结果未知；请先检查原请求状态，不会自动重发。', kind: 'warning' };
+  }
   if (missing) return { text: '图片结果未知：部分图片记录不可用；请查看回答详情，不会自动重发。', kind: 'warning' };
   if (own?.stopRequested || own?.state === 'stop_requested' || own?.state === 'stopped') {
     return { text: own.upstreamMayContinue ? '已停止后续调用；已发出的图片请求可能仍在继续，请先检查原请求状态。' : `图片生成已停止${succeeded ? `，已保留 ${succeeded} 张结果` : ''}。`, kind: 'warning' };

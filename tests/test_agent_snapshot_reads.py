@@ -197,6 +197,58 @@ def test_history_marker_reads_only_the_conversation_index_and_detects_late_edits
     assert repo.progress_structure("live") != before
 
 
+def test_history_receipts_do_not_follow_frozen_transcript_pages(repo, monkeypatch):
+    parent = None
+    for index in range(6):
+        parent = add_round(repo, f"req-{index}", "Keep exact text 🙂", parent=parent)
+    repo.update("req-2", state="failed", outcome="unknown",
+                error={"code": "upstream_error", "message": "Uncertain result"})
+    expected = repo.snapshot("conversation")
+    with connect(repo.library) as conn:
+        conn.execute("UPDATE agent_requests SET history=?", (encoded(["x" * 524288]),))
+    _, queries, columns = trace_reads(monkeypatch)
+    for analyze in (False, True):
+        if analyze:
+            with connect(repo.library) as conn:
+                conn.execute("ANALYZE")
+        queries.clear()
+        assert repo.snapshot("conversation") == expected
+        assert ("agent_requests", "history") not in columns
+        statement, = [sql for sql in queries if "FROM agent_requests" in sql and "frozen" in sql]
+        with connect(repo.library) as conn:
+            plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + statement)]
+        assert any("COVERING INDEX idx_agent_request_snapshot" in detail for detail in plan), plan
+
+
+def test_live_receipts_use_the_index_with_or_without_statistics(repo, monkeypatch):
+    from backend.services.agent_execution import _read_active_status
+
+    repo.create_round("conversation", body(repo))
+    expected = repo.progress_view("request")
+    with connect(repo.library) as conn:
+        conn.execute("UPDATE agent_requests SET history=?", (encoded(["x" * 524288]),))
+    _, queries, columns = trace_reads(monkeypatch)
+    for analyze in (False, True):
+        with connect(repo.library) as conn:
+            if analyze:
+                conn.execute("ANALYZE")
+            queries.clear()
+            _read_active_status(conn, repo, "request", "conversation")
+            assert repo._request_for_update(conn, "request")["state"] == expected["request"]["state"]
+            assert repo.progress_view("request") == expected
+            assert repo.progress_token("request")[0][1] == expected["request"]["state"]
+            receipts = [sql for sql in queries if "FROM agent_requests" in sql and "stop_requested" in sql]
+            token, = [sql for sql in queries if "agent_rounds" in sql and "updated_at" in sql]
+            assert len(receipts) == 3
+            assert ("agent_requests", "history") not in columns
+            for sql in [*receipts, token]:
+                plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+                assert any("COVERING INDEX idx_agent_request_snapshot" in line for line in plan), plan
+            with pytest.raises(AgentError) as mismatch:
+                _read_active_status(conn, repo, "request", "unrelated")
+            assert mismatch.value.status == 404
+
+
 def test_progress_uses_the_same_recovery_marker_as_a_complete_snapshot(repo):
     repo.create_round("conversation", body(repo))
     repo.update("request", state="failed", outcome="known",

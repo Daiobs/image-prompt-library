@@ -7,17 +7,21 @@ writes and the existing Gallery adapter owns image assets.
 from __future__ import annotations
 
 import json
+import re
+import sqlite3
 from contextlib import contextmanager, suppress
 import httpx
 from backend.services.agent_repository import AgentError, encoded
 from backend.services.agent_diagnostics import response_rejected, safe_diagnostics
 
 MAX_RESPONSE_BYTES = 80 * 1024 * 1024
+_SSE_NEWLINE = re.compile(r"\r\n|\r|\n")
 
 
 @contextmanager
 def response_stream(client, *args, is_complete, text_provider=None, **kwargs):
     """A validated terminal receipt outranks subsequent transport teardown."""
+    pending = None
     try:
         if text_provider is not None:
             if len(args) != 2 or args[0] != 'POST':
@@ -26,8 +30,17 @@ def response_stream(client, *args, is_complete, text_provider=None, **kwargs):
         else:
             stream = client.stream(*args, **kwargs)
         with stream as response:
-            yield response
+            try:
+                yield response
+            except AgentError as exc:
+                # A second failure in stream.close() must not hide the
+                # recovery action for a result already retained on disk.
+                if exc.code == "local_result_pending":
+                    pending = exc
+                raise
     except httpx.TransportError:
+        if pending is not None:
+            raise pending from None
         if not is_complete():
             raise
 
@@ -57,56 +70,203 @@ def validate_response_payload(payload, *, require_completed=False, secrets=()):
     return payload
 
 
-def read_native_response(response, check_running, *, secrets=()):
-    """Read one bounded response without retrying or accepting partial images."""
+def _reject_partial_response(response):
+    # These POSTs never request a range. Check framing before either reader
+    # consumes bytes, even when a suffix could parse as a complete result.
+    if response.status_code == 206 or "content-range" in response.headers:
+        raise AgentError("upstream_outcome_unknown", "仅收到部分 Responses 数据；请核对原请求，不会自动重试。",
+                         diagnostics={"category": "incomplete_stream"})
+
+
+def _complete_body(response, size):
+    """On interruption never read ahead to see whether a JSON prefix was final."""
+    headers = response.headers
+    if (not 0 < size <= MAX_RESPONSE_BYTES or "transfer-encoding" in headers
+            or headers.get("content-encoding", "identity").lower() != "identity"):
+        return False
+    length = headers.get("content-length")
+    if length is not None:
+        if length.strip() != str(size):
+            return False
+        if response.num_bytes_downloaded == size:
+            return True
+    # Only a fully buffered HTTPX response can vouch for an unframed body.
+    with suppress(httpx.ResponseNotRead):
+        return response.is_closed and len(response.content) == size
+    return False
+
+
+def read_response_json(response, check_running, *, too_large, on_interrupted=None):
+    """Check every chunk, but protect an already delivered final before unwinding."""
+    _reject_partial_response(response)
     size = 0
-    if "text/event-stream" not in response.headers.get("content-type", ""):
-        chunks = []
+    chunks = []
+    try:
         for chunk in response.iter_bytes():
-            check_running()
             size += len(chunk)
             if size > MAX_RESPONSE_BYTES:
-                raise AgentError("upstream_error", "原生图片数据过大。")
+                raise AgentError("upstream_error", too_large)
             chunks.append(chunk)
-        return validate_response_payload(json.loads(b"".join(chunks)), require_completed=True, secrets=secrets)
+            check_running()
+    except (AgentError, sqlite3.Error, OSError, httpx.TransportError, httpx.StreamClosed):
+        if on_interrupted is not None and _complete_body(response, size):
+            try:
+                final = validate_response_payload(json.loads(b"".join(chunks)), require_completed=True)
+            except (ValueError, RecursionError):
+                pass  # Preserve the original stop/error for an invalid terminal.
+            else:
+                on_interrupted(final)
+        raise
+    return json.loads(b"".join(chunks))
 
-    data_lines, output = [], {}
 
-    def consume():
-        if not data_lines:
-            return None
-        data = "\n".join(data_lines)
-        data_lines.clear()
-        if data == "[DONE]":
-            return None
-        event = json.loads(data)
-        check_running()
+def _sse_batches(response, too_large):
+    """Yield an iterator of complete events per delivered chunk, with no lookahead.
+
+    HTTPX iter_lines() can fetch another chunk while draining its iterator.
+    Keeping framing here lets a stopped reader inspect only in-memory events.
+    """
+    size = 0
+    fragments, data_lines = [], []
+    event_id = None
+    previous_cr = False
+
+    def feed(text):
+        nonlocal size, previous_cr, event_id
+        start = int(previous_cr and text.startswith("\n"))
+        previous_cr = text.endswith("\r")
+        for end in _SSE_NEWLINE.finditer(text, start):
+            fragment = text[start:end.start()]
+            size += len(fragment.encode("utf-8"))
+            if size > MAX_RESPONSE_BYTES:
+                raise AgentError("upstream_error", too_large)
+            fragments.append(fragment)
+            start = end.end()
+            line = "".join(fragments)
+            fragments.clear()
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip(" "))
+            elif line.startswith("id:"):
+                event_id = line[3:].strip()
+            elif not line and data_lines:
+                data = "\n".join(data_lines)
+                data_lines.clear()
+                yield data, event_id
+                event_id = None
+        if start < len(text):
+            fragment = text[start:]
+            size += len(fragment.encode("utf-8"))
+            if size > MAX_RESPONSE_BYTES:
+                raise AgentError("upstream_error", too_large)
+            fragments.append(fragment)
+
+    for text in response.iter_text():
+        if text:
+            yield feed(text)
+    # Only a clean EOF may finish the last line without a blank separator.
+    yield feed("\n\n")
+
+
+def _completed_event(event, *, require_status):
+    payload = event.get("response")
+    # Only the interactive Responses path accepts the event type as finality
+    # for a gateway which omitted status. Forced single-image calls stay strict.
+    if not require_status and isinstance(payload, dict) and "status" not in payload:
+        return {**payload, "status": "completed"}
+    return payload
+
+
+def _buffered_final(event, rest, known_items, *, require_status):
+    """Inspect the current batch only. A tool output alone is never a terminal."""
+    items = dict(known_items)
+    try:
+        while True:
+            if not isinstance(event, dict):
+                return None
+            kind = event.get("type")
+            if kind in {"error", "response.failed", "response.incomplete", "response.cancelled"}:
+                return None
+            if kind == "response.output_item.done":
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("id"):
+                    items[item["id"]] = item
+            if kind == "response.completed":
+                payload = validate_response_payload(_completed_event(event, require_status=require_status),
+                                                    require_completed=True)
+                return payload if "output" in payload else {**payload, "output": list(items.values())}
+            raw, _ = next(rest)
+            event = json.loads(raw)
+    except (StopIteration, TypeError, ValueError, RecursionError):
+        return None
+
+
+def read_sse_terminal(response, check_running, on_progress, *, too_large, known_items, on_interrupted, require_status):
+    """Handle progress and its stop checks before leaving the delivered batch."""
+    _reject_partial_response(response)
+    for batch in _sse_batches(response, too_large):
+        checked = False
+        for raw, event_id in batch:
+            if raw == "[DONE]":
+                continue
+            event = json.loads(raw)
+            if not isinstance(event, dict):
+                raise AgentError("upstream_outcome_unknown", "Responses 事件格式无效，无法确认最终结果。")
+            if event.get("type") == "response.completed":
+                return _completed_event(event, require_status=require_status)
+            try:
+                check_running()
+                checked = True
+                on_progress(event, event_id)
+            except (AgentError, sqlite3.Error, OSError) as exc:
+                # A stop can land after the first check but before a
+                # progress job is created. Never read the next chunk or
+                # reinterpret a refusal, invalid input or budget failure.
+                if isinstance(exc, AgentError) and exc.code not in {"stopped", "interrupted", "not_found"}:
+                    raise
+                if on_interrupted is not None:
+                    final = _buffered_final(event, batch, known_items, require_status=require_status)
+                    if final is not None:
+                        on_interrupted(final)
+                raise
+        if not checked:
+            # A partial line or a heartbeat may be all the transport delivered.
+            # Check before asking it to block again, without draining a prefix.
+            check_running()
+    message = ("原生图片流已断开，未收到最终结果；不会自动重试。" if require_status else
+               "Responses 流已断开，未收到最终结果；不会自动重试。")
+    raise AgentError("upstream_outcome_unknown", message)
+
+
+def read_native_response(response, check_running, *, secrets=(), on_interrupted=None):
+    """Read one bounded response without retrying or accepting partial images."""
+    if "text/event-stream" not in response.headers.get("content-type", ""):
+        payload = read_response_json(response, check_running, too_large="原生图片数据过大。",
+                                     on_interrupted=on_interrupted)
+        return validate_response_payload(payload, require_completed=True, secrets=secrets)
+
+    output = {}
+
+    def record_progress(event, _):
         kind = event.get("type")
-        if kind in {"error", "response.failed", "response.incomplete"}:
+        if kind in {"error", "response.failed", "response.incomplete", "response.cancelled"}:
             source = event.get('response') if isinstance(event.get('response'), dict) else event
             raise response_failure(source, event_type=kind, secrets=secrets)
         if kind == "response.output_item.done":
             item = event.get("item")
             if isinstance(item, dict) and item.get("id"):
                 output[item["id"]] = item
-        if kind == "response.completed":
-            payload = validate_response_payload(event.get("response"), require_completed=True, secrets=secrets)
-            return payload if "output" in payload else {**payload, "output": list(output.values())}
-        return None
 
-    for line in response.iter_lines():
-        size += len(line.encode("utf-8"))
-        if size > MAX_RESPONSE_BYTES:
-            raise AgentError("upstream_error", "原生图片数据过大。")
-        if not line:
-            payload = consume()
-            if payload is not None:
-                return payload
-        elif line.startswith("data:"):
-            data_lines.append(line[5:].lstrip(" "))
-    payload = consume()
-    if payload is None:
-        raise AgentError("upstream_outcome_unknown", "原生图片流已断开，未收到最终结果；不会自动重试。")
+    final = read_sse_terminal(response, check_running, record_progress, too_large="原生图片数据过大。",
+                              known_items=output, on_interrupted=on_interrupted, require_status=True)
+    payload = validate_response_payload(final, require_completed=True, secrets=secrets)
+    if "output" not in payload:
+        payload = {**payload, "output": list(output.values())}
+    try:
+        check_running()
+    except (AgentError, sqlite3.Error, OSError):
+        if on_interrupted is not None:
+            on_interrupted(payload)
+        raise
     return payload
 
 

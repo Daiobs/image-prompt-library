@@ -126,9 +126,9 @@ def test_progress_stream_coalesces_changes_heartbeats_and_closes_on_terminal(mon
     class Repository:
         reads = 0
         snapshots = 0
-        def progress_token(self, _request_id):
+        def progress_markers(self, _request_id):
             self.reads += 1
-            return 1 if self.reads == 1 else 2
+            return (1 if self.reads == 1 else 2), 'stable'
         def snapshot(self, **_kwargs):
             self.snapshots += 1
             pytest.fail('Normal progress assembled full history')
@@ -186,10 +186,10 @@ def test_progress_reads_leave_event_loop_responsive_and_support_cancellation(mon
     class Repository:
         def progress_structure(self, _request_id):
             return 'stable'
-        def progress_token(self, _request_id):
+        def progress_markers(self, _request_id):
             started.set()
             assert released.wait(2), "Progress database read blocked the event loop"
-            return 1
+            return 1, 'stable'
     async def observe():
         stream = routes.progress_events(Request(), Repository(), "req", 1, small_snapshot())
         await anext(stream)

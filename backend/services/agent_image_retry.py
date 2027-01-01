@@ -1,15 +1,13 @@
 """Explicit image-only retries using the existing generation queue and snapshots."""
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
-from io import BytesIO
+from contextlib import suppress
 from pathlib import Path
 from typing import Literal
 
 import httpx
-from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.agent_schemas import AgentImageConfig, AgentParams
@@ -372,7 +370,7 @@ def run_agent_image_retry(library, job_id):
 def _run_native_retry(library, job, profile):
     """One forced Responses image tool call; no Agent planning or old turn replay."""
     from backend.services.agent_execution import (
-        exception_diagnostics, native_image_parameters, read_native_response,
+        decode_native_image, exception_diagnostics, native_image_parameters, read_native_response, retain_native_single,
         redact, response_stream, safe_http_failure,
     )
     jobs = GenerationJobRepository(library)
@@ -438,7 +436,9 @@ def _run_native_retry(library, job, profile):
                                  headers={'Authorization': 'Bearer ' + profile['api_key']}, json=body) as response:
                 if not response.is_success:
                     raise AgentError('upstream_error', f'原生图片接口返回 HTTP {response.status_code}。', diagnostics=safe_http_failure(response))
-                payload = read_native_response(response, check_owner)
+                payload = read_native_response(response, check_owner,
+                    secrets=(profile['api_key'], job.edited_prompt_text or job.prompt_text),
+                    on_interrupted=lambda final: retain_native_single(jobs, job, final))
                 provider_ms = timing.elapsed(provider_started)
         result_started = timing.monotonic()
         images = [item for item in payload.get('output', []) if isinstance(item, dict) and item.get('type') == 'image_generation_call']
@@ -455,18 +455,7 @@ def _run_native_retry(library, job, profile):
             raise AgentError('upstream_error', '原生图像工具明确返回失败。', diagnostics={'error': images[0].get('error')})
         if len(images) != 1 or images[0].get('status') != 'completed' or not images[0].get('result'):
             raise AgentError('upstream_error', '原生单图重试未返回恰好一张完整图片。')
-        value = images[0]['result']
-        if isinstance(value, dict):
-            value = next((value[k] for k in ('b64_json', 'base64', 'image', 'data') if isinstance(value.get(k), str)), None)
-        try:
-            if not isinstance(value, str) or not value:
-                raise ValueError('missing image bytes')
-            data = base64.b64decode(value.split(',', 1)[-1] if value.startswith('data:') else value, validate=True)
-            with Image.open(BytesIO(data)) as image:
-                image.verify()
-                extension = {'PNG': 'png', 'JPEG': 'jpg', 'WEBP': 'webp'}.get(image.format, 'png')
-        except (ValueError, OSError):
-            raise AgentError('upstream_error', '原生图片结果无法解码。') from None
+        data, extension = decode_native_image(images[0])
         revised = redact(images[0].get('revised_prompt'), [profile['api_key']])
         jobs.stage_result(job.id, data, 'native.' + extension, {'provider': 'agent_native_batch',
             'requested': {k: v for k, v in image_tool.items() if k not in {'type', 'action', 'input_image_mask'}},
@@ -477,6 +466,14 @@ def _run_native_retry(library, job, profile):
         return jobs.get_job(job.id)
     except Exception as exc:
         if jobs.local_result_recovery(job.id) is not None:
+            # Deletion can race the last read or the later registration. A
+            # retained retry must not stay "running" or invite recovery into
+            # the deleted owner. cancel_job never overwrites terminal jobs.
+            try:
+                check_owner()
+            except AgentError:
+                with suppress(GenerationJobConflict):
+                    jobs.cancel_job(job.id)
             return jobs.get_job(job.id)
         if claimed and jobs.get_job(job.id).status == 'running':
             missing_reference = isinstance(exc, AgentError) and exc.code == 'reference_missing'

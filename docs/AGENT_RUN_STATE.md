@@ -43,8 +43,8 @@ The 4 MiB limit is not a Python heap bound: temporary projections, serialized ou
 ## Recovery and consistency
 
 - Each connection owns its epoch and sequence. Closing one observer does not affect execution or another observer.
-- The server captures change markers before assembling projections. Writes during projection remain visible on the next observation.
-- Before publishing an initial terminal snapshot, the server rechecks token and structure markers. An already committed safe resume produces `resync` instead of an obsolete terminal snapshot. Terminal limited views also recheck their token before publication.
+- The server reads both change markers in one short SQLite transaction before assembly. Writes during projection remain visible on the next observation.
+- Full snapshots and patches are encoded in workers. The server rechecks the markers after encoding a terminal frame. A safe resume that raced the initial snapshot triggers `resync`. When a terminal patch loses that race, the next patch still starts at the browser's last published sequence.
 - Every saved round advances its request observation marker monotonically, including two commits within one wall-clock millisecond. Concurrent late diagnostics from an old round cannot be hidden by a new current-round update.
 - A branch, title, editing-task, historical request or historical job structural change emits `resync`. The browser opens another read-only event GET; after two reconnects it uses read-only GET polling.
 - `fallback` selects GET polling directly, including view/patch overflow and unavailable observations. Polling never replays submission or recovery POSTs.
@@ -54,7 +54,10 @@ The 4 MiB limit is not a Python heap bound: temporary projections, serialized ou
 - Structured failure details travel with the public round/job view. A recognized HTTP 413 reports a request-size rejection even when the gateway supplies no usable JSON body. A bounded, sanitized provider explanation may supplement safe codes and moderation fields. Only a verified local pre-dispatch failure can claim that no upstream request was submitted; a provider message cannot establish that fact.
 - Normal job discard/accept/delete paths are reflected in job markers and explicit image status. Direct external filesystem deletion does not update database markers; historical image availability refreshes on a subsequent full GET.
 
-Implementation entry points: `backend/services/agent_progress.py`, `AgentRepository.progress_view/progress_structure/progress_token`, `backend/routers/agent.py`, `frontend/src/api/agentProgress.ts`, and `frontend/src/components/agent/useAgentRunState.ts`.
+The route in `backend/routers/agent.py` combines `AgentRepository.progress_markers`
+and `AgentRepository.progress_view` with `backend/services/agent_progress.py`.
+The browser applies events in `frontend/src/api/agentProgress.ts` and
+`frontend/src/components/agent/useAgentRunState.ts`.
 
 ## Reading long conversations
 
@@ -71,17 +74,26 @@ history. It still checks the branch and history before and after projecting
 an update. The count of historical markers grows with the conversation.
 The first snapshot still includes the full visible conversation.
 
+Migration `022_agent_request_snapshot.sql` adds an index for historical
+request receipts. In each request record, the state, usage, error and other
+receipt fields follow the frozen transcript. The snapshot reads them from
+the index, then looks up the original row for the earlier request fields.
+The index contains no request body, frozen configuration or transcript.
+An edit, stop or recovery updates the receipt in the same SQLite transaction.
+Both this index and the smaller 021 progress index are kept on upgrade.
+
 Before upgrading an existing installation, stop the application and create
 and verify a complete backup with the previous version. Keep that backup and
-the old application together. Building this index reads existing requests
-once and needs additional disk space. The migration leaves request contents,
+the old application together. Building each new index reads existing requests
+once and needs additional disk space. Both migrations leave request contents,
 media and task identities intact. The older archive reader rejects an unknown
 migration ledger. Use the matching version when restoring a backup.
 
-The response reader checks live request state on each chunk without decoding
-the frozen transcript. A stop also wins against a preview already parsed but
-waiting for the write lock. Timing, usage and the recovery of an already
-obtained result remain separate from the displayed answer.
+The response reader reuses a connection while checking live state. No SQLite
+read transaction spans the wait for more provider bytes. A stop also wins
+against a preview that has been parsed and is waiting for the write lock.
+Timing, usage and the recovery of an already obtained result remain separate
+from the displayed answer.
 
 ## Reproduce the offline benchmark
 

@@ -221,7 +221,7 @@ export default function App() {
     const requestId = libraryTotalRequestRef.current + 1;
     libraryTotalRequestRef.current = requestId;
     try {
-      const result = await api.items({ limit: 1 });
+      const result = await api.items({ limit: 0 });
       if (libraryTotalRequestRef.current === requestId) setLibraryTotal(result.total);
     } catch {
       // Preserve the last known total when a background refresh fails.

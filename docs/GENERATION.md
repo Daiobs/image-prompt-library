@@ -126,6 +126,11 @@ The composer can show the sanitized provider error under **Provider details** as
 
 The local queue runs up to ten generation jobs at once across all providers combined. Additional jobs wait in the Work queue. Provider rate limits can reduce actual concurrency.
 
+When a slot opens, the queue gives other eligible providers a chance before
+refilling the same provider. It considers current occupancy and the age of
+each provider's oldest eligible job. A task awaiting local result recovery
+keeps its original identity and does not block later eligible work.
+
 The Codex and Grok OAuth queues pause on a reported rate limit and later resume untouched jobs. API-key connections currently have no per-connection cooldown. Other queued jobs on that connection can still be submitted after an HTTP 429. A failed job is never automatically resent. Normal OAuth renewal happens in the background. Reconnect only when the app asks for authorization.
 
 ### Observed Grok output sizes (2026-08-30)

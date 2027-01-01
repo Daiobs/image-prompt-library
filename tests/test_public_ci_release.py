@@ -83,6 +83,7 @@ def test_ci_parallel_suites_keep_coverage_and_required_checks():
     data = windows.split("if: matrix.suite == 'data-network'")[1].split("if: matrix.suite == 'smoke'")[0]
     portable = re.findall(r"^          (tests/\S+)$", jobs["macos-backup-restore"], re.M)
     assert "tests/test_library_archives.py" in portable
+    assert "tests/test_library_restore_publication.py" in portable
     assert "tests/test_native_recovery_archives.py" in portable
     assert sorted(re.findall(r"^          (tests/\S+)$", data, re.M)) == sorted(portable + [
         "tests/test_openai_codex_native.py::test_codex_native_rejects_real_result_root_junction_before_provider_call",

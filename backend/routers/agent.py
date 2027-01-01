@@ -1,8 +1,10 @@
 import asyncio
 import sqlite3
 import time
+from copy import copy
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -44,9 +46,20 @@ def create_conversation(payload: AgentConversationCreate, request: Request):
     return repo(request).create_conversation(payload)
 
 
+def _snapshot_response(snapshot):
+    # Public snapshots already contain JSON values. Encode in the sync route's
+    # worker, avoiding a second traversal on the event loop for large chats.
+    response = JSONResponse(snapshot)
+    # Preserve FastAPI's default nested _sa* key filtering for legacy metadata.
+    # A matching string value just selects the slower, equivalent encoder.
+    if b'"_sa' in response.body:
+        return JSONResponse(jsonable_encoder(snapshot))
+    return response
+
+
 @router.get("/conversations/{conversation_id}")
 def get_conversation(conversation_id: str, request: Request):
-    return repo(request).snapshot(conversation_id)
+    return _snapshot_response(repo(request).snapshot(conversation_id))
 
 
 @router.patch("/conversations/{conversation_id}")
@@ -93,32 +106,51 @@ def delete_round(conversation_id: str, round_id: str, request: Request):
 
 @router.get("/requests/{request_id}")
 def get_request(request_id: str, request: Request):
-    return repo(request).snapshot(request_id=request_id)
+    return _snapshot_response(repo(request).snapshot(request_id=request_id))
+
+
+def _initial_frame(snapshot):
+    """Encode the full history off the event loop, before the final marker check."""
+    session = ProgressSession(snapshot)
+    frame = 'event: snapshot\nid: ' + session.identity['epoch'] + ':0\ndata: ' + encoded(session.initial(snapshot)) + '\n\n'
+    return session, frame
+
+
+def _pending_update(repository, request_id, session):
+    """Prepare a patch without advancing the browser's last published cursor."""
+    view = repository.progress_view(request_id)
+    # patch replaces the cursor and view, never mutating the previous view.
+    # A shallow copy avoids copying messages and keeps a rejected patch local.
+    pending = copy(session)
+    patch = pending.patch(view)
+    frame = None
+    if patch:
+        frame = f"event: patch\nid: {pending.identity['epoch']}:{pending.sequence}\ndata: {encoded(patch)}\n\n"
+    return pending, frame, view['request']['state'] not in ACTIVE_STATES
 
 
 async def progress_events(request, repository, request_id, token, snapshot, structure=None):
     """Observe durable progress only; retain one bounded current-round view."""
     if structure is None:
         structure = await run_in_threadpool(repository.progress_structure, request_id)
-    session = ProgressSession(snapshot)
-    initial = session.initial(snapshot)
+    if await request.is_disconnected():
+        return
+    session, initial = await run_in_threadpool(_initial_frame, snapshot)
     terminal = snapshot['request']['state'] not in ACTIVE_STATES
     snapshot = None
     if await request.is_disconnected():
         return
     if terminal:
-        # Snapshot assembly spans several reads. A safe resume can otherwise
-        # pair an old terminal request with the new conversation revision and
-        # make the client stop observing before it receives any correction.
+        # A safe resume can commit while reading or encoding the history.
+        # Don't stop the observer with an obsolete terminal snapshot.
         try:
-            if (await run_in_threadpool(repository.progress_token, request_id) != token
-                    or await run_in_threadpool(repository.progress_structure, request_id) != structure):
+            if await run_in_threadpool(repository.progress_markers, request_id) != (token, structure):
                 yield 'event: resync\ndata: {"reason":"structure_changed"}\n\n'
                 return
         except AgentError:
             yield 'event: fallback\ndata: {"reason":"unavailable"}\n\n'
             return
-    yield 'event: snapshot\nid: ' + session.identity['epoch'] + ':0\ndata: ' + encoded(initial) + '\n\n'
+    yield initial
     initial = None
     if terminal:
         return
@@ -134,8 +166,7 @@ async def progress_events(request, repository, request_id, token, snapshot, stru
         if await request.is_disconnected():
             return
         try:
-            current = await run_in_threadpool(repository.progress_token, request_id)
-            current_structure = await run_in_threadpool(repository.progress_structure, request_id)
+            current, current_structure = await run_in_threadpool(repository.progress_markers, request_id)
             if current_structure != structure:
                 yield 'event: resync\ndata: {"reason":"structure_changed"}\n\n'
                 return
@@ -143,22 +174,25 @@ async def progress_events(request, repository, request_id, token, snapshot, stru
                 # Capture before assembly, never stamp an older view with a
                 # newer marker. Concurrent writes are picked up next iteration.
                 token = current
-                view = await run_in_threadpool(repository.progress_view, request_id)
+                pending, frame, terminal = await run_in_threadpool(_pending_update, repository, request_id, session)
                 # A branch/history change while projecting must be a resync,
                 # not a patch that silently updates only part of the history.
-                if await run_in_threadpool(repository.progress_structure, request_id) != structure:
+                if terminal:
+                    latest, current_structure = await run_in_threadpool(repository.progress_markers, request_id)
+                    if latest != token and current_structure == structure:
+                        # A safe resume raced the read or serialization. Retain
+                        # the last delivered sequence for the next patch.
+                        continue
+                else:
+                    current_structure = await run_in_threadpool(repository.progress_structure, request_id)
+                if current_structure != structure:
                     yield 'event: resync\ndata: {"reason":"structure_changed"}\n\n'
                     return
-                if (view['request']['state'] not in ACTIVE_STATES
-                        and await run_in_threadpool(repository.progress_token, request_id) != token):
-                    # Do not publish a stale terminal view when a concurrent
-                    # resume committed while the projection was being built.
-                    continue
-                patch = session.patch(view)
-                if patch:
-                    yield 'event: patch\nid: ' + session.identity['epoch'] + ':' + str(session.sequence) + '\ndata: ' + encoded(patch) + '\n\n'
+                if frame:
+                    session = pending
+                    yield frame
                     last_sent = time.monotonic()
-                if view['request']['state'] not in ACTIVE_STATES:
+                if terminal:
                     return
         except ProgressLimit as exc:
             yield 'event: fallback\ndata: ' + encoded({'reason': str(exc)}) + '\n\n'
@@ -174,8 +208,7 @@ async def progress_events(request, repository, request_id, token, snapshot, stru
 @router.get("/requests/{request_id}/events")
 async def get_request_events(request_id: str, request: Request):
     repository = await run_in_threadpool(repo, request)
-    token = await run_in_threadpool(repository.progress_token, request_id)
-    structure = await run_in_threadpool(repository.progress_structure, request_id)
+    token, structure = await run_in_threadpool(repository.progress_markers, request_id)
     snapshot = await run_in_threadpool(repository.snapshot, request_id=request_id)
     # Every GET begins a new epoch/snapshot, including an expired Last-Event-ID.
     # Reconnecting restores observation and never schedules provider work.

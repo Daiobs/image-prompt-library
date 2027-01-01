@@ -161,6 +161,21 @@ def _make_running_job(tmp_path, *, started_minutes_ago: int):
     return repo, running.id
 
 
+def test_repeated_manual_upload_returns_original_receipt_without_rewriting_files(tmp_path, monkeypatch):
+    c = client(tmp_path)
+    job = c.post("/api/generation-jobs", json={"provider": "manual_upload", "prompt_text": "synthetic square"}).json()
+    url = f"/api/generation-jobs/{job['id']}/result"
+    data = png_bytes()
+    first = c.post(url, files={"file": ("first.png", data, "image/png")}, data={"metadata": '{"seed": 123}'})
+    assert first.status_code == 200 and first.json()["status"] == "succeeded"
+    path = tmp_path / "library" / first.json()["result_path"]
+    monkeypatch.setattr("backend.services.generation_jobs._atomic_write_bytes", lambda *args: pytest.fail("unexpected write"))
+    again = c.post(url, files={"file": ("same.png", data, "image/png")}, data={"metadata": '{"seed": 456}'})
+    assert again.status_code == 200 and again.json() == first.json()
+    assert c.post(url, files={"file": ("different.png", png_bytes("blue"), "image/png")}).status_code == 409
+    assert path.read_bytes() == data and list(path.parent.iterdir()) == [path]
+
+
 def test_generation_job_can_stage_result_and_accept_into_source_item(tmp_path):
     c = client(tmp_path)
     source_item = create_source_item(c)
@@ -3047,11 +3062,13 @@ def test_queue_worker_does_not_record_same_rate_limit_twice(tmp_path, monkeypatc
         raise CodexNativeRateLimitError("Generation is temporarily rate limited", retry_after_seconds=0)
 
     monkeypatch.setattr(generation_queue.OpenAICodexNativeProvider, "run_job", raise_recorded_rate_limit)
-    monkeypatch.setattr(
-        generation_queue,
-        "_continue_generation_queue",
-        lambda library_path, queued_provider: continued.append((library_path, queued_provider)),
-    )
+    sweeps = []
+
+    def observe(library_path, queued_provider, *, sweep):
+        continued.append((library_path, queued_provider))
+        sweeps.append(sweep)
+
+    monkeypatch.setattr(generation_queue, "_continue_generation_queue", observe)
 
     generation_queue._run_job_and_continue(library, job.id, provider)
 
@@ -3070,6 +3087,8 @@ def test_queue_worker_does_not_record_same_rate_limit_twice(tmp_path, monkeypatc
         (library, "xai_grok_oauth"),
         (library, provider),
     ]
+    assert sweeps[0].repo.library_path == library
+    assert all(sweep is sweeps[0] for sweep in sweeps)
 
 
 def test_queue_worker_gives_other_provider_first_chance_at_released_slot(tmp_path, monkeypatch):

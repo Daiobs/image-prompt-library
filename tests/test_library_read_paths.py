@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 
 from backend import repositories
 from backend.db import connect
-from backend.repositories import ItemRepository
+from backend.repositories import ItemRepository, StoredImageInput
 from backend.routers.items import router
 from backend.schemas import ItemCreate, PromptIn
 
@@ -25,6 +25,30 @@ def test_item_pages_bound_sqlite_limits_and_keep_count_only_requests(tmp_path):
     }
 
 
+def test_count_only_uses_one_read_and_preserves_filtered_totals(tmp_path, monkeypatch):
+    repo = ItemRepository(tmp_path / "library")
+    repo.create_item(ItemCreate(title="One", cluster_name="Study", favorite=True, tags=["ink"]))
+    repo.create_item(ItemCreate(title="Two"))
+    repo.create_item(ItemCreate(title="Archived", archived=True))
+    repo.delete_item(repo.create_item(ItemCreate(title="Deleted")).id)
+    reads = []
+
+    def traced_connect(library):
+        conn = connect(library)
+        conn.set_trace_callback(reads.append)
+        return conn
+
+    monkeypatch.setattr(repositories, "connect", traced_connect)
+    for filters in ({}, {"q": "collection:Study"}, {"cluster": "Study", "tag": "ink"},
+                    {"favorite": True}, {"archived": True}, {"trashed": True}):
+        page = repo.list_items(**filters)
+        reads.clear()
+        count = repo.list_items(limit=0, offset=10, **filters)
+        assert count.total == len(page.items) > 0
+        assert count.items == [] and count.offset == 10 and count.limit == 0
+        assert len([sql for sql in reads if sql.lstrip().upper().startswith(("SELECT", "WITH"))]) == 1
+
+
 def test_keyword_search_keeps_substrings_and_fts_without_multiplying_relations(tmp_path, monkeypatch):
     repo = ItemRepository(tmp_path / "library")
     indexed = repo.create_item(ItemCreate(title="A", source_name="OnlyIndexed"))
@@ -41,6 +65,7 @@ def test_keyword_search_keeps_substrings_and_fts_without_multiplying_relations(t
         page = repo.list_items(q=query, cluster="StudyRoom", tag="Topic7")
         assert page.total == 1 and page.items[0].id == fallback.id
     assert repo.list_items(q="画里的", offset=1).total == 1
+    assert repo.list_items(q="画里的", limit=0).total == 1
     assert repo.list_items(q="画里的", favorite=False).total == 0
 
     # Count actual prompt comparisons on a miss, including the work for total.
@@ -83,6 +108,36 @@ def test_item_and_prompts_are_read_from_the_same_snapshot(tmp_path, monkeypatch)
     assert writes == [item.id]
     assert (card.title, card.prompt_snippet) == ("Before", "Before")
     assert repo.get_item(item.id).prompt_snippet == "After"
+
+
+def test_detail_does_not_mix_versions_when_an_edit_commits_during_the_read(tmp_path, monkeypatch):
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.state.library_path = tmp_path / "library"
+    repo = ItemRepository(app.state.library_path)
+    item = repo.create_item(ItemCreate(title="Before", tags=["Before"], prompts=[PromptIn(text="Before")]))
+    repo.add_image(item.id, StoredImageInput("originals/before.png"))
+    client = TestClient(app)
+    url = f"/api/items/{item.id}"
+    before = client.get(url).json()
+    read_images = ItemRepository._images
+
+    def edit_before_images(self, conn, item_id):
+        # The card row has been fetched. Commit a complete edit on a second connection.
+        with connect(self.library_path) as writer:
+            writer.execute("UPDATE items SET title='After' WHERE id=?", (item_id,))
+            writer.execute("UPDATE images SET original_path='originals/after.png' WHERE item_id=?", (item_id,))
+            writer.execute("UPDATE prompts SET text='After' WHERE item_id=?", (item_id,))
+            writer.execute("UPDATE tags SET name='After' WHERE name='Before'")
+        return read_images(self, conn, item_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ItemRepository, "_images", edit_before_images)
+        assert client.get(url).json() == before
+
+    after = client.get(url).json()
+    assert after["title"] == after["prompts"][0]["text"] == after["tags"][0]["name"] == "After"
+    assert after["first_image"]["original_path"] == after["images"][0]["original_path"] == "originals/after.png"
 
 
 def test_cluster_previews_are_batched_and_keep_one_image_per_visible_card(tmp_path, monkeypatch):

@@ -275,6 +275,7 @@ def test_schema18_upgrade_and_portable_backup_preserve_branch_task_and_assets(re
         conn.execute('DROP INDEX idx_generation_agent_retry_conversation')
         conn.execute('ALTER TABLE agent_conversations DROP COLUMN editing_tasks')
         conn.execute("DROP TABLE generation_submissions")
+        conn.execute('DROP INDEX idx_agent_request_snapshot')
         conn.execute('DROP INDEX idx_agent_request_marker')
         conn.execute('DROP INDEX idx_generation_gallery_root')
         conn.executemany("DELETE FROM schema_migrations WHERE version=?", [(v,) for v in db.MIGRATIONS[18:]])
