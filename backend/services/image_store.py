@@ -84,16 +84,17 @@ def gallery_card_path(library: Path, relative: str, original: Path) -> Path:
         thumb = resolve_library_storage_path(library, path)
         if not thumb.is_file():
             return original
-        # Library derivatives are static and omit EXIF orientation. Pillow
-        # reads an entire WebP on open, so check its VP8X feature bits directly.
+        # Static 8-bit thumbnails omit color profiles and EXIF orientation.
+        # Pillow reads a whole WebP on open, so check VP8X flags directly.
         if extension == "webp":
             with original.open("rb") as stream:
                 header = stream.read(21)
-            if len(header) < 21 or (header[12:16] == b"VP8X" and header[20] & (0x08 | 0x02)):  # EXIF or animation
+            if len(header) < 21 or (header[12:16] == b"VP8X" and header[20] & (0x20 | 0x08 | 0x02)):  # ICC, EXIF, animation
                 return original
         else:
             with Image.open(original, formats=("PNG", "JPEG")) as image:
-                if getattr(image, "is_animated", False) or "exif" in image.info:
+                if (getattr(image, "is_animated", False) or image.mode.startswith("I")
+                        or "icc_profile" in image.info or "exif" in image.info):
                     return original
         return thumb
     except (OSError, ValueError, sqlite3.Error, Image.DecompressionBombError):

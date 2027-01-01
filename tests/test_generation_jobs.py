@@ -468,6 +468,23 @@ def test_gallery_card_keeps_animation_and_orientation(tmp_path, fmt):
     assert c.get("/media/" + result.result_path + "?gallery_card=1").content == out.getvalue()
 
 
+@pytest.mark.parametrize("fmt", ["gray16", "PNG", "JPEG", "WEBP"])
+def test_gallery_card_preserves_high_depth_grayscale_and_embedded_profiles(tmp_path, fmt):
+    c = client(tmp_path)
+    repo = GenerationJobRepository(tmp_path / "library")
+    job = repo.create_job(GenerationJobCreate(provider="manual_upload", prompt_text="Color test"))
+    data = BytesIO()
+    if fmt == "gray16":
+        Image.new("I;16", (640, 480), 32768).save(data, "PNG")
+    else:
+        from PIL import ImageCms
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        Image.new("RGB", (640, 480), "gray").save(data, fmt, icc_profile=profile)
+    result = repo.stage_result(job.id, data.getvalue(), "sample.png")
+    repo.accept_result_as_new_item(job.id)
+    assert c.get("/media/" + result.result_path + "?gallery_card=1").content == data.getvalue()
+
+
 def test_generation_result_media_is_servable_before_accept(tmp_path):
     c = client(tmp_path)
     source_item = create_source_item(c)
