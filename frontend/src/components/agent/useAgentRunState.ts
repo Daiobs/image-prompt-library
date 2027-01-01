@@ -23,7 +23,8 @@ interface Options {
   useStream: boolean;
   onSummary: (value: AgentConversationSummary) => void;
   onJobsChanged?: () => void;
-  onAccepted: (entry: PendingAgentSubmission, boundary: AgentSubmissionBoundary) => void;
+  onAccepted: (entry: PendingAgentSubmission, boundary: AgentSubmissionBoundary, receipt: AgentSnapshot) => void;
+  onReplayRejected: (entry: PendingAgentSubmission) => void;
   onSelection: () => void;
 }
 
@@ -90,11 +91,19 @@ export function useAgentRunState(options: Options) {
   }, [detach]);
   const applySnapshot = useCallback((value: AgentSnapshot) => apply(value, true), [apply]);
   const reloadConversation = useCallback(() => { if (mounted.current) setLoadVersion(version => version + 1); }, []);
+  const wasActive = useRef(options.active);
   useEffect(() => {
+    const returned = options.active && !wasActive.current;
+    wasActive.current = options.active;
+    // Keep the selection and any existing snapshot while hidden. A running
+    // request gets a fresh snapshot from its observer on return. Idle chats
+    // need one GET to discover changes made in other tabs.
+    if (!options.active) { setConversationLoading(false); return; }
+    setConversationLoadError('');
+    if (returned && isAgentRequestActive(snapshotRef.current?.request?.state)) return;
+    if (!activeId) { setConversationLoading(false); return; }
     const epoch = selection.current, version = snapshotVersion.current, controller = new AbortController();
     let disposed = false;
-    setConversationLoadError('');
-    if (!activeId) { setConversationLoading(false); return; }
     // Background refreshes must not toggle scroll readiness or replay the
     // initial conversation positioning for someone reading older messages.
     setConversationLoading(!snapshotRef.current);
@@ -104,17 +113,9 @@ export function useAgentRunState(options: Options) {
       .catch(reason => { if (live() && version === snapshotVersion.current) setConversationLoadError(errorText(reason)); })
       .finally(() => { if (live()) setConversationLoading(false); });
     return () => { disposed = true; controller.abort(); };
-  }, [activeId, loadVersion, applySnapshot]);
+  }, [options.active, activeId, loadVersion, applySnapshot]);
   const current = snapshot?.conversation.id === activeId ? snapshot : null;
   const inFlight = Boolean(current && isAgentRequestActive(current.request?.state));
-  const wasActive = useRef(options.active);
-  useEffect(() => {
-    const returned = options.active && !wasActive.current;
-    wasActive.current = options.active;
-    // Active runs already reattach to a fresh observer snapshot. An idle tab
-    // must discover work that another tab started while it was hidden.
-    if (returned && activeIdRef.current && !isAgentRequestActive(snapshotRef.current?.request?.state)) reloadConversation();
-  }, [options.active, reloadConversation]);
   useEffect(() => {
     if (!options.active || !current?.request || !inFlight) return;
     const epoch = selection.current, token = ++observation.current, requestId = current.request.id;
@@ -203,7 +204,7 @@ export function useAgentRunState(options: Options) {
       }
       callbacks.current.onJobsChanged?.();
       const boundary = boundaries.current[entry.payload.requestId];
-      if (!entry.preserveDraft && boundary?.conversationId === entry.conversationId) callbacks.current.onAccepted(entry, boundary);
+      if (!entry.preserveDraft && boundary?.conversationId === entry.conversationId) callbacks.current.onAccepted(entry, boundary, value);
     }
     delete boundaries.current[entry.payload.requestId];
   };
@@ -261,6 +262,7 @@ export function useAgentRunState(options: Options) {
     } catch (reason) {
       if (replayed && rejected(reason)) {
         clearPendingAgentSubmission(localStorage, entry.payload.requestId); refreshPending(); delete boundaries.current[entry.payload.requestId];
+        if (mounted.current && !entry.preserveDraft) callbacks.current.onReplayRejected(entry);
         throw Error(`${errorText(reason)}。图库已明确拒绝该请求；图文仍保留，可修改后发送。`);
       }
       throw Error(`${errorText(reason)}。原请求 ID 与内容已保留。`);

@@ -130,6 +130,28 @@ browser capture extension. Input persistence is opt-in and local to this browser
 An unresolved Agent submission always retains its frozen request receipt so
 closing the page cannot accidentally turn it into a new paid request.
 
+### Keeping a draft across tabs
+
+With input persistence enabled, Agent saves each conversation separately.
+Gallery shares one composer draft across tabs on the same site in the same
+browser profile. If two tabs edit the same saved Gallery draft, the first
+successful save takes precedence. Agent also checks for competing edits
+and uses Web Locks where available. Without Web Locks, two simultaneous
+Agent saves can still race. A tab that detects a conflict keeps your input
+on screen and warns you. Before reloading, copy any text you need and keep the
+original files for any new attachments. Reopen the saved draft and apply
+the changes you want to keep. The app does not merge competing edits.
+
+If a Gallery reference cannot load, generation stays blocked. If the file
+is still available, reopening the saved draft checks it again. You can also
+replace the missing image from the picker or remove it explicitly. A
+replacement fills the first missing slot and keeps the other images in order.
+If saving fails, keep the page open. The last committed draft remains on
+disk and the next edit attempts another local save.
+
+An unresolved generation has its own receipt. Check that receipt before
+submitting again. Saving a draft or reopening a tab never retries generation.
+
 ### Gallery history refresh
 
 The open Gallery requests `GET /api/generation-jobs` with `gallery=true`

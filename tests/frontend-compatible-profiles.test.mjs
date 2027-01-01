@@ -94,6 +94,12 @@ test('local workflow preferences validate booleans and persist no prompts, keys 
   assert.equal(readLocalPreferences().persistInputOnRestart, true);
   assert.ok(!JSON.stringify([...values.values()]).includes('private-'));
   const key = [...values.keys()][0];
+  assert.equal(readLocalPreferences({ requireDraftPreference: true }).persistInputOnRestart, true);
+  for (const raw of ['{', 'null', '[]', '{"persistInputOnRestart":"false"}']) {
+    values.set(key, raw);
+    assert.throws(() => readLocalPreferences({ requireDraftPreference: true }));
+    assert.deepEqual(readLocalPreferences(), LOCAL_PREFERENCES_DEFAULTS);
+  }
   values.set(key, '{"enterSubmit":"true","notifyOnCompletion":1}');
   assert.deepEqual(readLocalPreferences(), LOCAL_PREFERENCES_DEFAULTS);
   values.set(key, 'null');
@@ -102,6 +108,7 @@ test('local workflow preferences validate booleans and persist no prompts, keys 
   assert.deepEqual(readLocalPreferences(), LOCAL_PREFERENCES_DEFAULTS);
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('storage denied'); } });
   assert.deepEqual(readLocalPreferences(), LOCAL_PREFERENCES_DEFAULTS);
+  assert.throws(() => readLocalPreferences({ requireDraftPreference: true }));
   assert.equal(saveLocalPreferences(LOCAL_PREFERENCES_DEFAULTS), false);
   assert.equal(changes, 1, 'failed persistence must not announce a successful settings change');
 });

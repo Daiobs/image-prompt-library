@@ -11,14 +11,23 @@ export const LOCAL_PREFERENCES_DEFAULTS: LocalPreferences = {
   persistInputOnRestart: false,
   notifyOnCompletion: false,
 };
-const STORAGE_KEY = 'image-prompt-library.local-preferences.v1';
+export const LOCAL_PREFERENCES_KEY = 'image-prompt-library.local-preferences.v1';
 
-export function readLocalPreferences(): LocalPreferences {
+export function readLocalPreferences(options?: { requireDraftPreference: true }): LocalPreferences {
   try {
-    const value = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') as Record<string, unknown>;
+    const raw = localStorage.getItem(LOCAL_PREFERENCES_KEY);
+    const value = JSON.parse(raw ?? '{}') as Record<string, unknown>;
+    // UI defaults are safe for display. They cannot authorize a queued
+    // draft write or deletion when the saved preference is unreadable.
+    if (options?.requireDraftPreference && raw != null && typeof value?.persistInputOnRestart !== 'boolean') {
+      throw Error('无法确认草稿保存设置。');
+    }
     return Object.fromEntries(Object.entries(LOCAL_PREFERENCES_DEFAULTS).map(([key, fallback]) =>
       [key, typeof value?.[key] === 'boolean' ? value[key] : fallback])) as unknown as LocalPreferences;
-  } catch { return { ...LOCAL_PREFERENCES_DEFAULTS }; }
+  } catch (reason) {
+    if (options?.requireDraftPreference) throw reason;
+    return { ...LOCAL_PREFERENCES_DEFAULTS };
+  }
 }
 
 export function saveLocalPreferences(value: LocalPreferences): boolean {
@@ -27,7 +36,7 @@ export function saveLocalPreferences(value: LocalPreferences): boolean {
       const item = value[key as keyof LocalPreferences];
       return [key, typeof item === 'boolean' ? item : fallback];
     }));
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(safe));
+    localStorage.setItem(LOCAL_PREFERENCES_KEY, JSON.stringify(safe));
     if (typeof window !== 'undefined') window.dispatchEvent(new Event('ipl:local-preferences-changed'));
     return true;
   } catch { return false; }

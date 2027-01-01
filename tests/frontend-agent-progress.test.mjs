@@ -111,10 +111,52 @@ function runStateHarness({ api, storage, watchAgentRequest, onAccepted, onJobsCh
   };
   const submission = evaluate(submissionCode, {}, globals), blocks = evaluate(blocksCode, {});
   const { useAgentRunState } = evaluate(hookCode, { react: hooks, '../../api/agentClient': { AgentApiError, agentApi: api, watchAgentRequest }, '../../utils/playground/agentAssistantBlocks': blocks, '../../utils/playground/agentSubmission': submission, '../../utils/localPreferences': { readLocalPreferences: () => ({}) } }, globals);
-  const render = () => { cursor = 0; dirty = false; current = useAgentRunState({ active: true, useStream: false, onSummary() {}, onAccepted, onSelection() {}, onJobsChanged }); effects.splice(0).forEach(effect => effect()); };
+  let active = true;
+  const render = (visible = active) => { active = visible; cursor = 0; dirty = false; current = useAgentRunState({ active, useStream: false, onSummary() {}, onAccepted, onSelection() {}, onJobsChanged }); effects.splice(0).forEach(effect => effect()); };
   const flush = async () => { for (let index = 0; index < 25; index++) { if (dirty) render(); await Promise.resolve(); } };
   return { render, flush, get state() { return current; }, close() { slots.forEach(slot => slot?.cleanup?.()); } };
 }
+
+test('a remembered Agent conversation loads on first visit, and leaving cancels only the read', async t => {
+  const reads = [], observers = [];
+  const storage = new Map([['ipl.agent.active-conversation', 'conversation']]);
+  const h = runStateHarness({ storage, api: {
+    conversation: (id, signal) => new Promise(resolve => reads.push({ id, signal, resolve })),
+  }, watchAgentRequest(id, next) {
+    const observer = { id, next, closed: false }; observers.push(observer);
+    return () => { observer.closed = true; };
+  } });
+  t.after(h.close);
+  h.render(false); await h.flush();
+  h.state.reloadConversation(); await h.flush();
+  assert.equal(reads.length, 0);
+  assert.equal(h.state.activeId, 'conversation');
+  h.render(true); await h.flush();
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].id, 'conversation');
+  h.render(false); await h.flush();
+  assert.ok(reads[0].signal.aborted);
+  h.render(true); await h.flush();
+  assert.equal(reads.length, 2);
+  reads[1].resolve(snapshot(2, 'completed')); await h.flush();
+  reads[0].resolve(snapshot(1)); await h.flush();
+  assert.equal(h.state.current.revision, 2);
+  assert.equal(h.state.conversationLoading, false);
+  assert.equal(observers.length, 0);
+  h.render(false); await h.flush(); h.render(true); await h.flush();
+  assert.equal(reads.length, 3, 'an idle conversation must discover work started elsewhere');
+  assert.equal(h.state.current.revision, 2);
+  reads[2].resolve(snapshot(3)); await h.flush();
+  assert.equal(observers.length, 1);
+  h.render(false); await h.flush();
+  assert.ok(observers[0].closed);
+  h.render(true); await h.flush();
+  assert.equal(observers.length, 2);
+  assert.equal(reads.length, 3, 'a running request uses the observer snapshot on return');
+  observers[1].next(snapshot(4, 'completed')); await h.flush();
+  assert.equal(h.state.current.revision, 4);
+  assert.equal(storage.get('ipl.agent.active-conversation'), 'conversation');
+});
 
 test('production run-state refreshes task and branch conflicts with GET only while preserving draft and unknown-result journaling', async () => {
   for (const failure of ['revision_conflict', 'task_revision_conflict', 'task_branch_conflict', 'unknown_network']) {

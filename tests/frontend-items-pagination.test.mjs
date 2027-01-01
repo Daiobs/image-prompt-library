@@ -58,7 +58,7 @@ function harness(t, view = 'cards', initial = {}) {
   const props = { q: 'Synthetic', cluster: undefined, tag: undefined, limit: 100, reload: 0, sort: 'updated_desc', ...initial };
   function render() {
     cursor = 0; dirty = false;
-    query = useItemsQuery(props.q, props.cluster, props.tag, props.limit, props.reload, props.sort);
+    query = useItemsQuery(props.q, props.cluster, props.tag, props.limit, props.reload, props.sort, props.enabled);
     tree = View({
       t: key => key, items: query.data.items, total: query.data.total, loading: query.loading,
       hasMore: query.hasMore, loadingMore: query.loadingMore, loadMoreError: query.loadMoreError, onLoadMore: query.loadMore,
@@ -77,6 +77,23 @@ function harness(t, view = 'cards', initial = {}) {
     update(values) { Object.assign(props, values); render(); },
   };
 }
+
+test('an unopened Library defers reads and loads the latest scope once on entry', async t => {
+  const h = harness(t, 'cards', { enabled: false });
+  await h.flush();
+  h.update({ reload: 2, q: 'revised' }); await h.flush();
+  await h.query().loadMore();
+  assert.equal(h.calls.length, 0);
+  h.update({ enabled: true }); await h.flush();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].params.q, 'revised');
+  assert.equal(h.calls[0].params.offset, 0);
+  h.calls[0].resolve(page(0)); await h.flush();
+  assert.equal(h.cards().length, 100);
+  assert.equal(h.query().hasMore, true);
+  h.update({ enabled: true }); await h.flush();
+  assert.equal(h.calls.length, 1);
+});
 
 for (const view of ['cards', 'explore']) {
   test(`${view} continues beyond 1000 through production load-more callbacks without eager requests`, async t => {

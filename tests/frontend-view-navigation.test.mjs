@@ -28,7 +28,7 @@ function harness(initial, { native = true, reduced = false } = {}) {
   };
   const refs = { viewScroll: { current: { cards: 230, gallery: 60 } }, viewNavigationRunRef: { current: 0 } };
   const deps = {
-    ...refs, window, document, VIEW_STORAGE_KEY: 'view',
+    ...refs, window, document, VIEW_STORAGE_KEY: 'view', useCallback: fn => fn,
     requestAnimationFrame: callback => frames.push(callback), flushSync: callback => callback(),
     cancelPendingEdit() {}, setGalleryQueueOpen() {}, setBatchActionDialog() {}, setSelectionActionsOpen() {},
     setView: value => { commits.push(value); current = value; },

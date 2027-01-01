@@ -45,17 +45,22 @@ const collection = {
 };
 
 // Keep App's real state and callbacks; replace only the API, browser and unrelated child views.
-function harness(language = 'en') {
+function harness(language = 'en', { view = 'cards', search = '', api = {} } = {}) {
   const slots = [], effects = [], queries = [];
+  const metadataReads = [];
+  const timers = new Map();
+  let nextTimer = 0;
   let cursor = 0, dirty = false, tree;
   const storage = new Map([
-    ['image-prompt-library.ui_language', language], ['image-prompt-library.view_mode.v2', 'cards'],
+    ['image-prompt-library.ui_language', language], ['image-prompt-library.view_mode.v2', view],
     ['ai-provider', 'synthetic-provider'],
   ]);
   const window = {
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
     addEventListener() {}, removeEventListener() {}, scrollY: 0, scrollTo() {},
-    matchMedia: () => ({ matches: true }), setTimeout: () => 1, clearTimeout() {},
+    matchMedia: () => ({ matches: true }),
+    setTimeout(fn, delay) { timers.set(++nextTimer, { fn, delay }); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
   };
   const hooks = {
     useState(initial) {
@@ -85,13 +90,15 @@ function harness(language = 'en') {
   const dependencies = {
     react: hooks, 'react-dom': { flushSync: callback => callback() }, 'react/jsx-runtime': jsxRuntime, 'lucide-react': icons,
     './api/client': { isDemoMode: false, api: {
-      clusters: async () => [collection], items: async () => ({ items: [], total: 2 }), tags: async () => [],
-      config: async () => ({ version: 'synthetic' }), updateStatus: async () => ({ update_available: false }),
+      clusters: async () => { metadataReads.push('collections'); return [collection]; },
+      items: async params => { metadataReads.push(params.limit); return { items: [], total: 2 }; },
+      tags: async () => { metadataReads.push('tags'); return []; },
+      config: async () => ({ version: 'synthetic' }), updateStatus: async () => ({ update_available: false }), ...api,
     } },
     './utils/localPreferences': { readLocalPreferences: () => ({}), saveLocalPreferences() {} },
     './hooks/useDebouncedValue': { useDebouncedValue: value => value },
-    './hooks/useItemsQuery': { useItemsQuery(q, clusterId, _unused, viewLimit, _reloadKey, sort) {
-      const scope = { q, clusterId, viewLimit, sort }; queries.push(scope);
+    './hooks/useItemsQuery': { useItemsQuery(q, clusterId, _unused, viewLimit, _reloadKey, sort, enabled = true) {
+      const scope = { q, clusterId, viewLimit, sort }; if (enabled) queries.push(scope);
       return { data: { items: [], total: 0 }, loading: false, initialLoading: false, dataScope: scope };
     } },
     './hooks/useGalleryTitleUpdates': { useGalleryTitleUpdates: () => () => {} },
@@ -109,7 +116,7 @@ function harness(language = 'en') {
     dependencies[`./components/${name}`] = { __esModule: true, default: name, trashLabels: () => ({ title: 'Trash' }) };
   }
   const App = evaluate(appCode, dependencies, {
-    window, location: { search: '' }, requestAnimationFrame: callback => callback(),
+    window, location: { search }, requestAnimationFrame: callback => callback(),
     document: { documentElement: { dataset: {}, removeAttribute() {} }, addEventListener() {}, removeEventListener() {} },
   }).default;
   function render() { cursor = 0; dirty = false; tree = App(); effects.splice(0).forEach(effect => effect()); }
@@ -122,7 +129,7 @@ function harness(language = 'en') {
   const clearButton = () => toolbarNodes().find(node => node.props?.className === 'collection-scope-clear');
   render();
   return {
-    flush, props, toolbarNodes, clearButton,
+    flush, props, toolbarNodes, clearButton, metadataReads, timers,
     query: () => queries.at(-1),
     chip: () => toolbarNodes().find(node => node.props?.className === 'collection-scope-label'),
     structuredChips: () => toolbarNodes().filter(node => node.props?.className === 'chip query-filter-chip').map(content),
@@ -132,6 +139,91 @@ function harness(language = 'en') {
     async clearCollection() { clearButton().props.onClick(); await flush(); },
   };
 }
+
+for (const situation of ['known', 'failed', 'slow']) test('Gallery startup keeps the composer active while resolving the library: ' + situation, async () => {
+  const config = Promise.withResolvers();
+  const h = harness('en', { view: 'gallery', api: { config: () => config.promise } });
+  const gallery = () => h.props('gallery/GalleryWorkspace');
+  await h.flush();
+  assert.equal(gallery().active, true);
+  assert.equal(gallery().awaitingLibrary, true);
+  assert.equal(gallery().libraryScope, undefined);
+  if (situation === 'slow') {
+    const [key, timer] = [...h.timers.entries()].find(([, item]) => item.delay === 50);
+    h.timers.delete(key);
+    timer.fn(); await h.flush();
+    assert.equal(gallery().awaitingLibrary, false);
+    assert.equal(gallery().libraryScope, undefined);
+  }
+  if (situation === 'failed') config.reject(Error('configuration unavailable'));
+  else config.resolve({ library_path: 'synthetic-library', features: { camelot: { percival: true } } });
+  await h.flush();
+  assert.equal(gallery().awaitingLibrary, false);
+  assert.equal(gallery().libraryScope, situation === 'failed' ? undefined : 'synthetic-library');
+  assert.equal(gallery().promptVariablesEnabled, situation !== 'failed');
+  assert.ok(![...h.timers.values()].some(item => item.delay === 50));
+  assert.deepEqual(h.metadataReads, []);
+});
+
+test('typing in Library leaves Agent handlers stable and still opens the requested Gallery result', async () => {
+  const h = harness('en', { view: 'agent' }); await h.flush();
+  await h.switchView('cards');
+  const agent = () => h.props('agent/AgentWorkspace');
+  const before = agent();
+  await h.type('Search in Library only');
+  for (const name of ['onOpenSettings', 'onOpenJob', 'onLibraryChanged', 'onJobsChanged']) {
+    assert.equal(agent()[name], before[name], name);
+  }
+  await h.switchView('agent');
+  agent().onOpenJob('job-from-agent'); await h.flush();
+  assert.equal(h.props('gallery/GalleryWorkspace').focusJobId, 'job-from-agent');
+  assert.equal(h.props('gallery/GalleryWorkspace').active, true);
+  assert.equal(agent().active, false);
+});
+
+test('cold Gallery and Agent need no Library data until a list or detail is actually opened', async () => {
+  for (const view of ['gallery', 'agent']) {
+    const h = harness('en', { view }); await h.flush();
+    assert.deepEqual(h.metadataReads, []);
+    assert.equal(h.query(), undefined);
+    assert.equal(h.props('CardsView'), undefined);
+    await h.switchView(view === 'gallery' ? 'agent' : 'gallery');
+    h.props('agent/AgentWorkspace').onLibraryChanged(); await h.flush();
+    assert.equal(h.query(), undefined);
+    assert.deepEqual(h.metadataReads, []);
+    await h.switchView('cards');
+    assert.deepEqual(h.metadataReads, ['collections', 0, 'tags']);
+    assert.equal(h.query().viewLimit, 100);
+    await h.switchView(view);
+    assert.ok(h.props('CardsView'), 'keep the visited grid mounted');
+    await h.switchView('explore');
+    assert.deepEqual(h.metadataReads, ['collections', 0, 'tags']);
+  }
+  const deep = harness('en', { view: 'agent', search: '?capture_item=source' });
+  await deep.flush();
+  assert.equal(deep.props('ItemDetailModal').id, 'source');
+  assert.equal(deep.props('ItemDetailModal').clusters[0].name, 'Portraits');
+  assert.deepEqual(deep.metadataReads, ['collections', 0, 'tags']);
+  assert.equal(deep.query(), undefined);
+  const accept = harness('en', { view: 'gallery' }); await accept.flush();
+  accept.props('gallery/GalleryWorkspace').onAccepted('result'); await accept.flush();
+  assert.equal(accept.props('ItemDetailModal').id, 'result');
+  assert.deepEqual(accept.metadataReads, ['collections', 0, 'tags']);
+  assert.equal(accept.query(), undefined);
+});
+
+test('an old tags response cannot replace the list after a Library save', async () => {
+  const pending = [];
+  const h = harness('en', { view: 'gallery', search: '?capture_item=source', api: {
+    tags: () => new Promise(resolve => pending.push(resolve)),
+  } });
+  await h.flush();
+  h.props('ItemDetailModal').onChanged(); await h.flush();
+  assert.equal(pending.length, 2);
+  pending[1]([{ name: 'latest' }]); await h.flush();
+  pending[0]([{ name: 'old' }]); await h.flush();
+  assert.deepEqual(h.props('ItemDetailModal').tags, [{ name: 'latest' }]);
+});
 
 test('Collection scope is visible with empty text in both library views, with a localized accessible clear action', async () => {
   for (const [language, name, clearLabel] of [
