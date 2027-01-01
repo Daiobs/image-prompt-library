@@ -111,6 +111,23 @@ async function mount(code, api, props = {}, environment = {}) {
   return { flush, all, find: name => all(name)[0], unmount: () => slots.forEach(slot => slot?.cleanup?.()) };
 }
 
+test('a card favorite ignores repeated clicks while pending and reports failure before a manual retry', async () => {
+  const pending = deferred(), calls = [];
+  const h = await mount(app, { favorite: id => {
+    calls.push(id);
+    return calls.length === 1 ? pending.promise : Promise.resolve(item(id));
+  } });
+  const toggle = h.find('CardsView').onFavorite;
+  toggle('A'); toggle('A'); toggle('B'); await h.flush();
+  assert.deepEqual(calls, ['A', 'B']);
+  pending.reject(new Error('offline')); await h.flush();
+  assert.match(h.find('toast').className, /error/);
+  assert.equal(h.find('toast-title').children, 'favoriteUnconfirmed');
+  h.find('CardsView').onFavorite('A'); await h.flush();
+  assert.deepEqual(calls, ['A', 'B', 'A']);
+  h.unmount();
+});
+
 for (const failure of [false, true]) {
   test('opening B cancels a late card edit ' + (failure ? 'failure' : 'response') + ' for A', async () => {
     const read = deferred();

@@ -315,30 +315,39 @@ class ItemRepository:
 
         changed: list[str] = []
         errors: dict[str, str] = {}
-        for item_id in payload.item_ids:
-            try:
-                if payload.action == "delete":
-                    self.delete_item(item_id)
-                elif payload.action == "archive":
-                    self.update_item(item_id, ItemUpdate(archived=True))
-                elif payload.action == "unarchive":
-                    self.update_item(item_id, ItemUpdate(archived=False))
-                elif payload.action == "favorite":
-                    self.update_item(item_id, ItemUpdate(favorite=True))
-                elif payload.action == "unfavorite":
-                    self.update_item(item_id, ItemUpdate(favorite=False))
-                elif payload.action == "add_tags":
-                    existing = [tag.name for tag in self.get_item(item_id).tags]
-                    self.update_item(item_id, ItemUpdate(tags=list(dict.fromkeys([*existing, *tags]))))
-                elif payload.action == "remove_tags":
-                    remove = set(tags)
-                    existing = [tag.name for tag in self.get_item(item_id).tags]
-                    self.update_item(item_id, ItemUpdate(tags=[tag for tag in existing if tag not in remove]))
-                elif payload.action == "move_collection":
-                    self.update_item(item_id, ItemUpdate(cluster_id=payload.cluster_id, cluster_name=payload.cluster_name))
-                changed.append(item_id)
-            except KeyError:
-                errors[item_id] = "Item not found"
+        # These flags are not part of the full-text index. Preserve per-ID
+        # results and timestamps without rebuilding or loading each card.
+        if payload.action in {"archive", "unarchive", "favorite", "unfavorite"}:
+            column = "archived" if payload.action in {"archive", "unarchive"} else "favorite"
+            value = int(payload.action in {"archive", "favorite"})
+            with connect(self.library_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for item_id in payload.item_ids:
+                    updated = conn.execute(
+                        f"UPDATE items SET {column}=?, updated_at=? WHERE id=? AND deleted_at IS NULL",
+                        (value, now(), item_id),
+                    )
+                    if updated.rowcount:
+                        changed.append(item_id)
+                    else:
+                        errors[item_id] = "Item not found"
+        else:
+            for item_id in payload.item_ids:
+                try:
+                    if payload.action == "delete":
+                        self.delete_item(item_id)
+                    elif payload.action == "add_tags":
+                        existing = [tag.name for tag in self.get_item(item_id).tags]
+                        self.update_item(item_id, ItemUpdate(tags=list(dict.fromkeys([*existing, *tags]))))
+                    elif payload.action == "remove_tags":
+                        remove = set(tags)
+                        existing = [tag.name for tag in self.get_item(item_id).tags]
+                        self.update_item(item_id, ItemUpdate(tags=[tag for tag in existing if tag not in remove]))
+                    elif payload.action == "move_collection":
+                        self.update_item(item_id, ItemUpdate(cluster_id=payload.cluster_id, cluster_name=payload.cluster_name))
+                    changed.append(item_id)
+                except KeyError:
+                    errors[item_id] = "Item not found"
         return ItemBatchResult(
             requested=len(payload.item_ids),
             changed=len(changed),
@@ -443,10 +452,14 @@ class ItemRepository:
 
     def toggle_favorite(self, item_id: str) -> ItemDetail:
         with connect(self.library_path) as conn:
-            row = conn.execute("SELECT favorite FROM items WHERE id=? AND deleted_at IS NULL", (item_id,)).fetchone()
-        if not row:
-            raise KeyError(item_id)
-        return self.update_item(item_id, ItemUpdate(favorite=not bool(row["favorite"])))
+            conn.execute("BEGIN IMMEDIATE")
+            updated = conn.execute(
+                "UPDATE items SET favorite=NOT favorite, updated_at=? WHERE id=? AND deleted_at IS NULL",
+                (now(), item_id),
+            )
+            if not updated.rowcount:
+                raise KeyError(item_id)
+            return self.get_item_in_transaction(conn, item_id)
 
     def add_image(self, item_id: str, image: StoredImageInput) -> ImageRecord:
         with connect(self.library_path) as conn:
