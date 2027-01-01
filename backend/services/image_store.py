@@ -1,8 +1,10 @@
 from __future__ import annotations
 import hashlib
 import os
+import re
+import sqlite3
 import tempfile
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
@@ -59,6 +61,45 @@ def _file_sha256(path: Path) -> str | None:
             return digest.hexdigest()
     except FileNotFoundError:
         return None
+
+def gallery_card_path(library: Path, relative: str, original: Path) -> Path:
+    """Reuse an accepted result's thumbnail only on a visible card read."""
+    match = re.fullmatch(r"generation-results/([\w-]+)/result-([0-9a-f]{64})\.(png|jpg|webp)", relative)
+    if not match:
+        return original
+    job_id, digest, extension = match.groups()
+    try:
+        # Let concurrent WAL readers finish opening the file, but do not
+        # hold a card up for the full write timeout or create a new DB.
+        database = (library / "db.sqlite").absolute().as_uri()
+        with closing(sqlite3.connect(database + "?mode=ro", uri=True, timeout=0.1)) as conn:
+            row = conn.execute("""
+                SELECT i.thumb_path FROM generation_jobs j JOIN images i ON i.id=j.accepted_image_id
+                WHERE j.id=? AND j.status='accepted' AND j.result_path=? AND j.result_sha256=?
+                    AND i.file_sha256=j.result_sha256 AND i.role='result_image'
+            """, (job_id, relative, digest)).fetchone()
+        path = row and row[0]
+        if not isinstance(path, str) or not re.fullmatch(r"thumbs/[0-9]{4}/[0-9]{2}/" + digest + r"\.webp", path):
+            return original
+        thumb = resolve_library_storage_path(library, path)
+        if not thumb.is_file():
+            return original
+        # Static 8-bit thumbnails omit color profiles and EXIF orientation.
+        # Pillow reads a whole WebP on open, so check VP8X flags directly.
+        if extension == "webp":
+            with original.open("rb") as stream:
+                header = stream.read(21)
+            if len(header) < 21 or (header[12:16] == b"VP8X" and header[20] & (0x20 | 0x08 | 0x02)):  # ICC, EXIF, animation
+                return original
+        else:
+            with Image.open(original, formats=("PNG", "JPEG")) as image:
+                if (getattr(image, "is_animated", False) or image.mode.startswith("I")
+                        or "icc_profile" in image.info or "exif" in image.info):
+                    return original
+        return thumb
+    except (OSError, ValueError, sqlite3.Error, Image.DecompressionBombError):
+        return original
+
 
 def store_image(library_path: Path | str, data: bytes, filename: str = "image.png") -> StoredImage:
     library = Path(library_path)

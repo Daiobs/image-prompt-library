@@ -313,7 +313,7 @@ def _build_input(repo, request, refs, *, data_url, image_content, attached_refs=
     indices = {row['id']: row['index'] for row in plan.history if row.get('id')}
     for r in [*plan.history, request["round"]]:
         prompt = re.sub(r"\u2065[^\u2064]*", "", r["prompt"]).replace("\u2063", "").replace("\u2064", "")
-        prompt = ROUND_MENTION.sub(lambda m: f'<ref id="round-{m[1]}-image-{m[2]}" />', prompt)
+        prompt = ROUND_MENTION.sub(lambda m: f'<ref id="round-{int(m[1])}-image-{int(m[2])}" />', prompt)
         def current_ref(match):
             i = int(match[1])
             if i < 1 or i > len(r["inputImageIds"]):

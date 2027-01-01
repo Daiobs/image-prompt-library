@@ -15,6 +15,11 @@ def list_items(request: Request, q: str | None = None, cluster: str | None = Non
                limit: int = Query(100, ge=0), offset: int = Query(0, ge=0, le=2**63 - 1), trashed: bool = False):
     return repo(request).list_items(q=q, cluster=cluster, tag=tag, favorite=favorite, archived=archived, sort=sort, limit=min(limit,1000), offset=offset, trashed=trashed)
 
+@router.get("/item-choices")
+def list_item_choices(request: Request, limit: int = Query(1000, ge=1, le=1000),
+                      offset: int = Query(0, ge=0, le=2**63 - 1)):
+    return repo(request).list_item_choices(limit=limit, offset=offset)
+
 @router.post("/items", response_model=ItemDetail)
 def create_item(request: Request, payload: ItemCreate):
     try: return repo(request).create_item(payload)

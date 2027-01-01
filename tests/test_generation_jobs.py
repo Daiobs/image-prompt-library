@@ -424,6 +424,67 @@ def test_generation_job_api_recursively_redacts_image_data(tmp_path):
     assert stored.parameters["nested"]["image_url"].startswith("https://")
 
 
+def test_gallery_card_only_reuses_a_matching_thumbnail_and_falls_back_to_original(tmp_path):
+    c = client(tmp_path)
+    root = tmp_path / "library"
+    repo = GenerationJobRepository(root)
+    job = repo.create_job(GenerationJobCreate(provider="manual_upload", prompt_text="Synthetic"))
+    data = png_bytes(size=(960, 640))
+    result = repo.stage_result(job.id, data, "sample.png")
+    url = "/media/" + result.result_path
+    card = url + "?gallery_card=1"
+    assert c.get(card).content == data
+    accepted = repo.accept_result_as_new_item(job.id)
+    thumb = accepted.item.images[0].thumb_path
+    assert c.get(card).content == (root / thumb).read_bytes()
+    assert c.get(url).content == data
+    for path, digest in [(thumb, "0" * 64), ("../db.sqlite", result.result_sha256),
+                         (thumb.replace(result.result_sha256, "0" * 64), result.result_sha256)]:
+        with connect(root) as db:
+            db.execute("UPDATE images SET thumb_path=?, file_sha256=? WHERE id=?",
+                       (path, digest, accepted.job.accepted_image_id))
+        assert c.get(card).content == data
+    with connect(root) as db:
+        db.execute("UPDATE images SET thumb_path=? WHERE id=?", (thumb, accepted.job.accepted_image_id))
+    (root / thumb).unlink()
+    assert c.get(card).content == data
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "WEBP", "JPEG"])
+def test_gallery_card_keeps_animation_and_orientation(tmp_path, fmt):
+    c = client(tmp_path)
+    repo = GenerationJobRepository(tmp_path / "library")
+    job = repo.create_job(GenerationJobCreate(provider="manual_upload", prompt_text="Motion"))
+    image = Image.new("RGB", (640, 480), "red")
+    out = BytesIO()
+    if fmt == "JPEG":
+        exif = image.getexif()
+        exif[274] = 6
+        image.save(out, fmt, exif=exif)
+    else:
+        image.save(out, fmt, save_all=True, append_images=[Image.new("RGB", image.size, "blue")], duration=400)
+    result = repo.stage_result(job.id, out.getvalue(), "motion." + fmt.lower())
+    repo.accept_result_as_new_item(job.id)
+    assert c.get("/media/" + result.result_path + "?gallery_card=1").content == out.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["gray16", "PNG", "JPEG", "WEBP"])
+def test_gallery_card_preserves_high_depth_grayscale_and_embedded_profiles(tmp_path, fmt):
+    c = client(tmp_path)
+    repo = GenerationJobRepository(tmp_path / "library")
+    job = repo.create_job(GenerationJobCreate(provider="manual_upload", prompt_text="Color test"))
+    data = BytesIO()
+    if fmt == "gray16":
+        Image.new("I;16", (640, 480), 32768).save(data, "PNG")
+    else:
+        from PIL import ImageCms
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        Image.new("RGB", (640, 480), "gray").save(data, fmt, icc_profile=profile)
+    result = repo.stage_result(job.id, data.getvalue(), "sample.png")
+    repo.accept_result_as_new_item(job.id)
+    assert c.get("/media/" + result.result_path + "?gallery_card=1").content == data.getvalue()
+
+
 def test_generation_result_media_is_servable_before_accept(tmp_path):
     c = client(tmp_path)
     source_item = create_source_item(c)

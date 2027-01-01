@@ -15,6 +15,7 @@ from .db import get_db_path, init_db
 from .routers import agent, agent_image_retry, app_updates, capture_clients, capture_organizer, captures, cleanup, clusters, generation_jobs, generation_providers, images, import_drafts, items, tags
 from .services.capture_clients import CAPTURE_HEADERS, CaptureClients, capture_route_allowed, local_target_origin
 from .services.library_archives import LibraryOperationLock
+from .services.image_store import gallery_card_path
 from .services.capture_organizer import drain_jobs, recover_jobs
 from .services.generation_queue import (
     AUTOMATED_PROVIDER_IDS, close_generation_queue, drain_generation_jobs,
@@ -256,7 +257,7 @@ def create_app(library_path: Path | str | None = None, frontend_dist_path: Path 
     def unknown_api(api_path: str):
         raise HTTPException(status_code=404)
     @app.get("/media/{media_path:path}")
-    def media(media_path: str):
+    def media(media_path: str, gallery_card: str | None = None):
         safe_roots = {"originals", "thumbs", "previews", "generation-results", "generation-references"}
         parts = Path(media_path).parts
         if not parts or parts[0] not in safe_roots:
@@ -269,6 +270,8 @@ def create_app(library_path: Path | str | None = None, frontend_dist_path: Path 
             raise HTTPException(status_code=404) from exc
         if not candidate.is_file():
             raise HTTPException(status_code=404)
+        if gallery_card == "1" and parts[0] == "generation-results":
+            candidate = gallery_card_path(library, media_path, candidate)
         return FileResponse(candidate)
 
     def serve_frontend_path(frontend_path: str = ""):

@@ -322,6 +322,38 @@ function harness(t, options = {}) {
 }
 const row = id => ({ id, title: `Title ${id}`, updatedAt: 10, roundCount: 2 });
 
+test('editing history asks before replacing an unsent draft, including attachments alone', async t => {
+  const data = displaySnapshot('completed');
+  const h = harness(t, { snapshot: data, draft: { text: '  Unsent\n' } });
+  await h.flush();
+  let confirmations = 0;
+  h.window.confirm = () => { confirmations++; return false; };
+  const edit = async () => {
+    h.find('button', p => p['aria-label'] === '编辑重发')[0].onClick();
+    await h.flush();
+    h.requestReads.at(-1).resolve({ ...data, images: [] });
+    await h.flush();
+  };
+  for (const text of ['  Unsent\n', '']) {
+    h.find('textarea')[0].onChange({ target: { value: text, selectionStart: text.length } });
+    await h.flush();
+    const before = savedDraft(h);
+    assert.equal(before.refs[0].reference.uploadId, 'u1');
+    await edit();
+    assert.deepEqual(savedDraft(h), before);
+    assert.equal(h.find('textarea')[0].value, text);
+  }
+  assert.equal(confirmations, 2);
+  h.window.confirm = () => { confirmations++; return true; };
+  await edit();
+  assert.equal(savedDraft(h).text, data.conversation.rounds[0].prompt);
+  assert.deepEqual(savedDraft(h).refs, []);
+  assert.equal(savedDraft(h).editId, 'r1');
+  await edit();
+  assert.equal(confirmations, 3, 'unchanged content needs no second confirmation');
+  assert.equal(h.submissions.length, 0);
+});
+
 test('editing round eight validates that source branch instead of parent seven or current seventeen', async t => {
   const data = displaySnapshot('completed');
   data.revision=692;
@@ -332,6 +364,7 @@ test('editing round eight validates that source branch instead of parent seven o
   data.conversation={...data.conversation,activeRoundId:'r17',rounds,messages:[]};
   data.taskContext=rounds[16].taskContext;data.request={...data.request,roundId:'r17'};
   const h=harness(t,{snapshot:data});await h.flush();
+  h.window.confirm = () => true;
   h.find('button',p=>p['aria-label']==='编辑重发')[7].onClick();await h.flush();
   h.requestReads[0].resolve({...data,images:[],request:{...data.request,roundId:'r8'}});await h.flush();
   h.find('textarea')[0].onChange({target:{value:'Revised eighth question',selectionStart:22}});await h.flush();
@@ -2040,6 +2073,49 @@ test('deleting a conversation removes only its remembered image mode', async t =
   assert.deepEqual(removed, ['current']);
   assert.equal(h.storage.has(imageModeKey('current')), false); assert.equal(h.storage.get(imageModeKey('other')), 'true');
   assert.equal(h.submissions.length, 0);
+});
+
+test('removing an earlier attachment keeps each current mention on the same image through submission', async t => {
+  const h = harness(t, { draft: { text: '  用 @图2 和 @图３\n再看 @图2  ', refs: ['a', 'b', 'c'].map(reference) } });
+  await h.flush();
+  h.find('button', p => p['aria-label'] === '移除参考图 1')[0].onClick(); await h.flush();
+  h.find('textarea')[0].onKeyDown(keyEvent()); await h.flush();
+  assert.equal(h.submissions.length, 1);
+  assert.equal(h.submissions[0].payload.prompt, '  用 @图1 和 @图２\n再看 @图1  ');
+  assert.deepEqual(h.submissions[0].payload.refs, [reference('b').reference, reference('c').reference]);
+});
+
+test('removing a referenced image cannot redirect a current mention or silently reattach a history image', async t => {
+  const job = completedJob('mentioned');
+  const refs = [reference('a'), { reference: { kind: 'job', jobId: job.id }, label: 'history', url: job.result_path }];
+  const h = harness(t, { snapshot: imageSnapshot(job), draft: { text: '  @图1\n@第1轮图1  ', refs } });
+  await h.flush();
+  const before = savedDraft(h);
+  for (const i of [1, 2]) {
+    h.find('button', p => p['aria-label'] === '移除参考图 ' + i)[0].onClick(); await h.flush(false);
+    assert.deepEqual(savedDraft(h), before);
+    assert.match(JSON.stringify(h.find('p', p => p.className === 'agent-notice')), /引用/);
+  }
+  h.find('textarea')[0].onChange({ target: { value: '保留 @图1', selectionStart: 6 } }); await h.flush();
+  h.find('button', p => p['aria-label'] === '移除参考图 2')[0].onClick(); await h.flush();
+  assert.equal(h.submissions.length, 0);
+  assert.deepEqual(savedDraft(h).refs, [reference('a')]);
+});
+
+test('history mentions keep the original slots before retry outputs and protect the referenced retry', async t => {
+  const retry = completedJob('retry-result');
+  const snapshot = imageSnapshot({ ...completedJob('first'), status: 'failed', result_path: null });
+  snapshot.conversation.rounds[0].retryTaskIds = [retry.id];
+  snapshot.jobs.push(retry);
+  const ref = { kind: 'job', jobId: retry.id };
+  const h = harness(t, {snapshot, draft: {text: '看看 @第１轮图２', refs: [{reference: ref, label: 'retry', url: retry.result_path}]}});
+  await h.flush();
+  h.find('button', p => p['aria-label'] === '移除参考图 1')[0].onClick(); await h.flush();
+  assert.equal(savedDraft(h).refs[0]?.reference.jobId, retry.id);
+  h.find('textarea')[0].onKeyDown(keyEvent()); await h.flush();
+  assert.equal(h.submissions.length, 1);
+  assert.deepEqual(h.submissions[0].payload.refs, [ref]);
+  assert.equal(h.submissions[0].payload.prompt, '看看 @第１轮图２');
 });
 
 test('image mentions show thumbnails and failure status, then attach a deduplicated visual reference without losing draft', async t => {

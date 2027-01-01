@@ -1,3 +1,6 @@
+import sqlite3
+
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -5,7 +8,7 @@ from backend import repositories
 from backend.db import connect
 from backend.repositories import ItemRepository, StoredImageInput
 from backend.routers.items import router
-from backend.schemas import ItemCreate, PromptIn
+from backend.schemas import ItemBatchRequest, ItemCreate, PromptIn
 
 
 def test_item_pages_bound_sqlite_limits_and_keep_count_only_requests(tmp_path):
@@ -23,6 +26,76 @@ def test_item_pages_bound_sqlite_limits_and_keep_count_only_requests(tmp_path):
     assert client.get("/api/items", params={"limit": 1001, "offset": 2**63 - 1}).json() == {
         "items": [], "total": 1, "limit": 1000, "offset": 2**63 - 1,
     }
+
+
+def test_item_choices_match_visible_library_order_without_prompt_or_media(tmp_path):
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.state.library_path = tmp_path / "library"
+    repo = ItemRepository(app.state.library_path)
+    items = [repo.create_item(ItemCreate(title=name, prompts=[PromptIn(text="Private")]))
+             for name in ("One", "Two", "Three", "Archive", "Trash")]
+    repo.batch_items(ItemBatchRequest(action="archive", item_ids=[items[3].id]))
+    repo.delete_item(items[4].id)
+    with connect(app.state.library_path) as conn:
+        conn.execute("UPDATE items SET updated_at='2026-01-01'")
+    client = TestClient(app)
+    expected = [{"id": row["id"], "title": row["title"]} for row in client.get("/api/items").json()["items"]]
+    assert len(expected) == 3
+    for offset in (0, 2, 4):
+        page = client.get("/api/item-choices", params={"limit": 2, "offset": offset})
+        assert page.status_code == 200
+        data = page.json()
+        assert data["items"] == expected[offset:offset + 2] and data["total"] == 3
+        assert set(data) == {"items", "total", "previous", "through"}
+        if offset:
+            assert data["previous"] == through
+        through = data["through"]
+    first = client.get("/api/item-choices?limit=2").json()
+    repo.set_archived(expected[0]["id"])
+    repo.set_archived(items[3].id, False)
+    last = client.get("/api/item-choices?limit=2&offset=2").json()
+    assert last["total"] == first["total"] and last["items"] == expected[2:]
+    assert last["previous"] != first["through"]
+    for params in ({"limit": 0}, {"limit": 1001}, {"offset": -1}, {"offset": 2**63}):
+        assert client.get("/api/item-choices", params=params).status_code == 422
+
+
+def test_batch_flags_skip_full_edits_and_keep_order_errors_and_search(tmp_path, monkeypatch):
+    repo = ItemRepository(tmp_path / "library")
+    a, b, deleted = [repo.create_item(ItemCreate(title=name, tags=["ink"], prompts=[PromptIn(text="paper boat")]))
+                     for name in ("One", "Two", "Trash")]
+    repo.delete_item(deleted.id)
+    statements = []
+
+    def traced_connect(library):
+        conn = connect(library)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(repositories, "connect", traced_connect)
+    for action in ("favorite", "favorite", "archive", "unarchive", "unfavorite"):
+        statements.clear()
+        result = repo.batch_items(ItemBatchRequest(action=action, item_ids=[b.id, "missing", a.id, deleted.id, a.id]))
+        assert result.item_ids == [b.id, a.id, a.id]
+        assert (result.requested, result.changed, result.failed, result.skipped) == (5, 3, 2, 0)
+        assert result.errors == {"missing": "Item not found", deleted.id: "Item not found"}
+        assert sum(sql.startswith("BEGIN") for sql in statements) == 1
+        assert not any("item_search" in sql or "prompts" in sql for sql in statements)
+        assert repo.list_items(q="boat tag:ink", archived=action == "archive").total == 2
+    assert repo.get_item(a.id).prompts == a.prompts
+    assert not repo.get_item(deleted.id, include_trashed=True).favorite
+
+
+def test_interrupted_flag_batch_does_not_commit_a_hidden_partial_update(tmp_path):
+    repo = ItemRepository(tmp_path / "library")
+    ids = [repo.create_item(ItemCreate(title=name)).id for name in ("First", "Second")]
+    with connect(repo.library_path) as conn:
+        conn.execute("""CREATE TRIGGER fail_second BEFORE UPDATE OF archived ON items
+                        WHEN OLD.title='Second' BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        repo.batch_items(ItemBatchRequest(action="archive", item_ids=ids))
+    assert repo.list_items().total == 2
 
 
 def test_count_only_uses_one_read_and_preserves_filtered_totals(tmp_path, monkeypatch):
@@ -138,6 +211,23 @@ def test_detail_does_not_mix_versions_when_an_edit_commits_during_the_read(tmp_p
     after = client.get(url).json()
     assert after["title"] == after["prompts"][0]["text"] == after["tags"][0]["name"] == "After"
     assert after["first_image"]["original_path"] == after["images"][0]["original_path"] == "originals/after.png"
+
+
+def test_cluster_pages_preserve_id_and_name_matches_across_visibility_filters(tmp_path):
+    repo = ItemRepository(tmp_path / "library")
+    with connect(repo.library_path) as conn:
+        conn.executemany("INSERT INTO clusters(id,name,created_at,updated_at) VALUES(?,?,'2026','2026')",
+                         [("first", "Study"), ("second", "first"), ("other", "Other")])
+        conn.executemany("""INSERT INTO items(id,title,slug,cluster_id,archived,deleted_at,created_at,updated_at)
+                            VALUES(?1,?1,?1,?2,?3,?4,'2026','2026')""", [
+            ("a", "first", 0, None), ("b", "second", 0, None), ("c", "first", 1, None),
+            ("d", "second", 0, "2026"), ("e", "other", 0, None),
+        ])
+    page = repo.list_items(cluster="first", offset=1, limit=1)
+    assert page.total == 2 and [item.id for item in page.items] == ["b"]
+    assert repo.list_items(cluster="first", limit=0).total == 2
+    assert [item.id for item in repo.list_items(cluster="first", q="archived:true").items] == ["c"]
+    assert [item.id for item in repo.list_items(cluster="first", trashed=True).items] == ["d"]
 
 
 def test_cluster_previews_are_batched_and_keep_one_image_per_visible_card(tmp_path, monkeypatch):
