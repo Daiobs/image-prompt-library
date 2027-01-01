@@ -2075,6 +2075,33 @@ test('deleting a conversation removes only its remembered image mode', async t =
   assert.equal(h.submissions.length, 0);
 });
 
+test('removing an earlier attachment keeps each current mention on the same image through submission', async t => {
+  const h = harness(t, { draft: { text: '  用 @图2 和 @图３\n再看 @图2  ', refs: ['a', 'b', 'c'].map(reference) } });
+  await h.flush();
+  h.find('button', p => p['aria-label'] === '移除参考图 1')[0].onClick(); await h.flush();
+  h.find('textarea')[0].onKeyDown(keyEvent()); await h.flush();
+  assert.equal(h.submissions.length, 1);
+  assert.equal(h.submissions[0].payload.prompt, '  用 @图1 和 @图２\n再看 @图1  ');
+  assert.deepEqual(h.submissions[0].payload.refs, [reference('b').reference, reference('c').reference]);
+});
+
+test('removing a referenced image cannot redirect a current mention or silently reattach a history image', async t => {
+  const job = completedJob('mentioned');
+  const refs = [reference('a'), { reference: { kind: 'job', jobId: job.id }, label: 'history', url: job.result_path }];
+  const h = harness(t, { snapshot: imageSnapshot(job), draft: { text: '  @图1\n@第1轮图1  ', refs } });
+  await h.flush();
+  const before = savedDraft(h);
+  for (const i of [1, 2]) {
+    h.find('button', p => p['aria-label'] === '移除参考图 ' + i)[0].onClick(); await h.flush(false);
+    assert.deepEqual(savedDraft(h), before);
+    assert.match(JSON.stringify(h.find('p', p => p.className === 'agent-notice')), /引用/);
+  }
+  h.find('textarea')[0].onChange({ target: { value: '保留 @图1', selectionStart: 6 } }); await h.flush();
+  h.find('button', p => p['aria-label'] === '移除参考图 2')[0].onClick(); await h.flush();
+  assert.equal(h.submissions.length, 0);
+  assert.deepEqual(savedDraft(h).refs, [reference('a')]);
+});
+
 test('image mentions show thumbnails and failure status, then attach a deduplicated visual reference without losing draft', async t => {
   const job = completedJob('mention-result'); const snapshot = imageSnapshot(job);
   snapshot.jobs.push({ ...completedJob('failed-result'), status: 'failed', result_path: null });
