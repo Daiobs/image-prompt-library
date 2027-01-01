@@ -28,6 +28,28 @@ def test_item_pages_bound_sqlite_limits_and_keep_count_only_requests(tmp_path):
     }
 
 
+def test_item_choices_match_visible_library_order_without_prompt_or_media(tmp_path):
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.state.library_path = tmp_path / "library"
+    repo = ItemRepository(app.state.library_path)
+    items = [repo.create_item(ItemCreate(title=name, prompts=[PromptIn(text="Private")]))
+             for name in ("One", "Two", "Three", "Archive", "Trash")]
+    repo.batch_items(ItemBatchRequest(action="archive", item_ids=[items[3].id]))
+    repo.delete_item(items[4].id)
+    with connect(app.state.library_path) as conn:
+        conn.execute("UPDATE items SET updated_at='2026-01-01'")
+    client = TestClient(app)
+    expected = [{"id": row["id"], "title": row["title"]} for row in client.get("/api/items").json()["items"]]
+    assert len(expected) == 3
+    for offset in (0, 2, 4):
+        page = client.get("/api/item-choices", params={"limit": 2, "offset": offset})
+        assert page.status_code == 200
+        assert page.json() == {"items": expected[offset:offset + 2], "total": 3}
+    for params in ({"limit": 0}, {"limit": 1001}, {"offset": -1}, {"offset": 2**63}):
+        assert client.get("/api/item-choices", params=params).status_code == 422
+
+
 def test_batch_flags_skip_full_edits_and_keep_order_errors_and_search(tmp_path, monkeypatch):
     repo = ItemRepository(tmp_path / "library")
     a, b, deleted = [repo.create_item(ItemCreate(title=name, tags=["ink"], prompts=[PromptIn(text="paper boat")]))

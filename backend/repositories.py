@@ -730,6 +730,18 @@ class ItemRepository:
             params += [like] * 5
         return "WHERE " + " AND ".join(where), params
 
+    def list_item_choices(self, *, limit: int, offset: int) -> dict:
+        """The Gallery destination picker only displays active item titles."""
+        where, params = self.item_filter_sql()
+        with connect(self.library_path) as conn:
+            conn.execute("BEGIN")
+            total = conn.execute(f"SELECT COUNT(*) FROM items i {where}", params).fetchone()[0]
+            rows = conn.execute(
+                f"SELECT i.id, i.title FROM items i {where} ORDER BY i.updated_at DESC, i.id ASC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            )
+            return {"items": [dict(row) for row in rows], "total": total}
+
     def list_items(self, q: str | None=None, cluster: str | None=None, tag: str | None=None, favorite: bool | None=None, archived: bool | None=False, sort: str="updated_desc", limit: int=100, offset: int=0, trashed: bool=False) -> ItemList:
         where_sql, params = self.item_filter_sql(
             q=q, cluster=cluster, tag=tag, favorite=favorite, archived=archived, trashed=trashed,
