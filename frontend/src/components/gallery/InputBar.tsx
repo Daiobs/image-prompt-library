@@ -204,6 +204,7 @@ export default function InputBar({draftRevision,command,imageSettingsCommand,pre
         }
       }
       if(!current())return;
+      if(job?.parameters?.local_edit&&!command.editResult)throw new Error('此配方包含选区，请在画廊生成详情中恢复选区。');
       if(job&&['agent_native','agent_native_batch'].includes(job.provider)){if(onSendToAgent){onSendToAgent(job,command.editResult?'reference':'conversation');return;}const agent=agentJobSource(job);if(agent&&onOpenAgent){onOpenAgent(agent.conversationId);return;}throw new Error('此结果由 Agent Responses 生成，请在 Agent 会话中继续创作，或明确选择图片 API 开始新任务。');}
       if(job){let inputs=recipeInputs(job,mediaUrl);if(command.editResult){if(!job.result_path)throw new Error('结果图片不可用');inputs=[{id:`result-${job.id}`,name:job.id,source:'generated_result',editParentId:job.id,resultPath:job.result_path,previewUrl:mediaUrl(job.result_path)}];}
         const frozen=await restoreRecipeInputs(inputs,verifiedInput);

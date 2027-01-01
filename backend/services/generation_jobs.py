@@ -613,6 +613,12 @@ class GenerationJobRepository:
 
     def _freeze_compatible_request(self, payload: GenerationJobCreate, *, queue_metadata=None) -> GenerationJobCreate:
         require_oauth_prompt(payload)
+        local_edit = "local_edit" in payload.parameters
+        if local_edit and (payload.provider != "openai_compatible" or payload.mode != "image_edit"
+                           or not payload.parameters.get("compatible_profile_id") or not payload.model
+                           or not payload.prompt_text.strip() or payload.edited_prompt_text is not None
+                           or payload.reference_image_ids or payload.parameters.get("aspect_ratio_prompt_injection")):
+            raise GenerationJobConflict("局部编辑需要明确的图片 API、模型、修改说明和一张原图。")
         if "input_images" in payload.parameters and not isinstance(payload.parameters["input_images"], list):
             raise GenerationJobConflict("Generation input_images must be a list")
         if payload.provider in OAUTH_IMAGE_PROVIDERS and not payload.parameters.get("input_images"):
@@ -636,6 +642,13 @@ class GenerationJobRepository:
         from .providers.profiles import protocol, normalize_profile_parameters, execution_identity, queued_target_identity
         selected_protocol = protocol(config)
         preset = config.get('service_preset', 'generic')
+        if local_edit:
+            if selected_protocol != 'openai_compatible' or preset != 'generic' or not config.get('api_key'):
+                raise GenerationJobConflict("局部编辑需要支持遮罩的 OpenAI 兼容 Images 连接。")
+            if config.get("model") != payload.model:
+                raise GenerationJobConflict("图片模型已更改，请重新打开局部编辑。")
+            # An uncomposited streaming preview could show changes outside the selection.
+            parameters.update(stream=False, partial_images=0, output_format="png")
         if 'service_preset' in parameters and parameters['service_preset'] != preset:
             raise GenerationJobConflict('Saved recipe service preset differs from the selected connection; explicitly choose a new recipe')
         if preset != 'generic':
@@ -701,6 +714,10 @@ class GenerationJobRepository:
     def _gallery_edit(self, mode, parameters):
         """Bind only an explicit Continue editing action to the exact frozen pixels."""
         images = parameters.get("input_images")
+        if "local_edit" in parameters and (
+                not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], dict)
+                or not images[0].get("edit_parent_id")):
+            raise GenerationJobConflict("局部编辑必须指定唯一的原始版本。")
         if not isinstance(images, list):
             return {}
         sources = [spec for spec in images if isinstance(spec, dict) and 'edit_parent_id' in spec]
@@ -723,7 +740,15 @@ class GenerationJobRepository:
         if hashlib.sha256(pixels).hexdigest() != parent['result_sha256']:
             raise GenerationJobConflict("参考图与所选编辑版本不符，请重新选择。")
         source['source_generation_job_id'] = parent_id
-        return {'gallery_edit': {'root_id': parent['root_id'] or parent_id, 'parent_id': parent_id}}
+        lineage = {'root_id': parent['root_id'] or parent_id, 'parent_id': parent_id}
+        if "local_edit" in parameters:
+            from .gallery_mask import prepare_mask
+            try:
+                mask = prepare_mask(pixels, parameters["local_edit"], parameters["size"])
+            except ValueError as exc:
+                raise GenerationJobConflict(str(exc)) from None
+            lineage["mask_sha256"] = hashlib.sha256(mask).hexdigest()
+        return {'gallery_edit': lineage}
 
     def gallery_versions(self, job_id):
         """Return only version navigation fields, including failed branches."""
@@ -740,6 +765,8 @@ class GenerationJobRepository:
 
     def create_job(self, payload: GenerationJobCreate, *, job_id: str | None = None, connection=None,
                    metadata: dict | None = None, submission=None) -> GenerationJobRecord:
+        if "local_edit" in payload.parameters and submission is None:
+            raise GenerationJobConflict("局部编辑需要提交标识。")
         metadata = dict(metadata or {})
         payload = self._freeze_compatible_request(payload, queue_metadata=metadata)
         if payload.source_item_id:
@@ -3321,6 +3348,8 @@ class GenerationJobRepository:
         return self.get_job(job_id)
 
     def create_job_set(self, payload: GenerationJobCreate, count: int, *, submission=None) -> GenerationJobSetRecord:
+        if "local_edit" in payload.parameters:
+            raise GenerationJobConflict("局部编辑一次只能提交一张图片。")
         queue_metadata = {}
         payload = self._freeze_compatible_request(payload, queue_metadata=queue_metadata)
         if count not in {1, 3, 5, 10}:

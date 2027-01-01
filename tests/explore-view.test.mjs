@@ -1127,7 +1127,7 @@ test('redesign interaction guards keep overlays mutually exclusive and focus-saf
   assert.match(app, /\{detailId && <ItemDetailModal key=\{detailId\}/);
   assert.match(app, /<GalleryWorkspace active=\{view === 'gallery'\}[\s\S]*?command=\{galleryCommand\}[\s\S]*?onCloseDetail=\{\(\) => setFocusedGenerationJobId\(undefined\)\}/);
   assert.match(galleryWorkspace, /detail&&active&&!largeJob&&<DetailModal[\s\S]*?onClose=\{closeDetail\}/);
-  assert.match(galleryDetail, /useModalFocus<HTMLDivElement>\(onClose,\{fallbackFocusSelector:'\.pg-gallery:not\(\[hidden\]\) \.gallery-history-trigger'\}\)/);
+  assert.match(galleryDetail, /useModalFocus<HTMLDivElement>\(onClose,\{active:!editing,fallbackFocusSelector:'\.pg-gallery:not\(\[hidden\]\) \.gallery-history-trigger'\}\)/);
   assert.match(galleryDetail, /role="dialog" aria-modal="true"[\s\S]*?onKeyDown=\{handleModalKeyDown\}/);
   assert.match(app, /className="app-content" inert=\{drawerModalOpen\}/);
   assert.match(filters, /const selectCluster = \(cluster: ClusterRecord\) => \{[\s\S]*closePanel\(\);[\s\S]*onSelect\(cluster\)/);

@@ -41,11 +41,18 @@ MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 
 
 def _sanitize_generation_job_list(jobs: GenerationJobList, repository: GenerationJobRepository | None = None) -> GenerationJobList:
+    def present(job):
+        # Polls need only the presence of a local edit. Its complete selection
+        # belongs to explicit recipe reads, not every queue or Gallery refresh.
+        if repository is None and "local_edit" in job.parameters:
+            job = job.model_copy(update={"parameters": {**job.parameters, "local_edit": {"summary": True}}})
+        return public_job(job, repository)
+
     return jobs.model_copy(update={
-        "jobs": [public_job(job, repository) for job in jobs.jobs],
+        "jobs": [present(job) for job in jobs.jobs],
         "generation_sets": [
             GenerationJobSetRecord(
-                **{**group.model_dump(), "jobs": [public_job(job, repository) for job in group.jobs]}
+                **{**group.model_dump(), "jobs": [present(job) for job in group.jobs]}
             )
             for group in jobs.generation_sets
         ],

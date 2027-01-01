@@ -626,10 +626,14 @@ class OpenAICompatibleProvider:
             images.append((f"reference-{len(images) + 1}.{ext}", data, Image.MIME[fmt]))
         return images
 
-    def generate(self, prompt, parameters, input_images=None, on_partial=None):
+    def generate(self, prompt, parameters, input_images=None, on_partial=None, *, edit_mask=None):
         settings = self.config.read(parameters.get("compatible_profile_id"))
         from backend.services.providers.muse import service_preset, normalize_parameters, image_payload
         preset = service_preset(settings)
+        if "local_edit" in parameters or edit_mask is not None:
+            if (preset != 'generic' or len(input_images or []) != 1 or not edit_mask
+                    or "local_edit" not in parameters):
+                raise OpenAICompatibleError("局部编辑需要一张已核验的原图和遮罩。")
         if parameters.get('service_preset', 'generic') != preset:
             raise OpenAICompatibleError('The saved service preset changed; create a new explicit request')
         if settings.get('protocol', 'openai_compatible') != 'openai_compatible' or parameters.get('protocol', 'openai_compatible') != 'openai_compatible':
@@ -677,6 +681,8 @@ class OpenAICompatibleProvider:
         try:
             client = client or create_api_client(settings, timeout=settings["timeout"])
             kwargs = {"data": {k: (str(v).lower() if type(v) is bool else str(v)) for k, v in payload.items()}, "files": [("image" if preset == 'muse' else "image[]", item) for item in inputs]} if inputs else {"json": payload}
+            if edit_mask is not None:
+                kwargs["files"].append(("mask", ("mask.png", edit_mask, "image/png")))
             accept = "text/event-stream, application/json" if transport["stream"] else "application/json"
             guard_image_post(client)
             http_started = time.monotonic()

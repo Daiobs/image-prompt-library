@@ -40,7 +40,7 @@ _CODES = frozenset({
 })
 _CATEGORIES = frozenset({
     'authentication', 'permission_or_group', 'route_or_model', 'rate_limit', 'upstream_error',
-    'api_error', 'local_validation', 'internal_error', 'connect_timeout', 'read_timeout',
+    'api_error', 'local_validation', 'internal_error', 'connect_timeout', 'read_timeout', 'edit_composition',
     'connection_error', 'incomplete_stream', 'invalid_stream', 'non_json_response',
     'invalid_json_response', 'missing_image', 'image_too_large', 'base64_decode', 'image_decode',
     'preview_storage', 'image_download_http', 'reference_missing', 'moderation', 'unknown', 'backend_restart',
@@ -183,6 +183,10 @@ def classify_failure(raw=None, *, code=None):
     error = data.get('error', {})
     codes = {error.get('code'), error.get('type'), code}
     status, category = data.get('http_status'), data.get('category')
+    if category == 'edit_composition':
+        message = '供应商已返回图片，但未能安全合成选区。原图未变，请核对原任务，避免重复付费。'
+        return {'kind': 'unknown', 'message': message, 'outcomeUnknown': True,
+                'detail': message, 'reasonProvided': True}
     uncertain = category in {'connect_timeout', 'read_timeout', 'connection_error', 'incomplete_stream', 'preview_storage'} or code in {'unknown', 'upstream_unknown', 'upstream_outcome_unknown', 'interrupted'}
     kind = 'unknown'
     # A gateway can time out after forwarding the paid POST. Its body is not

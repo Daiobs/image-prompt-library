@@ -5,6 +5,7 @@ freeze, preview, finality or recovery behavior. Legacy OAuth and Native executor
 remain separate and continue using the original queue/receipt guards.
 """
 from pathlib import Path
+import hashlib
 import time
 from backend.services.generation_jobs import GenerationJobRepository, GenerationJobConflict
 from backend.services.agent_diagnostics import UNVERIFIED_QUEUE_TARGET, safe_diagnostics
@@ -75,9 +76,27 @@ def run_image_job(provider, library_path, job_id, *, provider_id, error_type,
             parameters["model"] = ((getattr(job, "metadata", {}) or {}).get("requested") or {}).get("model")
         if not parameters.get("model"):
             raise error_type("This legacy job has no frozen request model; select a model and create a new task before generating")
+        options = {}
+        binding = (getattr(job, 'metadata', None) or {}).get('gallery_edit') or {}
+        if 'local_edit' in parameters or 'mask_sha256' in binding:
+            from backend.services.gallery_mask import edit_input_png, prepare_mask
+            if (len(inputs) != 1 or job.mode != "image_edit" or not binding.get('parent_id')
+                    or parameters.get('protocol', 'openai_compatible') != 'openai_compatible'
+                    or parameters.get('service_preset', 'generic') != 'generic'
+                    or parameters['input_images'][0].get('source_generation_job_id') != binding['parent_id']):
+                raise error_type("局部编辑的原图或协议不匹配。", {"category": "reference_missing"})
+            try:
+                source = inputs[0][1]
+                mask = prepare_mask(source, parameters.get('local_edit'), parameters.get('size', 'auto'))
+                inputs = [('reference-1.png', edit_input_png(source), 'image/png')]
+            except ValueError as exc:
+                raise error_type(str(exc), {"category": "reference_missing"}) from None
+            if hashlib.sha256(mask).hexdigest() != binding.get('mask_sha256'):
+                raise error_type("局部编辑的选区已改变。", {"category": "reference_missing"})
+            options['edit_mask'] = mask
         repo.record_execution(job_id, 'generating', preparationMs=(time.monotonic() - preparation_started) * 1000)
         with repo.image_dispatch(job):
-            result = provider.generate(prompt, parameters, inputs,
+            result = provider.generate(prompt, parameters, inputs, **options,
                 on_partial=lambda data, metadata: repo.stage_stream_preview(job_id, data, metadata))
         if isinstance(result, UnexpectedFinalImages):
             from backend.services.generation_result_recovery import job_directory, _image_details
@@ -92,12 +111,36 @@ def run_image_job(provider, library_path, job_id, *, provider_id, error_type,
             # cannot silently select one or turn into several paid tasks.
             raise error_type('Unexpected image output count; obtained files are retained for local inspection')
         data, filename, metadata = result
+        if options:
+            from backend.services.gallery_mask import composite_edit
+            from backend.services.generation_result_recovery import job_directory
+            from backend.services.image_store import _atomic_write_bytes
+            from backend.services.openai_compatible import _inspect_image
+            # A paid proposal is evidence, never a protected final or a second job.
+            # Preserve it if composition or local registration is interrupted.
+            try:
+                directory = job_directory(library_path, job_id)
+                directory.mkdir(parents=True, exist_ok=True)
+                raw = directory / ('edit-proposal-' + hashlib.sha256(data).hexdigest() + Path(filename).suffix)
+                _atomic_write_bytes(raw, data)
+                data = composite_edit(source, options['edit_mask'], data)
+                filename = 'local-edit.png'
+                metadata['proposal_image'] = metadata.get('decoded_image')
+                metadata['decoded_image'] = _inspect_image(data, details=True)
+            except Exception:
+                diagnostics = safe_diagnostics(metadata.get('request_diagnostics') or {})
+                raise error_type('局部合成未完成。', {**diagnostics, 'category': 'edit_composition'}) from None
         metadata["source_job_id"] = job_id
         provider_ms = (metadata.get('request_diagnostics') or {}).get('provider_ms')
         if 'request_diagnostics' in metadata:
             metadata['request_diagnostics'] = safe_diagnostics(metadata['request_diagnostics'])
         write_started = time.monotonic()
         repo.stage_result(job_id, data, filename, metadata, job_snapshot=job)
+        if options:
+            try:
+                raw.unlink()
+            except OSError:
+                pass  # The verified result is already registered.
         repo.record_execution(job_id, 'processing_results', providerMs=provider_ms)
     except Exception as exc:
         # A result receipt that was persisted must never be reclassified by
