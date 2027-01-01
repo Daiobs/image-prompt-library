@@ -77,7 +77,7 @@ function harness(t, name, props = {}, options = {}) {
     '../../utils/galleryHistory': { readGalleryFilter: () => '', saveGalleryFilter() {}, galleryFilterStatuses: () => '', readGalleryHistory: () => undefined, saveGalleryHistory() {}, clearGalleryHistory() {} },
     '../../utils/generationQueueHistory': { clearGenerationQueueHistory() {} }, '../../utils/generationSiblings': { mapGenerationRetryJob: value => value },
     '../NativeImageParameters': { __esModule: true, default: 'NativeImageParameters' },
-    fflate: {}, '../GenerationResultSummary': { GenerationResultSummary: 'GenerationResultSummary' },
+    './originalZip.worker?worker': {}, '../GenerationResultSummary': { GenerationResultSummary: 'GenerationResultSummary' },
     './LocalEdit': {__esModule:true, default:'LocalEdit'}, './EditCanvas': {EditCompare:'EditCompare'},
     '../GenerationQueueDrawer': { __esModule: true, default: 'GenerationQueueDrawer', groupGenerationQueueJobs: () => [] },
     '../ToolbarSelect': { __esModule: true, default: 'ToolbarSelect' },

@@ -206,6 +206,8 @@ test('cold Gallery and Agent need no Library data until a list or detail is actu
   assert.deepEqual(deep.metadataReads, ['collections', 0, 'tags']);
   assert.equal(deep.query(), undefined);
   const accept = harness('en', { view: 'gallery' }); await accept.flush();
+  accept.props('gallery/GalleryWorkspace').onAccepted('earlier', false, 'background'); await accept.flush();
+  assert.equal(accept.props('ItemDetailModal'), undefined);
   accept.props('gallery/GalleryWorkspace').onAccepted('result'); await accept.flush();
   assert.equal(accept.props('ItemDetailModal').id, 'result');
   assert.deepEqual(accept.metadataReads, ['collections', 0, 'tags']);

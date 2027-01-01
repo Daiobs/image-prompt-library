@@ -90,3 +90,37 @@ def test_history_limits_large_recipe_reads_to_page_and_keeps_batch_counts(tmp_pa
     full_group = repo.get_generation_set(groups[0].generation_group_id)
     assert len(full_group.jobs) == 3
     assert all(job.parameters["legacy_inline_input"] == "x" * (512 * 1024) for job in full_group.jobs)
+
+
+def test_queue_preview_avoids_scanning_old_recipes_and_probing_each_batch(tmp_path, monkeypatch):
+    repo = GenerationJobRepository(tmp_path)
+    groups = [repo.create_job_set(GenerationJobCreate(
+        provider="test_provider", prompt_text=f"Batch {index}",
+    ), 3) for index in range(3)]
+    with connect(tmp_path) as conn:
+        # All times tie. The first page must retain insertion order, while
+        # several active jobs in the last batch contribute one summary.
+        conn.execute("UPDATE generation_jobs SET created_at=?, status='failed'", (groups[0].created_at,))
+        conn.execute("UPDATE generation_sets SET created_at=?", (groups[0].created_at,))
+        conn.execute("UPDATE generation_jobs SET status='queued' WHERE generation_group_id=?",
+                     (groups[-1].generation_group_id,))
+    queries = []
+
+    def observe(path):
+        db = connect(path)
+        db.set_trace_callback(queries.append)
+        return db
+
+    monkeypatch.setattr(generation_jobs, "connect", observe)
+    result = repo.list_jobs(limit=1, offset=1)
+    assert [job.id for job in result.jobs] == [groups[0].jobs[1].id]
+    assert [(g.generation_group_id, g.queued) for g in result.generation_sets] == [
+        (groups[0].generation_group_id, 0), (groups[-1].generation_group_id, 3),
+    ]
+    with connect(tmp_path) as conn:
+        plans = [step["detail"] for sql in queries if sql.strip().upper().startswith("SELECT")
+                 for step in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+    assert plans
+    assert not any("CORRELATED" in step for step in plans), plans
+    assert not any(step.startswith("SCAN generation_jobs") and "COVERING INDEX" not in step
+                   for step in plans), plans

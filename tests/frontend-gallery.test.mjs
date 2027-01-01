@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
 import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
+import { zipSync, unzipSync } from 'fflate';
 import { clientCode, setReceipt, submissionClient } from './frontend-generation-submission-fixture.mjs';
 
 const modules = new Map();
@@ -1912,6 +1913,17 @@ test('legacy history displays its transport fallback until the user explicitly c
   assert.equal(message(), undefined);
 });
 
+const workerSource = await readFile(new URL('../frontend/src/components/gallery/originalZip.worker.ts', import.meta.url), 'utf8');
+const workerJs = ts.transpileModule(workerSource, {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
+class OriginalZipWorker {
+  postMessage(files, transfer) {
+    const scope = {postMessage: data => this.onmessage({data})};
+    new Function('require', 'exports', 'self', workerJs)(() => ({zipSync}), {}, scope);
+    scope.onmessage({data: structuredClone(files, {transfer})});
+  }
+  terminate() {}
+}
+
 const workspaceSource = await readFile(new URL('../frontend/src/components/gallery/GalleryWorkspace.tsx', import.meta.url), 'utf8');
 const workspaceJs = ts.transpileModule(workspaceSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
 function workspaceHarness(t, api, overrides = {}, environment = {}) {
@@ -1925,7 +1937,7 @@ function workspaceHarness(t, api, overrides = {}, environment = {}) {
   };
   const jsx = (type, props) => ({ type, props });
   const deps = { react: hooks, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' }, 'lucide-react': new Proxy({}, { get: (_, key) => key }),
-    fflate: { zipSync: environment.zipSync || (() => { throw Error('download not part of this test'); }) }, '../../api/client': { api, mediaUrl: path => `/media/${path}` },
+    './originalZip.worker?worker': {__esModule:true, default:environment.worker || OriginalZipWorker}, '../../api/client': { api, mediaUrl: path => `/media/${path}` },
     '../../utils/galleryRecipe': recipe, './InputBar': { __esModule: true, default: 'InputBar' }, './TaskGrid': { __esModule: true, default: 'TaskGrid' }, './DetailModal': { __esModule: true, default: 'DetailModal' }, './Lightbox': { __esModule: true, default: 'Lightbox' }, './GalleryWorkspace.css': {},
     '../../utils/agentGalleryBridge': agentGalleryBridge,
     '../ToolbarSelect': { __esModule: true, default: 'ToolbarSelect' },
@@ -3084,7 +3096,7 @@ for (const action of ['cleanup', 'download']) for (const change of ['switch', 'r
         actions.push([scope, url]); signals.push(opts?.signal);
         return { ok: true, arrayBuffer: async () => { if (actions.length === 1) await pending.promise; return new Uint8Array([1]).buffer; } };
       },
-      zipSync: () => { archives++; throw Error('obsolete zip'); },
+      URL: { createObjectURL() { archives++; throw Error('obsolete zip'); } },
     });
     if (change !== 'unmount') t.after(() => unmount());
     await h.flush();
@@ -3324,11 +3336,10 @@ test('an old queue batch refreshes outside the global page and uses its current 
     generationSet: async id => { calls.sets.push(id); return { jobs: [{ ...old }], total: 3 }; },
     discardGenerationJob: async id => { calls.discarded.push(id); old = { ...old, status: 'discarded', result_path: undefined }; },
   }, { onQueueChanged: () => calls.changed++ }, {
-    fetch: async url => { calls.fetches.push(url); return { ok: true, arrayBuffer: async () => bytes.buffer }; },
-    zipSync: (files, options) => { calls.archives.push({ files, options }); return bytes; },
+    fetch: async url => { calls.fetches.push(url); return new Response(bytes); },
     document: { createElement: tag => { assert.equal(tag, 'a'); return anchor; } },
     window: { confirm: () => true },
-    URL: { createObjectURL: blob => { assert.equal(blob.type, 'application/zip'); return 'blob:isolated-download'; }, revokeObjectURL: url => calls.revoked.push(url) },
+    URL: { createObjectURL: blob => { assert.equal(blob.type, 'application/zip'); calls.archives.push(blob); return 'blob:isolated-download'; }, revokeObjectURL: url => calls.revoked.push(url) },
     setTimeout: (callback, delay) => { assert.equal(delay, 60000); callback(); return 0; },
   });
   await harness.flush();
@@ -3342,7 +3353,11 @@ test('an old queue batch refreshes outside the global page and uses its current 
   harness.node('TaskGrid').onSelection(new Set(['old-slot'])); await harness.flush();
   harness.node('button', props => Array.isArray(props.children) && props.children.includes('打包原图')).onClick(); await harness.flush();
   assert.deepEqual(calls.fetches, ['/media/generation-results/old-original.webp']);
-  assert.deepEqual(calls.archives[0], { files: { 'old-slot.webp': bytes }, options: { level: 0 } });
+  assert.equal(calls.archives.length, 1);
+  const archive = new Uint8Array(await calls.archives[0].arrayBuffer());
+  assert.equal(new DataView(archive.buffer).getUint16(8, true), 0, 'store without compression');
+  assert.equal(new DataView(archive.buffer).getUint16(6, true) & 8, 0, 'stream readers require the stored size up front');
+  assert.deepEqual(unzipSync(archive), { 'old-slot.webp': bytes });
   assert.equal(calls.clicks, 1); assert.equal(anchor.download, 'generation-results.zip');
   assert.deepEqual(calls.revoked, ['blob:isolated-download']);
 
@@ -3354,6 +3369,36 @@ test('an old queue batch refreshes outside the global page and uses its current 
   assert.deepEqual(calls.sets, ['old-batch', 'old-batch', 'old-batch']);
   harness.node('button', props => props.children === '返回全部历史').onClick(); await harness.flush();
   assert.deepEqual(harness.node('TaskGrid').jobs.map(job => job.id), ['newer-global-job']);
+});
+
+for (const cancel of [false, true]) test('packaging original files in order, cancel during ZIP: ' + cancel, async t => {
+  const files = {'one.png':new Uint8Array([1,0,2]), 'two.webp':new Uint8Array([7,8])};
+  const jobs = Object.keys(files).map(name => historicalJob({id:name.split('.')[0], result_path:name}));
+  let worker, archive, terminated = 0, clicks = 0;
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({jobs, total:jobs.length}),
+  }, {}, {
+    fetch: async url => new Response(files[url.slice('/media/'.length)]),
+    worker: class extends OriginalZipWorker {
+      postMessage(...args) { worker = this; this.finish = () => super.postMessage(...args); }
+      terminate() { terminated++; }
+    },
+    URL: {createObjectURL(blob) { archive = blob; return 'blob:test'; }, revokeObjectURL() {}},
+    document: {createElement: () => ({click() { clicks++; }})},
+    setTimeout: fn => fn(),
+  });
+  await h.flush();
+  h.node('TaskGrid').onSelection(new Set(['one','two'])); await h.flush();
+  h.node('button', p => p.children?.includes?.('打包原图')).onClick(); await h.flush();
+  assert.ok(worker);
+  if (cancel) h.node('button', p => p.children === '取消选择').onClick();
+  worker.finish(); await h.flush();
+  assert.equal(terminated, 1);
+  assert.equal(clicks, cancel ? 0 : 1);
+  if (cancel) return assert.equal(archive, undefined);
+  const packed = new Uint8Array(await archive.arrayBuffer());
+  assert.deepEqual(Object.keys(unzipSync(packed)), Object.keys(files));
+  assert.deepEqual(unzipSync(packed), files);
 });
 
 test('reopening the same batch focuses its results each time, while refresh does not steal focus', async t => {
@@ -3830,3 +3875,63 @@ test('gallery passes opt-in naming through collection to the application and clo
   assert.deepEqual(accepted, [['new-library-item', true]]);
   assert.equal(h.node('DetailModal'), undefined);
 });
+
+for (const delayed of [false, true]) test('off-page version reopened during collection, pending read: ' + delayed, async t => {
+  const a = historicalJob({ id: 'a' }), b = historicalJob({ id: 'b' });
+  const saved = {...a, status:'accepted', accepted_image_id:'saved'};
+  const pending = deferred();
+  let reads = 0;
+  const h = workspaceHarness(t, {
+    generationJobs: async () => ({jobs:[b], total:1}),
+    generationJob: async (id, options) => {
+      if (id === b.id) return b;
+      reads++;
+      if (options.fresh) return saved;
+      if (reads === 1) return a;
+      return delayed ? pending.promise : a;
+    },
+  });
+  async function openA() {
+    h.node('TaskGrid').onOpen(b); await h.flush();
+    h.node('DetailModal').onVersion(a.id); await h.flush();
+  }
+  await h.flush(); await openA();
+  const old = h.node('DetailModal');
+  old.onClose(); await h.flush(); await openA();
+  old.onChange({...saved, parameters:{}});
+  old.onAccepted('saved-item', false);
+  await h.flush();
+  pending.resolve(a); await h.flush();
+  assert.deepEqual(h.node('DetailModal').job, saved);
+  assert.equal(reads, delayed ? 3 : 2, 'only a stale GET needs a fresh read');
+});
+
+for (const action of ['pending', 'other', 'reopen', 'leave', 'switch library']) {
+  test('late collection does not take over a newer Gallery visit: ' + action, async t => {
+    historyStorage(t);
+    const a = historicalJob({ id: 'a' }), b = historicalJob({ id: 'b' });
+    const accepted = [], pending = deferred();
+    let reads = 0;
+    const h = workspaceHarness(t, {
+      generationJobs: async () => { reads++; return { jobs: [a, b], total: 2 }; },
+      generationJob: async id => id === 'a' ? a : action === 'pending' ? pending.promise : b,
+    }, { libraryScope: 'one', onAccepted: (...args) => accepted.push(args) });
+    await h.flush();
+    h.node('TaskGrid').onOpen(a); await h.flush();
+    const old = h.node('DetailModal');
+    old.onClose(); await h.flush();
+    if (action === 'leave') h.update({active: false});
+    else if (action === 'switch library') h.update({libraryScope: 'two'});
+    else h.node('TaskGrid').onOpen(action === 'reopen' ? a : b);
+    await h.flush();
+    const before = reads;
+    old.onChange();
+    old.onAccepted('saved-a', true);
+    pending.resolve(b); await h.flush();
+    assert.deepEqual(accepted, action === 'switch library' ? [] : [['saved-a', true, 'background']]);
+    if (action !== 'leave' && action !== 'switch library') {
+      assert.ok(reads > before, 'the current page still refreshes after a save');
+      assert.equal(h.node('DetailModal')?.job.id, action === 'reopen' ? 'a' : 'b');
+    }
+  });
+}

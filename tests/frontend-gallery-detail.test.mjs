@@ -36,8 +36,8 @@ function harness(t, job, overrides = {}) {
   const jsx = (type, props) => ({ type, props });
   const api = {
     items: async () => { events.lists++; return { items: [{ id: 'existing', title: 'Existing reference' }], total: 1 }; },
-    acceptGenerationJobAsNewItem: async (...args) => { events.writes.push(['new', ...args]); return { item: { id: 'new-reference' } }; },
-    acceptGenerationJobIntoItem: async (...args) => { events.writes.push(['existing', ...args]); return { item: { id: 'existing' } }; },
+    acceptGenerationJobAsNewItem: async (...args) => { events.writes.push(['new', ...args]); return { item: { id: 'new-reference' }, job: {...job, status:'accepted', accepted_image_id:'saved'} }; },
+    acceptGenerationJobIntoItem: async (...args) => { events.writes.push(['existing', ...args]); return { item: { id: 'existing' }, job: {...job, status:'accepted', accepted_image_id:'saved'} }; },
     ...overrides.api,
   };
   const { default: DetailModal } = evaluate(component, {
@@ -207,6 +207,7 @@ for (const existing of [false, true]) test(`detail saves ${existing ? 'into an e
   h.find('button', props => props.children === '确认保存').onClick(); await h.flush();
   assert.deepEqual(h.events.writes, existing ? [['existing', job.id, 'existing']] : [['new', job.id, { auto_title: false }]]);
   assert.equal(h.events.changed, 1);
+  assert.equal(h.events.updated?.accepted_image_id, 'saved');
   assert.deepEqual(h.events.accepted, [existing ? 'existing' : 'new-reference']);
   h.find('button', props => props.children?.includes?.('恢复配方')).onClick();
   h.find('button', props => props.children?.includes?.('继续编辑')).onClick();
